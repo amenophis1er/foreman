@@ -1214,18 +1214,6 @@ export function ProjectView({
 
   // The pill yields below the wide breakpoint so the header stays one row;
   // the rail's Run block carries the same two names in full.
-  const modelsPill = wide && selectedRun && (selectedRun.directorModel || selectedRun.workerModel) ? (
-    <span title={`director: ${selectedRun.directorModel || 'default'} · workers: ${selectedRun.workerModel || 'default'}`}
-      style={{
-        display: 'inline-flex', alignItems: 'center', gap: 4, padding: '2px 8px',
-        borderRadius: 'var(--r-pill)', border: '1px solid var(--line)', background: 'var(--bg-inset)',
-        fontSize: 'var(--fs-xs)', fontFamily: 'var(--font-mono)', color: 'var(--ink-1)',
-        maxWidth: 260, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-      }}>
-      <Icon name="model" size={11} />
-      {selectedRun.directorModel || 'default'} · {selectedRun.workerModel || 'default'}
-    </span>
-  ) : null;
 
   // Who started this run. A scheduled mission had nobody watching it begin,
   // and that is the first thing to know when reading it back — named where a
@@ -1249,6 +1237,46 @@ export function ProjectView({
   ) : null;
 
   // The run's identity, first thing in the rail: what am I looking at.
+  /**
+   * What this run IS, as facts rather than controls: status, who signed it
+   * off, what it spent, what it ran on. It used to live in the header beside
+   * the buttons, where a finished run showed eight things at once and the two
+   * that were actions were the hardest to find. The header keeps what you can
+   * DO; the rail says what is true.
+   */
+  const runFacts = selectedRun && (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--sp-2)', minWidth: 0 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--sp-2)', flexWrap: 'wrap' }}>
+        <StatusBadge status={viewingLive ? run.runStatus : selectedRun.status} />
+        {selectedRun.status === 'done' && selectedRun.stopReason === 'budget' && (
+          <span title="Every DONE WHEN criterion was verified; the run stopped at its cap rather than finishing under it."
+            style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)' }}>at the cap</span>
+        )}
+        {!viewingLive && <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)' }}>read-only</span>}
+      </div>
+      {reviewers.length > 0 && (
+        <div title={`${reviewers.join(', ')} returned PASS on this run's final diff, which is what let Foreman record it done`}
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', minWidth: 0 }}>
+          <Icon name="approval" size={11} color="var(--status-good)" />
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>reviewed by {reviewers.join(', ')}</span>
+        </div>
+      )}
+      <BudgetMeter spent={run.costUsd} budget={run.budgetUsd} detail
+        costBasis={run.costBasis} usage={run.usage} turns={selectedRun.turns}
+        elapsedMs={selectedRun.createdAt
+          ? (isRunning ? now : (selectedRun.endedAt ?? now)) - selectedRun.createdAt
+          : undefined} />
+      {(selectedRun.directorModel || selectedRun.workerModel) && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', minWidth: 0 }}>
+          <Icon name="model" size={11} />
+          <span style={{ fontFamily: 'var(--font-mono)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            {selectedRun.directorModel || 'default'} · {selectedRun.workerModel || 'default'}
+          </span>
+        </div>
+      )}
+      {startedByPill}
+    </div>
+  );
   const runHead = selectedRun && (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
       <div style={{ fontSize: 'var(--fs-sm)', fontWeight: 'var(--fw-semibold)', color: 'var(--ink-0)', lineHeight: 'var(--lh)' }}
@@ -1308,6 +1336,7 @@ export function ProjectView({
   const missionDocPane = (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--sp-3)' }}>
       {runHead}
+      {runFacts}
       <DoneWhenList doc={run.missionDoc} />
       <Disclosure label="Mission doc" open={showDoc} onToggle={() => setShowDoc(!showDoc)}>
         <PlanBoard doc={run.missionDoc ?? undefined} />
@@ -1415,34 +1444,14 @@ export function ProjectView({
               </span>
             : <StatusBadge status={run.runStatus} />
         )}
-        {/* A run that finished its criteria and stopped at its limit reads
-            'done'; this says which, so the meter at 100% is not a puzzle. */}
-        {selectedRunId && selectedRun?.status === 'done' && selectedRun?.stopReason === 'budget' && (
-          <span title="Every DONE WHEN criterion was verified; the run stopped at its cap rather than finishing under it."
-            style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', whiteSpace: 'nowrap' }}>at the cap</span>
-        )}
-        {/* Who signed this off. Only on a finished run, and only when every
-            required reviewer passed — see `reviewedBy`, which is also what the
-            fleet tile's glyph asks. A stale PASS shows nothing. */}
-        {selectedRunId && reviewers.length > 0 && (
-          <span title={`Reviewed by ${reviewers.join(', ')} — ${reviewers.length === 1 ? 'its' : 'their'} PASS on this run's final diff is what let Foreman record it done`}
-            style={{
-              display: 'inline-flex', alignItems: 'center', gap: 4,
-              fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', whiteSpace: 'nowrap',
-            }}>
-            <Icon name="approval" size={11} color="var(--status-good)" />
-            reviewed by {reviewers.join(', ')}
-          </span>
-        )}
-        {selectedRunId && (
-          <BudgetMeter spent={run.costUsd} budget={run.budgetUsd} detail
+        {/* A live run keeps its meter in the header: it is the one fact that
+            changes while you watch, and the rail may be scrolled away. The
+            rest of what this run is now lives in the rail's Run block. */}
+        {selectedRunId && isRunning && (
+          <BudgetMeter spent={run.costUsd} budget={run.budgetUsd}
             costBasis={run.costBasis} usage={run.usage} turns={selectedRun?.turns}
-            elapsedMs={selectedRun?.createdAt
-              ? (isRunning ? now : (selectedRun.endedAt ?? now)) - selectedRun.createdAt
-              : undefined} />
+            elapsedMs={selectedRun?.createdAt ? now - selectedRun.createdAt : undefined} />
         )}
-        {startedByPill}
-        {modelsPill}
         {isRunning && (
           <Button variant="danger" onClick={() => void api.interrupt(selectedRunId!)}>Interrupt</Button>
         )}

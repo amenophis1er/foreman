@@ -70,10 +70,22 @@ function ToolbarButton({ icon, label, active, onClick }) {
  */
 export function CrewToggles({ presets = [], value = [], onChange, style }) {
   if (!presets.length) return null;
-  const toggle = (id) => {
-    const next = value.includes(id) ? value.filter((x) => x !== id) : [...value, id];
-    onChange?.(presets.filter((p) => next.includes(p.id)).map((p) => p.id));
-  };
+  // `value` is a list of ids or of { id, required }. Read as objects here, so
+  // a selection stored before this existed still loads.
+  const rows = value.map((v) => (typeof v === 'string' ? { id: v } : v)).filter((v) => v && v.id);
+  const chosen = (id) => rows.find((r) => r.id === id);
+  const requiredOf = (p) => chosen(p.id)?.required ?? p.requiredForDone === true;
+  const emit = (next) => onChange?.(presets
+    .filter((p) => next.some((r) => r.id === p.id))
+    .map((p) => {
+      const row = next.find((r) => r.id === p.id);
+      return { id: p.id, required: row.required ?? p.requiredForDone === true };
+    }));
+  const toggle = (id) => emit(chosen(id) ? rows.filter((r) => r.id !== id) : [...rows, { id }]);
+  // Required for THIS mission, whatever Settings says: whether a reviewer must
+  // sign off belongs to the mission, not to the configuration — a tidy-up and
+  // a change to the budget code do not deserve the same gate.
+  const setRequired = (id, required) => emit(rows.map((r) => (r.id === id ? { ...r, required } : r)));
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 4, ...style }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--sp-3)', flexWrap: 'wrap' }}>
@@ -82,11 +94,24 @@ export function CrewToggles({ presets = [], value = [], onChange, style }) {
           <span key={p.id}
             title={`${p.brief ? `${p.brief}\n\n` : ''}${p.toolPolicy === 'read-only' ? 'Read-only. ' : ''}${p.requiredForDone ? 'Must return PASS before the run counts as done.' : 'Advisory — its verdict does not hold the run.'}`}
             style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <Switch size="sm" checked={value.includes(p.id)} onChange={() => toggle(p.id)} label={p.name} />
+            <Switch size="sm" checked={Boolean(chosen(p.id))} onChange={() => toggle(p.id)} label={p.name} />
             <span onClick={() => toggle(p.id)} style={{ fontSize: 'var(--fs-sm)', color: 'var(--ink-1)', cursor: 'pointer' }}>
               {p.name}
               {p.model && <span style={{ color: 'var(--ink-2)', fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-xs)' }}> · {p.model}</span>}
             </span>
+            {chosen(p.id) && p.kind === 'reviewer' && (
+              <button type="button" onClick={() => setRequired(p.id, !requiredOf(p))}
+                title={requiredOf(p)
+                  ? 'Required: this run cannot be recorded done until this reviewer returns PASS on the final diff. Click to make it advisory.'
+                  : 'Advisory: its verdict is recorded but does not hold the run. Click to require a PASS.'}
+                style={{
+                  border: `1px solid ${requiredOf(p) ? 'var(--status-good)' : 'var(--line)'}`,
+                  background: 'transparent',
+                  color: requiredOf(p) ? 'var(--status-good)' : 'var(--ink-2)',
+                  borderRadius: 'var(--r-pill)', padding: '0 8px', height: 20,
+                  fontSize: 'var(--fs-xs)', letterSpacing: 'var(--ls-caps)', cursor: 'pointer',
+                }}>{requiredOf(p) ? 'required' : 'advisory'}</button>
+            )}
           </span>
         ))}
       </div>
@@ -166,7 +191,10 @@ export function Composer({ folder, defaultBudgetUsd = 5, error, errorAction, bus
     onStart?.({
       mission: mission.trim(), budget, directorModel, workerModel,
       directorProviderId, workerProviderId, browserTools,
-      crew: crewPresets.filter((p) => crew.includes(p.id)).map((p) => p.id),
+      // Objects, not ids: the required flag is this mission's own answer.
+      crew: (crew ?? []).map((v) => (typeof v === 'string'
+        ? { id: v, required: crewPresets.find((p) => p.id === v)?.requiredForDone === true }
+        : v)),
       attachments: files,
     });
   };

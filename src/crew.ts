@@ -179,14 +179,35 @@ export function crewPresetsFrom(global: unknown, project: unknown): CrewPreset[]
  * editing a preset next week must not change what a run that is still going —
  * or one that finished in March — was reviewed against.
  */
-export function freezeCrew(ids: readonly string[], presets: readonly CrewPreset[]): CrewPreset[] {
-  const wanted = new Set(ids);
-  const taken = new Set<string>();
+export interface CrewChoice {
+  id: string;
+  /**
+   * Whether this preset must pass for THIS mission. Absent means the preset's
+   * own setting — the composer sends an answer, older callers send only ids.
+   */
+  required?: boolean;
+}
+
+export function freezeCrew(
+  ids: readonly (string | CrewChoice)[], presets: readonly CrewPreset[],
+): CrewPreset[] {
+  const choices = new Map<string, CrewChoice>();
+  for (const raw of ids) {
+    const choice = typeof raw === 'string' ? { id: raw } : raw;
+    if (!choice || typeof choice.id !== 'string' || !choice.id.trim()) continue;
+    if (!choices.has(choice.id)) choices.set(choice.id, choice);
+  }
   const out: CrewPreset[] = [];
   for (const p of presets) {
-    if (!wanted.has(p.id) || taken.has(p.id)) continue;
-    taken.add(p.id);
-    out.push(copy(p));
+    const choice = choices.get(p.id);
+    if (!choice) continue;
+    const frozen = copy(p);
+    // A gate is a decision about a mission, so the mission's answer wins where
+    // it gave one; a specialist has no verdict to gate on and never does.
+    if (typeof choice.required === 'boolean' && frozen.kind === 'reviewer') {
+      frozen.requiredForDone = choice.required;
+    }
+    out.push(frozen);
   }
   return out;
 }

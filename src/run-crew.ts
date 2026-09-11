@@ -9,7 +9,7 @@
  * surfaces printing verdicts two different ways is how "PASS" comes to mean
  * something slightly different depending on where you read it.
  */
-import { freezeCrew, reviewBlockers, type CrewPreset, type ReviewVerdict } from './crew.js';
+import { freezeCrew, type CrewChoice, reviewBlockers, type CrewPreset, type ReviewVerdict } from './crew.js';
 
 /**
  * The crew to freeze onto a new run, or undefined when there is none.
@@ -22,10 +22,14 @@ import { freezeCrew, reviewBlockers, type CrewPreset, type ReviewVerdict } from 
  */
 export function frozenCrewFor(
   presets: readonly CrewPreset[],
-  ids: readonly string[] | undefined,
+  ids: readonly (string | CrewChoice)[] | undefined,
 ): CrewPreset[] | undefined {
   if (!Array.isArray(ids) || ids.length === 0) return undefined;
-  const clean = ids.filter((id): id is string => typeof id === 'string' && id.trim() !== '');
+  // Ids from an older client, or { id, required } from the composer, which
+  // decides per mission whether a reviewer holds the run.
+  const clean = ids
+    .map((raw) => (typeof raw === 'string' ? { id: raw } : raw))
+    .filter((c): c is CrewChoice => Boolean(c) && typeof c.id === 'string' && c.id.trim() !== '');
   const crew = freezeCrew(clean, presets);
   return crew.length ? crew : undefined;
 }

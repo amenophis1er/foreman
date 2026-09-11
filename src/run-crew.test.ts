@@ -97,3 +97,30 @@ test('reviewReportLines: staleness is claimed only where the diff hash is known'
   ]);
   assert.deepEqual(reviewReportLines(crew, passed, 'old'), ['reviews: Reviewer PASS']);
 });
+
+test('the composer decides whether a reviewer holds this mission', () => {
+  const presets = [
+    { id: 'reviewer', name: 'Reviewer', kind: 'reviewer' as const, model: 'opus', toolPolicy: 'read-only' as const, requiredForDone: true, brief: 'r' },
+    { id: 'security-review', name: 'Security review', kind: 'reviewer' as const, model: 'opus', toolPolicy: 'read-only' as const, requiredForDone: false, brief: 's' },
+    { id: 'runner', name: 'Runner', kind: 'specialist' as const, model: 'opus', toolPolicy: 'default' as const, requiredForDone: false, brief: 'x' },
+  ];
+
+  // Ids alone: the preset's own setting, exactly as before.
+  const byId = frozenCrewFor(presets, ['reviewer', 'security-review']);
+  assert.deepEqual(byId?.map((p) => [p.id, p.requiredForDone]), [['reviewer', true], ['security-review', false]]);
+
+  // This mission says otherwise, both ways.
+  const chosen = frozenCrewFor(presets, [
+    { id: 'reviewer', required: false },
+    { id: 'security-review', required: true },
+  ]);
+  assert.deepEqual(chosen?.map((p) => [p.id, p.requiredForDone]), [['reviewer', false], ['security-review', true]]);
+
+  // A specialist has no verdict to gate on, so it cannot be made to hold a run.
+  const specialist = frozenCrewFor(presets, [{ id: 'runner', required: true }]);
+  assert.equal(specialist?.[0].requiredForDone, false);
+
+  // And the frozen copy is still a copy: editing the preset later changes nothing.
+  presets[0].requiredForDone = false;
+  assert.equal(byId?.[0].requiredForDone, true);
+});
