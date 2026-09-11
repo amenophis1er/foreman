@@ -29,15 +29,18 @@ export function CrewPanel({ agents = [], filter, onFilter, sessionId, details, s
           <React.Fragment key={w.id}>
             {/* A crew preset reads as what it is; the id stays the thing the
                 transcript and the filter key off, and the tooltip carries it. */}
+            {/* A crew preset reads as what it is; the id stays the thing the
+                transcript and the filter key off, and the tooltip carries it. */}
             <AgentRow agent={w.id} label={w.crewName ? `${w.crewName} · ${w.id}` : undefined}
               status={w.status} task={w.task} indent last={i === workers.length - 1}
-              selected={filter === w.id} onSelect={onFilter} />
-            {w.task && (
-              // The worker's own account of where it is (its latest
-              // report_progress), or the brief's first line before it has said
-              // anything. Readable without hovering; the row's tooltip has it too.
-              <div title={w.task} style={{ ...lineStyle, marginLeft: 34 }}>{w.task}</div>
-            )}
+              selected={filter === w.id} onSelect={onFilter}>
+              {w.task && (
+                // The worker's own account of where it is (its latest
+                // report_progress), or the brief's first line before it has said
+                // anything. Inside the row, so the tree line runs past it.
+                <div title={w.task} style={{ ...lineStyle, marginLeft: 34 }}>{w.task}</div>
+              )}
+            </AgentRow>
           </React.Fragment>
         ))}
         {filter && (
