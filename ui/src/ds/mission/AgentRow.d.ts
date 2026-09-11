@@ -4,6 +4,8 @@ import type { CSSProperties } from 'react';
 export interface AgentRowProps {
   /** Agent id, shown verbatim (`director`, `worker-1`). */
   agent: string;
+  /** Shown instead of the id, for a worker that is a named crew preset. */
+  label?: string;
   status?: 'idle' | 'running' | 'done' | 'error' | 'interrupted';
   /** First 500 chars of the worker's brief — becomes the row tooltip. */
   task?: string;

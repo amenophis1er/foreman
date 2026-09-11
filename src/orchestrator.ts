@@ -2298,9 +2298,17 @@ export class MissionRun {
     w.done = new Promise<void>((resolve) => { w.settle = resolve; });
     this.workers.set(workerId, w);
     this.syncWorkersMeta();
+    // A crew preset keeps the worker-N id — every surface already understands
+    // that shape — but it is not an anonymous worker, and a crew strip reading
+    // "worker-2" for the reviewer whose verdict decides the run is the one
+    // place that costs the human something. So the event carries who it is.
+    const preset = overrides?.crewPresetId
+      ? (this.meta.crew ?? []).find((p) => p.id === overrides.crewPresetId)
+      : undefined;
     this.emit('worker_started', {
       id: workerId, task: prompt.slice(0, 200), resumed: Boolean(resumeSessionId),
       ...(overrides?.reason ? { reason: overrides.reason } : {}),
+      ...(preset ? { crewPresetId: preset.id, crewName: preset.name, model: preset.model } : {}),
     });
 
     w.promise = this.runWorker(workerId, prompt, resumeSessionId, overrides)

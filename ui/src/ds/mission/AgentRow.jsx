@@ -3,7 +3,7 @@ import { AgentDot } from '../status/AgentDot';
 import { StatusBadge } from '../status/StatusBadge';
 
 /** A row in the crew list. Workers are indented under the director with a tree line. */
-export function AgentRow({ agent, status = 'running', task, selected, indent, last, onSelect, style }) {
+export function AgentRow({ agent, label, status = 'running', task, selected, indent, last, onSelect, style }) {
   const [hover, setHover] = useState(false);
   return (
     <div style={{ position: 'relative', marginLeft: indent ? 14 : 0 }}>
@@ -28,7 +28,7 @@ export function AgentRow({ agent, status = 'running', task, selected, indent, la
           ...style,
         }}
       >
-        <AgentDot agent={agent} />
+        <AgentDot agent={label || agent} />
         <span style={{ flex: 1, minWidth: 0, fontSize: 'var(--fs-md)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{agent}</span>
         <StatusBadge status={status} />
       </div>

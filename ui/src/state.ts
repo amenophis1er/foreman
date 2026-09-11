@@ -102,7 +102,11 @@ export type Approval = {
 
 /** `options` when the director offered choices — rendered as buttons; typing still works. */
 export type Question = { id: string; question: string; options?: string[]; since?: number };
-export type AgentInfo = { id: string; status: Status; task?: string };
+export type AgentInfo = {
+  id: string; status: Status; task?: string;
+  /** When this worker is a crew preset: its name and the model it runs on. */
+  crewName?: string; crewModel?: string;
+};
 
 /** '' inherits; otherwise an id from GET /models or a full claude-* id. */
 export type ModelChoice = string;
@@ -685,7 +689,12 @@ function applyWire(s: RunView, e: WireEvent): RunView {
       const prev = s.agents.find((x) => x.id === d.id);
       return {
         ...s,
-        agents: [...rest, { id: d.id, status: 'running', task: d.task ?? prev?.task }],
+        agents: [...rest, {
+          id: d.id, status: 'running', task: d.task ?? prev?.task,
+          // A reviewer is a worker with a name: kept on the agent so the crew
+          // strip and the transcript can say which one it is.
+          crewName: d.crewName ?? prev?.crewName, crewModel: d.model ?? prev?.crewModel,
+        }],
         entries: [...s.entries, {
           id: ++seq, ts, agent: d.id, kind: 'system',
           title: d.resumed ? 'resumed' : 'spawned', body: d.task ?? '',
@@ -916,7 +925,7 @@ function activityLine(event: string, d: any): string | null {
     }
     return null;
   }
-  if (event === 'worker_started') return `${d.id} ${d.resumed ? 'resumed' : 'spawned'}`;
+  if (event === 'worker_started') return `${d.crewName ? `${d.crewName} (${d.id})` : d.id} ${d.resumed ? 'resumed' : 'spawned'}`;
   if (event === 'worker_finished') return `${d.id} ${d.status}`;
   if (event === 'worker_progress') return `${d.id}: ${d.blocked ? `BLOCKED — ${d.blocked}` : d.status}`;
   if (event === 'steer') return `you → ${d.to}: ${d.text}`;
