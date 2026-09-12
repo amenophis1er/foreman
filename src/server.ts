@@ -78,7 +78,7 @@ import {
 import { DEFAULT_TOOL_POLICY } from './policy.js';
 import { pathPermitted, requestAllowed } from './guard.js';
 import { BodyError, bodyLimitFor, parseBody } from './http-body.js';
-import { saveAttachments } from './attachments.js';
+import { attachmentPathsIn, copyAttachments, saveAttachments } from './attachments.js';
 import { cloneRepo, looksLikeRepoUrl, parseRepoUrl } from './clone.js';
 import { readMemory } from './memory.js';
 import { budgetAnchor, modelRecords, projectRecord, recordLine } from './track-record.js';
@@ -2620,6 +2620,23 @@ async function startRun(
     // block below is skipped for such a run.
     meta.git = { branch: wt.branch, base: wt.base, baseHead: wt.baseHead };
     await store.writeMeta(meta).catch(() => {});
+    // The files a person attached to this brief. They were saved into the
+    // PROJECT folder, and the brief tells the director to read them at a
+    // project-relative path — which in a fresh worktree names nothing. Copied
+    // rather than read across: one live mission per repository holds the
+    // parent, so a second concurrent mission cannot reach the project folder
+    // at all. Only the ones this brief names, so a mission does not inherit
+    // every attachment anybody ever sent.
+    const attached = attachmentPathsIn(mission);
+    if (attached.length) {
+      const { missing } = await copyAttachments(folder, wt.path, attached);
+      if (missing.length) {
+        emit('run_note', {
+          text: `Could not copy ${missing.length} attached file${missing.length === 1 ? '' : 's'} into this mission's `
+            + `worktree (${missing.join(', ')}); ${missing.length === 1 ? 'it is' : 'they are'} named in the brief but will not be there.`,
+        });
+      }
+    }
     // Both folders changed: the project's checkout gained a worktree, and the
     // new one has git facts of its own that nothing has asked for yet.
     gitInfoCache.delete(folder);

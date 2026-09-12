@@ -157,7 +157,13 @@ export function ProposalCard({
           onClick={() => onStart?.({
             mission: brief.trim(), budget: Number(budget) || budgetUsd,
             directorModel, workerModel, directorProviderId, workerProviderId, browserTools,
-            crew: crewPresets.filter((p) => crew.includes(p.id)).map((p) => p.id),
+            // Objects, not ids, exactly as the Composer sends them: CrewToggles
+            // emits `{ id, required }`, and testing those for a string matched
+            // nothing — so a proposal started with a reviewer toggled on sent
+            // an empty crew and ran with no gate at all, silently.
+            crew: (crew ?? []).map((v) => (typeof v === 'string'
+              ? { id: v, required: crewPresets.find((p) => p.id === v)?.requiredForDone === true }
+              : v)),
           })}>
           {busy ? 'Starting…' : 'Start mission'}
         </Button>
