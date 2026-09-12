@@ -290,8 +290,17 @@ export async function changeFingerprint(folder: string, base?: string | null): P
     // this folder) and can be de-duplicated and handed back to `hash-object`.
     // -z on both, because git C-quotes any path with a quote, a tab or a
     // non-ASCII character otherwise, and a quoted path is not a path.
+    //
+    // `--no-renames`, because rename detection makes the ANSWER depend on
+    // whether the work has been committed yet. A mission that renames a file
+    // without staging it shows up as a deleted source plus an untracked
+    // destination — two paths. Commit it and git recognises the rename and
+    // reports one. The tree is identical either way, so the fingerprint has to
+    // be identical too: with detection on, the closing commit moved the hash
+    // and the post-commit gate interrupted a mission whose PASS was good.
     const changed = (await git(
-      ['diff', '--name-only', '-z', '--relative', '--no-color', '--no-ext-diff', from, '--', '.'], folder, 60_000,
+      ['diff', '--name-only', '-z', '--relative', '--no-renames', '--no-color', '--no-ext-diff', from, '--', '.'],
+      folder, 60_000,
     )).split('\0');
     const untracked = (await git(['ls-files', '--others', '--exclude-standard', '-z'], folder)).split('\0');
     const paths = [...new Set([...changed, ...untracked])]

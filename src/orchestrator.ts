@@ -881,7 +881,21 @@ When finished, end with a concise report of what you did and how you checked it.
 const USAGE_LIMIT_RE = /out of usage credits|usage limit reached|upgrade to increase your usage/i;
 
 /** One worker's outcome, as runWorker hands it back. */
-interface WorkerOutcome { report: string; isError: boolean }
+interface WorkerOutcome {
+  report: string;
+  isError: boolean;
+  /**
+   * When the human answered a stall by retrying this brief on the director's
+   * provider (see askFallback): the worker now carrying it.
+   *
+   * The director is told to supervise that worker, which is enough for an
+   * ordinary task. A REVIEW cannot be left there — requestReviewTool is the
+   * only thing that records a verdict, and it was recording this outcome's
+   * error as a FAIL while the approved retry's PASS landed nowhere. So the
+   * replacement is named here, and the review follows it.
+   */
+  fallbackId?: string;
+}
 
 /** What a worker stopped by the cap is told when its session is picked back up. */
 const WORKER_CONTINUE_PROMPT =
@@ -2282,6 +2296,7 @@ export class MissionRun {
     });
     return {
       isError: true,
+      fallbackId: nextId,
       report: `${outcome.report}\n\nTHE HUMAN CHOSE TO RETRY: the same brief is now running as ${nextId} on ` +
         `${directorLabel}. Supervise ${nextId} with check_workers / wait_for_worker; do not respawn this brief yourself.`,
     };
@@ -2775,7 +2790,28 @@ export class MissionRun {
       crewPresetId: preset.id,
       reason: `review by ${preset.name} (${preset.id})`,
     });
-    const outcome = await w.promise;
+    let outcome = await w.promise;
+    let reviewerId = id;
+    // The human may have answered a stall by approving a retry on the
+    // director's provider. That retry IS this review — the same brief, the
+    // same read-only policy, the same preset — so the verdict comes from it.
+    //
+    // Without this the superseded attempt's error was recorded as the preset's
+    // FAIL and the retry's PASS was recorded nowhere, because this method is
+    // the only thing that writes a verdict: the human approved a review that
+    // then passed, and the gate still held the run. Asking for another review
+    // started again on the provider that had just stalled.
+    //
+    // One hop only, which is all there can be: askFallback stands down for a
+    // worker that is already on the director's provider, so the retry cannot
+    // be offered a retry of its own.
+    if (outcome?.fallbackId) {
+      const retry = this.workers.get(outcome.fallbackId);
+      if (retry?.promise) {
+        reviewerId = outcome.fallbackId;
+        outcome = await retry.promise;
+      }
+    }
 
     const parsed = parseVerdict(outcome?.report ?? '');
     const verdict: ReviewVerdict = {
@@ -2790,8 +2826,11 @@ export class MissionRun {
            `\`VERDICT: PASS\`/\`VERDICT: FAIL\` line, so this counts as a FAIL.` +
            (outcome?.report ? `\n\nWhat it did report:\n${outcome.report}` : ''),
       diffHash: fingerprint,
-      workerId: id,
-      costUsd: this.workers.get(id)?.costUsd,
+      // The worker that actually produced this verdict, which is the retry
+      // when there was one: the transcript entry the human clicks from a
+      // verdict has to be the review they are reading.
+      workerId: reviewerId,
+      costUsd: this.workers.get(reviewerId)?.costUsd,
       at: Date.now(),
     };
     this.meta.reviews = [...(this.meta.reviews ?? []), verdict];

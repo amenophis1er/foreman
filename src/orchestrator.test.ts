@@ -13,7 +13,7 @@ import {
   tokenCapLabel, stopReasonOf, budgetWarnDue, doneAtCap, renderDeckDiff,
 } from './orchestrator.js';
 import { makePolicy, type PendingPermission } from './policy.js';
-import { REVIEWER_TOOL_POLICY, type CrewPreset } from './crew.js';
+import { REVIEWER_TOOL_POLICY, reviewBlockers, type CrewPreset } from './crew.js';
 import { captureBaseline } from './deck.js';
 import { changeFingerprint } from './gitwork.js';
 import type { CanUseTool } from '@anthropic-ai/claude-agent-sdk';
@@ -1299,6 +1299,7 @@ type ReviewSurface = ToolSurface & {
   policyFor(agent: string, override?: ToolPolicy): CanUseTool;
   budgetStopped: boolean;
   workers: Map<string, { id: string; status: string; sessionId?: string; costUsd: number; overrides?: any; crewPresetId?: string }>;
+  launchWorker(id: string, prompt: string, resume?: string, overrides?: any): { promise?: Promise<Outcome> };
 };
 
 /** The crew a human would pick: one required reviewer, read-only. */
@@ -1388,6 +1389,40 @@ test('request_review refuses a run with no crew, and an unknown preset id names 
   assert.match(reply, /No crew preset "nobody"/);
   assert.match(reply, /reviewer, security-review/);
   assert.equal(seen.length, 0, 'a refused review must not spend a worker');
+});
+
+test('a review retried on the director\'s provider is the verdict that counts', async () => {
+  const folder = await reviewableFolder();
+  let attempt = 0;
+  const { t } = crewRun(
+    [reviewerPreset()],
+    async (id, prompt) => {
+      attempt += 1;
+      if (attempt === 1) {
+        // Exactly what askFallback does when the human answers a stall with
+        // "retry once on the director's provider": it launches the same brief
+        // as a new worker and hands back an error that names it.
+        t.launchWorker('worker-2', prompt, undefined, { crewPresetId: 'reviewer', priceRole: 'director' });
+        return { report: `${id} stalled on the worker provider`, isError: true, fallbackId: 'worker-2' };
+      }
+      return { report: 'Read it on the director\'s provider.\nVERDICT: PASS\n- nothing blocking', isError: false };
+    },
+    { folder },
+  );
+
+  const reply = await t.requestReviewTool({ presetId: 'reviewer' });
+
+  // The retry IS the review. Recording the superseded attempt as the preset's
+  // FAIL left an approved, passing review unable to satisfy the gate, and
+  // asking again went back to the provider that had just stalled.
+  assert.equal(t.meta.reviews?.length, 1, 'one verdict for one review, not one per attempt');
+  const v = (t.meta.reviews ?? [])[0];
+  assert.equal(v.pass, true, 'the retry passed, so the preset has a PASS');
+  assert.equal(v.presetId, 'reviewer');
+  assert.equal(v.workerId, 'worker-2', 'attributed to the worker that actually produced it');
+  assert.match(reply, /PASS/, 'and the director is told the review passed');
+  // The gate reads meta.reviews, so nothing is outstanding now.
+  assert.deepEqual(reviewBlockers(t.meta.crew, t.meta.reviews, v.diffHash), []);
 });
 
 test('a PASS is recorded against the current diff, emitted, and pinned to it', async () => {

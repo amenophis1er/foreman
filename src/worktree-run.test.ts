@@ -17,7 +17,7 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import {
   addMissionWorktree, changeFingerprint, closeMissionBranch, gitInfo, resolvePrBase,
 } from './gitwork.js';
@@ -118,6 +118,36 @@ test('a review is pinned to the content, so committing it does not make the PASS
     'committing it does not hide it either — a commit changes nothing about the hash',
   );
   assert.notEqual(afterMore, reviewed, 'the change is still visible to the gate after the commit');
+});
+
+test('a rename survives the closing commit without making the PASS stale', async (t) => {
+  const s = await missionWorktree(t);
+  // A file in the mission's base, and big enough that git will recognise a
+  // rename of it — detection only collapses two paths into one above its
+  // similarity threshold, which is why a small edited file does not show this.
+  const lines = Array.from({ length: 40 }, (_, i) => `line ${i} of a file long enough to be recognised`).join('\n');
+  await writeFile(path.join(s.wt, 'big.txt'), `${lines}\n`);
+  sh(s.wt, 'add', '-A'); sh(s.wt, 'commit', '-q', '-m', 'a file to rename');
+  const base = sh(s.wt, 'rev-parse', 'HEAD').trim();
+
+  // Renamed on the filesystem, the way a crew running `mv` in a shell does:
+  // nothing is staged, so git sees a tracked deletion and an untracked file —
+  // two paths. The closing commit stages it, git recognises the rename and
+  // reports ONE path, and a fingerprint that let it do so changed at the
+  // commit: the post-commit gate then interrupted a mission whose PASS was
+  // good and whose files had not moved since the reviewer read them.
+  await rename(path.join(s.wt, 'big.txt'), path.join(s.wt, 'renamed.txt'));
+  assert.match(sh(s.wt, 'status', '--porcelain'), /\?\? renamed\.txt/, 'the destination is untracked before the commit');
+  const reviewed = await changeFingerprint(s.wt, base);
+  assert.ok(reviewed);
+
+  const closed = await closeMissionBranch(s.wt, { branch: s.branch, base: s.base, baseHead: base }, 'foreman: test');
+  assert.equal(closed.error, undefined);
+  assert.equal(sh(s.wt, 'status', '--porcelain').trim(), '', 'the rename is committed now');
+  assert.equal(
+    await changeFingerprint(s.wt, base), reviewed,
+    'the same tree fingerprints the same whether the rename is committed or not',
+  );
 });
 
 test('a pre-commit hook that rewrites the work is visible to the gate', async (t) => {
