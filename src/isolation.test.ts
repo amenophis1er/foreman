@@ -12,6 +12,7 @@ import {
   repoClaim,
   worktreeRemoval,
   resumeWorktree,
+  worktreeOrphaned,
   type Isolation, worktreeAutoRemove,
 } from './isolation.js';
 
@@ -303,4 +304,19 @@ test('an unknown outcome is not an empty mission: the worktree stays', () => {
   assert.equal(worktreeAutoRemove({ ...clean, commits: 2 }), false, 'a mission that produced commits keeps its checkout');
   assert.equal(worktreeAutoRemove({ ...clean, status: 'interrupted' }), false, 'an interrupted run needs it to resume');
   assert.equal(worktreeAutoRemove({ ...clean, status: 'error' }), false);
+});
+
+test('worktreeOrphaned: only a record confirmed absent is an orphan', () => {
+  assert.equal(worktreeOrphaned({ code: 'ENOENT' }), true, 'no such run directory: the worktree is an orphan');
+  assert.equal(worktreeOrphaned({ code: 'ENOTDIR' }), true, 'nor is there a path to hold one');
+  // The reason this exists. A stat that failed for any other reason says
+  // nothing about whether the run exists, and this decides an `rm -rf` of
+  // somebody's checkout at boot.
+  for (const code of ['EACCES', 'EPERM', 'EIO', 'EBUSY', 'ELOOP', 'EMFILE', 'ETIMEDOUT', 'EAGAIN']) {
+    assert.equal(worktreeOrphaned({ code }), false, `${code} is not evidence the run record is gone`);
+  }
+  // It answered: a directory is a live record, and anything else is something
+  // unexpected — which is not a reason to delete a checkout either.
+  assert.equal(worktreeOrphaned({ isDirectory: true }), false);
+  assert.equal(worktreeOrphaned({ isDirectory: false }), false, 'unexpected is not the same as gone');
 });

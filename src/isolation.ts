@@ -310,6 +310,27 @@ export function worktreeAutoRemove(input: {
 }
 
 /**
+ * Is a worktree directory an orphan — a checkout whose run record is gone?
+ *
+ * Only a record CONFIRMED absent counts. This decides a recursive delete at
+ * boot, and `stat` fails for reasons that have nothing to do with the record
+ * existing: a permissions problem, an I/O error, a network mount that has not
+ * come back yet. Reading any of those as "the run is gone" deleted a worktree
+ * holding work nobody else had — the sweep's stand-down when the run list is
+ * empty does not help here, because that guard is about the list as a whole and
+ * this question is asked per directory.
+ *
+ * `code` is the errno from stat, or undefined when it answered. `isDirectory`
+ * is what it said. A path that exists but is not a directory is NOT an orphan
+ * either: something unexpected is there, and unexpected is not a reason to
+ * delete somebody's checkout.
+ */
+export function worktreeOrphaned(stat: { code?: string; isDirectory?: boolean }): boolean {
+  if (stat.code) return stat.code === 'ENOENT' || stat.code === 'ENOTDIR';
+  return false;
+}
+
+/**
  * Resuming a run that was recorded as running in a worktree.
  *
  * If the worktree is gone — pruned, deleted by hand, a FOREMAN_HOME that moved

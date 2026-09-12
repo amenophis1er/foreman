@@ -100,7 +100,7 @@ import { escapeHtml as escTg } from './notify.js';
 import { RunStore, newRunId } from './store.js';
 import {
   concurrencyLimit, isolationAllowed, isolationChoice, repoClaim, reservationDecision, worktreeAutoRemove,
-  resumeWorktree, worktreePath, worktreeRemoval, type Isolation,
+  resumeWorktree, worktreeOrphaned, worktreePath, worktreeRemoval, type Isolation,
 } from './isolation.js';
 import { preflight, reportPreflight } from './preflight.js';
 import { defaultInstance, discoverInstances, effectiveConfigDir } from './instance.js';
@@ -2537,7 +2537,16 @@ async function startRun(
   const settings = await effectiveSettings(projectId);
   if (origin.scheduleId && origin.scheduleName) scheduleNames.set(origin.scheduleId, origin.scheduleName);
   const meta: RunMeta = {
-    id: newRunId(),
+    // The reservation's ticket IS this run's id. Both come from newRunId(), and
+    // the caller already holds the ticket — which is the only way a dispatcher
+    // can know WHICH mission it just started. Inferring it afterwards ("the
+    // running run that was not running a moment ago") cannot survive two
+    // dispatches into one worktree project: both read the same set, both then
+    // find the same new run, and one of them watches the other's mission.
+    //
+    // Only for a NEW run. A resume takes a fresh ticket for a run that already
+    // has an id, and releaseProject still keys on the ticket either way.
+    id: ticket,
     projectId,
     folder, mission, budgetUsd,
     startedBy: origin.startedBy ?? 'human',
@@ -3519,7 +3528,9 @@ const server = http.createServer(async (req, res) => {
         // The composer is the only place a crew is chosen, so it is the only
         // dispatch path that carries one; unknown ids are dropped downstream.
         Array.isArray(crew) ? crew as string[] : undefined));
-      json(res, 200, { ok: true });
+      // The id of the mission this call started, so a dispatcher does not have
+      // to guess it from what is running a moment later. See startRun.
+      json(res, 200, { ok: true, runId: reserved.ticket });
 
     } else if (url.pathname === '/notify' && req.method === 'GET') {
       // Status, never the token. Mirrors the provider-key rule: the API says
@@ -4504,7 +4515,16 @@ async function pruneOrphanedWorktrees(): Promise<string[]> {
   const recordGone = async (runId: string): Promise<boolean> => {
     let dir: string;
     try { dir = store.runDirectory(runId); } catch { return true; }
-    return !(await stat(dir).then((s) => s.isDirectory()).catch(() => false));
+    // Only a record git-confirmed ABSENT is an orphan — worktreeOrphaned() owns
+    // that rule. A stat that failed for a permissions or I/O reason used to
+    // read the same as "no such run", and this is the guard in front of an
+    // `rm -rf` of somebody's checkout.
+    try {
+      const st = await stat(dir);
+      return worktreeOrphaned({ isDirectory: st.isDirectory() });
+    } catch (err) {
+      return worktreeOrphaned({ code: (err as NodeJS.ErrnoException).code });
+    }
   };
   for (const pd of projectDirs) {
     if (!pd.isDirectory()) continue;

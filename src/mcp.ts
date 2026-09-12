@@ -555,7 +555,7 @@ export function foremanTools(opts: ForemanClientOptions): ToolDef[] {
       // moment ago can be this one.
       const before = new Set((await get<{ runs: RunSummary[] }>(`/runs?projectId=${encodeURIComponent(pid)}`).catch(() => ({ runs: [] as RunSummary[] })))
         .runs.filter((x) => x.status === 'running').map((x) => x.id));
-      const r = await post<{ ok?: boolean; error?: string }>('/run', {
+      const r = await post<{ ok?: boolean; error?: string; runId?: string }>('/run', {
         projectId: pid, mission: brief, budgetUsd, directorModel: director, workerModel: worker, browserTools: browser === true ? true : undefined,
       });
       // A 409 is the server's own refusal and it says which one: a project that
@@ -564,7 +564,24 @@ export function foremanTools(opts: ForemanClientOptions): ToolDef[] {
       // guessing at it.
       if (r.status === 409) return { text: `${p.name} will not take this mission: ${r.json.error ?? 'the project is busy'}. See fleet_status.` };
       if (!r.ok) return { text: `Could not start: ${r.json.error ?? r.status}` };
-      // The run id lands a moment later; read it back so the caller can watch it.
+      // The server says which mission it started. That matters in a project
+      // that runs several at once: inferring it from "what is running now that
+      // was not a moment ago" hands the wrong id to one of two callers that
+      // dispatched at the same time, and every run_status after it watches
+      // somebody else's mission.
+      if (typeof r.json.runId === 'string' && r.json.runId) {
+        const started = r.json.runId;
+        // Read the record back only for its cap, and only to phrase the reply;
+        // the id is already known, so a slow write cannot confuse it.
+        const { runs } = await get<{ runs: RunSummary[] }>(`/runs?projectId=${encodeURIComponent(pid)}`).catch(() => ({ runs: [] as RunSummary[] }));
+        const mine = runs.find((x) => x.id === started);
+        return {
+          text: `Started ${started} on ${p.name}${mine ? `, cap ${usd(mine.budgetUsd)}` : ''}. Watch it with run_status(runId, wait_seconds).`,
+          data: { runId: started, projectId: pid },
+        };
+      }
+      // An older server that does not name it: fall back to reading it back.
+      // `before` is what keeps that honest for a project with more than one.
       for (let i = 0; i < 20; i++) {
         const { runs } = await get<{ runs: RunSummary[] }>(`/runs?projectId=${encodeURIComponent(pid)}`);
         const live = runs.find((x) => x.status === 'running' && !before.has(x.id));
