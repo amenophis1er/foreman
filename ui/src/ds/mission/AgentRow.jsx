@@ -23,7 +23,10 @@ const ELBOW = 16;
 export function AgentRow({ agent, label, status = 'running', task, selected, indent, last, onSelect, children, style }) {
   const [hover, setHover] = useState(false);
   return (
-    <div style={{ position: 'relative', marginLeft: indent ? 14 : 0 }}>
+    // flow-root, because a child's bottom margin would otherwise collapse OUT
+    // of this block: the rail is drawn at 100% of a height that did not include
+    // the last 6px of the description, which is exactly where the line broke.
+    <div style={{ position: 'relative', display: 'flow-root', marginLeft: indent ? 14 : 0 }}>
       {indent && (
         <span aria-hidden style={{
           position: 'absolute', left: -8, top: 0,

@@ -1737,7 +1737,9 @@ export class MissionRun {
     this.meta.costParts = { ...p };
   }
 
-  private addCost(usd: number | undefined, role: AgentRole = 'director', native = false): void {
+  private addCost(
+    usd: number | undefined, role: AgentRole = 'director', native = false, ownProvider = false,
+  ): void {
     if (typeof usd !== 'number') return;
     // `native` is for an agent that runs somewhere else entirely — a crew
     // preset on its own priced provider — where the role's treatment is the
@@ -1750,6 +1752,18 @@ export class MissionRun {
       this.enforceBudget();
       return;
     }
+    // An agent on a provider of its own that is NOT Anthropic-native: a crew
+    // preset behind a gateway. The SDK's dollar figure for it is Anthropic's
+    // table applied to somebody else's endpoint, and the real cost arrives
+    // separately through the run's ledger — so the figure is dropped here.
+    //
+    // The role guard below cannot catch this, because it asks about the ROLE
+    // and this agent is not being served by it: a gatewayed reviewer beside
+    // Anthropic-native workers has no rate card and no gateway ledger under
+    // 'worker', so it fell straight through to `costParts.native` and was
+    // counted twice — once as a fiction, once for real — against a cap that
+    // then stopped the mission on money nobody spent.
+    if (ownProvider) return;
     // Two cases where the SDK's dollar figure is not a fact about this run:
     // a role Foreman prices itself, and a role behind a gateway at all. The
     // second is the one that leaked — Anthropic's table applied to 5.8M
@@ -1975,12 +1989,22 @@ export class MissionRun {
   private worktreeLine(): string {
     const w = this.meta.worktree;
     if (!w) return '';
+    // Whether the grant was actually made. One live mission per repository may
+    // hold the parent (see repoClaim), and the setting can be off — so with two
+    // missions running in one repository the second has no access to it.
+    // Saying otherwise sent that director reading a folder Foreman had not
+    // opened: an approval prompt in a run nobody is watching, or a denial it
+    // reads as a broken environment.
+    const granted = (this.meta.autoRoots ?? []).includes(w.repo);
     return `You are working in a FRESH git worktree of ${w.repo}, made from ${w.base}, at ${w.path}. ` +
       'Dependencies are NOT installed there and no untracked local configuration came with it — no ' +
       'node_modules, no .env, no data directories. Install and set up whatever the work needs; that is ' +
       'expected, not a fault. The project\'s primary checkout is at ' + w.repo + ', where those untracked ' +
-      'local files live, and Foreman has already granted you access to it — read from it freely, but the ' +
-      'mission\'s work belongs in the worktree. That checkout is untouched and stays on whatever branch ' +
+      'local files live, and ' + (granted
+        ? 'Foreman has already granted you access to it — read from it freely, but the mission\'s work belongs in the worktree. '
+        : 'Foreman has NOT opened it for this mission — another mission holds it, or the setting is off. '
+          + 'Do not expect to read it, and do the mission\'s work in the worktree. ') +
+      'That checkout is untouched and stays on whatever branch ' +
       'the human left it on: do not check out or move branches there. ';
   }
 
@@ -2003,9 +2027,15 @@ export class MissionRun {
       ? 'you cannot install anything here and are not meant to. That is how this run started, not ' +
         'a fault in the work, and it is not a finding.'
       : 'install what you need.';
+    // The same caveat the director's line carries: the parent checkout is open
+    // to one mission per repository, and a worker told to read it when it is
+    // closed spends its turn on a denial.
+    const parent = (this.meta.autoRoots ?? []).includes(w.repo)
+      ? 'read from it if you must, but '
+      : 'Foreman has not opened it for this mission, so do not expect to read it; ';
     return `\n\nYou are in a fresh git worktree of ${w.repo}: dependencies are NOT installed here ` +
       `(no node_modules, no .env, no data directories) — ${act} The project's primary ` +
-      `checkout, with those untracked local files, is at ${w.repo}; read from it if you must, but ` +
+      `checkout, with those untracked local files, is at ${w.repo}; ${parent}` +
       `${opts.readOnly ? 'the work you are reviewing is here' : 'do your work here'} and do not move ` +
       'branches there.';
   }
@@ -2417,7 +2447,8 @@ export class MissionRun {
           // director's rates: the tokens went through that gateway.
           this.addUsage(m.usage, overrides?.priceRole ?? 'worker',
             overrides?.nativeCost === true || overrides?.ownProvider === true);
-          this.addCost(m.total_cost_usd as number | undefined, overrides?.priceRole ?? 'worker', overrides?.nativeCost === true);
+          this.addCost(m.total_cost_usd as number | undefined, overrides?.priceRole ?? 'worker',
+            overrides?.nativeCost === true, overrides?.ownProvider === true);
           w.costUsd += (m.total_cost_usd as number | undefined) ?? 0;
         }
         this.emit('message', { agent: workerId, msg });
@@ -2623,6 +2654,19 @@ export class MissionRun {
     };
   }
 
+  /**
+   * The commit a review is measured from: the mission's base, which is also
+   * what the deck diffs against, so the hash covers exactly the change the
+   * reviewer was shown.
+   *
+   * Null for a run with no branch of its own — changeFingerprint then falls
+   * back to HEAD, which reads a commit as a change and so errs towards "not
+   * reviewed" rather than towards a PASS nobody earned.
+   */
+  private reviewBase(): string | null {
+    return this.meta.git?.baseHead ?? null;
+  }
+
   private async requestReviewTool({ presetId, notes }: { presetId: string; notes?: string }): Promise<string> {
     const crew = this.meta.crew ?? [];
     if (!crew.length) {
@@ -2643,7 +2687,7 @@ export class MissionRun {
     // PASS is PINNED TO is the working tree itself — see changeFingerprint.
     // A review that cannot be pinned is not worth having: it would clear the
     // gate for a diff nobody can prove was the one read.
-    const fingerprint = await changeFingerprint(this.meta.folder);
+    const fingerprint = await changeFingerprint(this.meta.folder, this.reviewBase());
     if (fingerprint === null) {
       return 'Foreman cannot read what this run has changed (the folder is not a git repository, or git ' +
         'would not answer), so a review cannot be pinned to it and would not clear the gate. Verify the ' +
@@ -2775,7 +2819,7 @@ export class MissionRun {
     // `baseline.kind === 'none'` and no files, which would hash like a clean
     // tree and let any PASS stand. So the gate asks git directly, and treats
     // "cannot tell" as "not reviewed" rather than as "unchanged".
-    const fingerprint = await changeFingerprint(this.meta.folder);
+    const fingerprint = await changeFingerprint(this.meta.folder, this.reviewBase());
     if (fingerprint === null) {
       return {
         blockers: required.map((p) => ({ presetId: p.id, name: p.name, reason: 'missing' as const })),

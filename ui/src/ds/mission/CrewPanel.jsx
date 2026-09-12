@@ -29,8 +29,6 @@ export function CrewPanel({ agents = [], filter, onFilter, sessionId, details, s
           <React.Fragment key={w.id}>
             {/* A crew preset reads as what it is; the id stays the thing the
                 transcript and the filter key off, and the tooltip carries it. */}
-            {/* A crew preset reads as what it is; the id stays the thing the
-                transcript and the filter key off, and the tooltip carries it. */}
             <AgentRow agent={w.id} label={w.crewName ? `${w.crewName} · ${w.id}` : undefined}
               status={w.status} task={w.task} indent last={i === workers.length - 1}
               selected={filter === w.id} onSelect={onFilter}>

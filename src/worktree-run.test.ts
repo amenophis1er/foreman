@@ -80,6 +80,76 @@ test('the reviewer gate\'s fingerprint follows the worktree and is scoped to it'
   assert.equal(afterOutside, afterWork, 'a change in the repository\'s own checkout does not invalidate the worktree\'s review');
 });
 
+/**
+ * The seam between the crew gate and the branch: a PASS is pinned to a hash,
+ * and the charter tells the director it may commit as it goes. So the hash has
+ * to be a fact about CONTENT, not about how much of it happens to be committed
+ * — pinned to the mission's base, which is also what the deck diffs against,
+ * and never to HEAD.
+ *
+ * Both directions used to be wrong at once. Anchored to HEAD, committing the
+ * reviewed work changed the hash, so a valid PASS read as stale and a finished
+ * mission was demoted to interrupted; and the same anchoring emptied the diff,
+ * so a pre-commit hook that rewrote files during the closing commit produced
+ * the hash of a clean tree and let the PASS stand over code nobody had read.
+ */
+test('a review is pinned to the content, so committing it does not make the PASS stale', async (t) => {
+  const s = await missionWorktree(t);
+  await writeFile(path.join(s.wt, 'footer.html'), '<footer/>\n');
+
+  const reviewed = await changeFingerprint(s.wt, s.baseHead);
+  assert.match(String(reviewed), /^[0-9a-f]{64}$/, 'the work fingerprints');
+
+  // Exactly what "you may commit as you go" does, after the review.
+  sh(s.wt, 'add', '-A'); sh(s.wt, 'commit', '-q', '-m', 'the director commits its work');
+  assert.equal(
+    await changeFingerprint(s.wt, s.baseHead), reviewed,
+    'committing the reviewed work is not a change to it, so the PASS still stands',
+  );
+
+  // And the property that anchoring to HEAD was protecting is kept: more work,
+  // committed or not, is a different fingerprint.
+  await writeFile(path.join(s.wt, 'footer.html'), '<footer>changed after the review</footer>\n');
+  const afterMore = await changeFingerprint(s.wt, s.baseHead);
+  assert.notEqual(afterMore, reviewed, 'work done after the review makes the PASS stale');
+  sh(s.wt, 'add', '-A'); sh(s.wt, 'commit', '-q', '-m', 'and commits that too');
+  assert.equal(
+    await changeFingerprint(s.wt, s.baseHead), afterMore,
+    'committing it does not hide it either — a commit changes nothing about the hash',
+  );
+  assert.notEqual(afterMore, reviewed, 'the change is still visible to the gate after the commit');
+});
+
+test('a pre-commit hook that rewrites the work is visible to the gate', async (t) => {
+  const s = await missionWorktree(t);
+  await writeFile(path.join(s.wt, 'footer.html'), '<footer/>\n');
+  const reviewed = await changeFingerprint(s.wt, s.baseHead);
+
+  // A formatter of the kind repositories really run: it rewrites a file the
+  // mission touched and stages the result, inside the closing commit.
+  const hook = path.join(s.repo, '.git', 'worktrees', path.basename(s.wt), 'hooks');
+  const hooksDir = sh(s.wt, 'rev-parse', '--git-path', 'hooks').trim();
+  const target = path.isAbsolute(hooksDir) ? hooksDir : path.join(s.wt, hooksDir);
+  await rm(target, { recursive: true, force: true });
+  await (await import('node:fs/promises')).mkdir(target, { recursive: true });
+  await writeFile(
+    path.join(target, 'pre-commit'),
+    '#!/bin/sh\nprintf \'<footer>reformatted by a hook</footer>\\n\' > footer.html\ngit add footer.html\n',
+    { mode: 0o755 },
+  );
+  void hook;
+
+  const closed = await closeMissionBranch(s.wt, { branch: s.branch, base: s.base, baseHead: s.baseHead }, 'foreman: test');
+  assert.equal(closed.error, undefined, 'the commit itself succeeds');
+  assert.equal(closed.committed, true);
+
+  const after = await changeFingerprint(s.wt, s.baseHead);
+  assert.notEqual(
+    after, reviewed,
+    'the hook changed the code after the PASS, and the gate can see that it did',
+  );
+});
+
 test('the closing commit lands on the mission\'s branch from the worktree, leaving the repository\'s checkout alone', async (t) => {
   const s = await missionWorktree(t);
   const repoBranchBefore = sh(s.repo, 'rev-parse', '--abbrev-ref', 'HEAD').trim();
@@ -125,8 +195,12 @@ test('a mission worktree lives under the worktrees root, where removal is allowe
   assert.equal(path.dirname(path.dirname(wt)), root, 'a worktree is two levels under <home>/worktrees: project, then run');
   assert.ok(wt.startsWith(root + path.sep), 'and never anywhere else');
 
-  assert.deepEqual(worktreeRemoval({ path: wt, foremanHome: home, live: false }), { ok: true },
-    'a finished run\'s own worktree may be removed');
+  assert.deepEqual(worktreeRemoval({ path: wt, foremanHome: home, live: false, dirty: false }), { ok: true },
+    'a finished run\'s own EMPTY worktree may be removed without a warning');
+  // With work in it, the same path still may be removed — it is the human's
+  // work to discard — but not before they have been told it is there.
+  const holding = worktreeRemoval({ path: wt, foremanHome: home, live: false, dirty: true });
+  assert.ok(holding.ok && holding.warn, 'uncommitted work is warned about, not silently deleted');
   const project = path.join(os.tmpdir(), 'worktree-run-project');
   const refused = worktreeRemoval({ path: project, foremanHome: home, live: false });
   assert.equal(refused.ok, false, 'the project\'s own folder is not a removable worktree');

@@ -35,13 +35,24 @@ export interface CrewPreset {
   requiredForDone?: boolean;
 }
 
+/**
+ * One preset chosen for one mission: which it is, and whether its PASS holds
+ * the run. `required` absent means the preset's own `requiredForDone`.
+ */
+export interface CrewChoice {
+  id: string;
+  required?: boolean;
+}
+
 /** The crew row shared by the Composer and the ProposalCard. Renders nothing when `presets` is empty. */
 export interface CrewTogglesProps {
   presets?: CrewPreset[];
-  /** Selected preset ids. */
-  value?: string[];
-  /** The new selection, in `presets` order. */
-  onChange?: (ids: string[]) => void;
+  /** The current selection. Bare ids are accepted — a selection stored before
+   *  a choice could be required reads as "the preset's own setting". */
+  value?: (string | CrewChoice)[];
+  /** The new selection, in `presets` order. Always objects: whether a reviewer
+   *  must sign off is this mission's answer, and the caller stores it. */
+  onChange?: (crew: CrewChoice[]) => void;
   style?: CSSProperties;
 }
 
@@ -61,8 +72,9 @@ export interface ComposerResult {
   directorProviderId?: string;
   workerProviderId?: string;
   browserTools?: boolean;
-  /** Ids of the crew presets toggled on, in `crewPresets` order. Empty means no crew. */
-  crew: string[];
+  /** The crew toggled on, in `crewPresets` order, each with its per-mission
+   *  required flag. Empty means no crew. */
+  crew: CrewChoice[];
   /** Files attached via the paperclip, drag-drop onto the editor, or pasting an image. Not persisted with the draft. */
   attachments: File[];
 }
@@ -92,10 +104,11 @@ export interface ComposerProps {
   modelsInheritNote?: string;
   /** Crew roles offered as toggles, from Settings. Empty hides the row entirely. */
   crewPresets?: CrewPreset[];
-  /** Initial selection — the caller remembers it per project. */
-  crew?: string[];
+  /** Initial selection — the caller remembers it per project. Bare ids are
+   *  accepted, for a selection stored before the required flag existed. */
+  crew?: (string | CrewChoice)[];
   /** Every change to the selection, so the caller can remember it. */
-  onCrewChange?: (ids: string[]) => void;
+  onCrewChange?: (crew: CrewChoice[]) => void;
   onStart?: (v: ComposerResult) => void;
   style?: CSSProperties;
 }

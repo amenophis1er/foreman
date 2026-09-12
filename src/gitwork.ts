@@ -9,7 +9,7 @@
  * the button that says so — once, for that branch, to open the pull request.
  */
 import path from 'node:path';
-import { mkdir, readdir, readFile, readlink, stat } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, readlink, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import type { ReviewVerdict } from './crew.js';
@@ -181,10 +181,27 @@ export function worktreeGrant(
  * Deliberately not computed from the deck: the deck is a *view* — it stops at
  * 200 files and carries no binary content — so a change to the 201st file, or
  * a swapped image, would leave a deck-derived hash identical and a stale PASS
- * looking current. This asks git instead: the full diff against HEAD including
- * binary deltas, plus the blob hash of every untracked file. Null when the
- * folder is not a repository or git will not answer, which callers must treat
- * as "cannot verify", never as "nothing changed".
+ * looking current. This asks git instead: the full diff against the mission's
+ * BASE commit including binary deltas, plus the blob hash of every untracked
+ * file. Null when the folder is not a repository or git will not answer, which
+ * callers must treat as "cannot verify", never as "nothing changed".
+ *
+ * `base` is the commit the run started from — the same one the deck diffs
+ * against (see deck.ts's `baseline.head`), so the hash covers exactly the
+ * change the reviewer was shown. It matters that it is the base and not HEAD:
+ * the charter tells the director it may commit as it goes, and a diff against
+ * HEAD changes every time it does. Reviewed work that is then committed
+ * unchanged used to hash differently — a valid PASS read as stale and a
+ * finished mission was demoted to interrupted — while a pre-commit hook that
+ * rewrote files during the closing commit moved HEAD and emptied the diff,
+ * which hashed the same as a clean tree and let a PASS stand over content
+ * nobody had read. Anchoring to the base makes the hash a fact about CONTENT:
+ * committing it does not change it, and changing it does.
+ *
+ * Without a base — a run with no branch of its own — the comparison falls back
+ * to HEAD and includes HEAD's sha, which is the conservative reading: a commit
+ * then reads as a change, so the gate errs towards "not reviewed" rather than
+ * towards a PASS nobody earned.
  */
 /** git's empty tree, for diffing a repository that has no commit yet. */
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
@@ -243,42 +260,123 @@ async function walkFingerprint(folder: string): Promise<string | null> {
   return createHash('sha256').update(parts.join('\n')).digest('hex');
 }
 
-export async function changeFingerprint(folder: string): Promise<string | null> {
+export async function changeFingerprint(folder: string, base?: string | null): Promise<string | null> {
   try {
     const inside = await git(['rev-parse', '--is-inside-work-tree'], folder).catch(() => '');
     if (inside.trim() !== 'true') return walkFingerprint(folder);
-    // HEAD is part of the fingerprint, not just the dirty tree: a director
-    // that commits its work after a PASS leaves `git diff HEAD` empty, and a
-    // fingerprint of the diff alone would call the new commit unchanged and
-    // let the old PASS stand.
-    // A repository with no commit yet has no HEAD to diff against, and a
+    // The mission's base, when it has one and this repository still has it.
+    // A base that no longer resolves (history rewritten under the run) is not
+    // usable, and the HEAD fallback below is the safe reading of it.
+    const pinned = base && await git(['rev-parse', '--verify', '--quiet', base], folder)
+      .then(() => true).catch(() => false) ? base : null;
+    // A repository with no commit yet has no HEAD to compare against, and a
     // mission that starts one is ordinary — so the comparison falls back to
     // git's empty tree rather than failing, which would make every run with a
     // required reviewer impossible to finish until someone committed.
-    const head = (await git(['rev-parse', 'HEAD'], folder).catch(() => '')).trim();
-    // Scoped to this folder, like the deck: a project linked as a subdirectory
-    // of a bigger repository must not have its review invalidated because a
-    // sibling project changed. `ls-files` below is already limited to the cwd.
-    const tracked = await git(
-      ['diff', head || EMPTY_TREE, '--binary', '--no-color', '--no-ext-diff', '--', '.'], folder, 60_000,
-    );
-    // -z, because `ls-files` C-quotes any path with a quote, a tab or a
-    // non-ASCII character, and a quoted path handed back to `hash-object`
-    // fails — which used to leave those files with no content in the hash at
-    // all, so edits to them were invisible to the gate.
-    const untracked = (await git(['ls-files', '--others', '--exclude-standard', '-z'], folder))
-      .split('\0')
+    const head = pinned ? null : ((await git(['rev-parse', 'HEAD'], folder).catch(() => '')).trim() || null);
+    const from = pinned ?? head ?? EMPTY_TREE;
+    // Every path that differs from the comparison point, hashed by the content
+    // that is in the working tree RIGHT NOW — not by the text of a diff.
+    //
+    // That distinction is the whole rule. A diff renders the same file two
+    // different ways depending on whether it is tracked yet: as an untracked
+    // blob before a commit, as a diff hunk after one. So a fingerprint built
+    // from diff text moved when the director committed work it had already
+    // shown the reviewer, and a PASS on unchanged code read as stale. Asking
+    // each path for its content answers the question the gate actually has —
+    // "is this the code that was reviewed?" — and a commit does not change it.
+    //
+    // `--relative` on both halves, so the paths are spelled the same way (from
+    // this folder) and can be de-duplicated and handed back to `hash-object`.
+    // -z on both, because git C-quotes any path with a quote, a tab or a
+    // non-ASCII character otherwise, and a quoted path is not a path.
+    const changed = (await git(
+      ['diff', '--name-only', '-z', '--relative', '--no-color', '--no-ext-diff', from, '--', '.'], folder, 60_000,
+    )).split('\0');
+    const untracked = (await git(['ls-files', '--others', '--exclude-standard', '-z'], folder)).split('\0');
+    const paths = [...new Set([...changed, ...untracked])]
       // The mission doc and the crew's scratch space are Foreman's own and
-      // change constantly; they are not the work under review.
-      .filter((p) => p && !p.startsWith('.foreman/'));
-    const parts: string[] = [`HEAD\0${head || 'none'}`, tracked];
-    for (const p of untracked.sort()) {
-      // No catch: a file whose hash cannot be read is a fingerprint that
-      // cannot be trusted, and the honest answer is "cannot verify".
-      const blob = await git(['hash-object', '--', p], folder);
-      parts.push(`${p}\0${blob.trim()}`);
+      // change constantly; they are not the work under review, and the deck
+      // does not show them to the reviewer either.
+      .filter((p) => p && !p.startsWith('.foreman/') && p !== '.foreman')
+      .sort();
+    // The comparison point is part of the hash — two runs from different bases
+    // must not collide — and which KIND of point it was, so a pinned hash and
+    // a HEAD-relative one can never be mistaken for each other.
+    const parts: string[] = [pinned ? `BASE\0${pinned}` : `HEAD\0${head || 'none'}`];
+    // What each path IS, before anything is hashed: lstat, not stat, so a
+    // symlink is judged as a link and not as whatever it points at.
+    type Entry = { p: string; line: string } | { p: string; hashMe: true };
+    const entries: Entry[] = [];
+    for (const p of paths) {
+      const full = path.resolve(folder, p);
+      const st = await lstat(full).catch(() => null);
+      // A path that differs from the base and is not there any more was
+      // deleted, which is a change like any other with no blob to hash.
+      if (!st) { entries.push({ p, line: `${p}\0deleted` }); continue; }
+      if (st.isSymbolicLink()) {
+        // Retargeting a link changes what the project is without changing a
+        // byte of content, and `hash-object` would follow it and see no
+        // difference — so the link's target goes into the hash instead,
+        // exactly as walkFingerprint does above.
+        const target = await readlink(full).catch(() => null);
+        // A link that cannot be read is a fingerprint that cannot be trusted.
+        if (target === null) return null;
+        entries.push({ p, line: `${p}\0link\0${target}` });
+        continue;
+      }
+      // A file replaced by a directory (or a socket, or a device) has no blob
+      // either, and `hash-object` would fail on it. Recorded as the change of
+      // shape it is rather than failing the whole fingerprint.
+      if (!st.isFile()) { entries.push({ p, line: `${p}\0not-a-file` }); continue; }
+      entries.push({ p, hashMe: true });
+    }
+    // Hashed in batches rather than one process per file: a refactor touching
+    // several hundred files is ordinary, and the gate asks this question at
+    // every review request and again at the end of the run.
+    const blobs = new Map<string, string>();
+    const files = entries.filter((e): e is { p: string; hashMe: true } => 'hashMe' in e).map((e) => e.p);
+    for (let i = 0; i < files.length; i += 200) {
+      const chunk = files.slice(i, i + 200);
+      // No catch: a file that exists and whose hash cannot be read is a
+      // fingerprint that cannot be trusted, and the honest answer for the
+      // whole thing is then "cannot verify" — see the outer catch. A short
+      // answer is the same kind of failure, so it throws rather than guessing
+      // which hash belongs to which path.
+      const out = (await git(['hash-object', '--', ...chunk], folder, 60_000)).split('\n').map((l) => l.trim()).filter(Boolean);
+      if (out.length !== chunk.length) {
+        throw new Error(`git hash-object answered ${out.length} hashes for ${chunk.length} paths`);
+      }
+      chunk.forEach((p, j) => blobs.set(p, out[j]));
+    }
+    for (const e of entries) {
+      parts.push('line' in e ? e.line : `${e.p}\0${blobs.get(e.p)}`);
     }
     return createHash('sha256').update(parts.join('\n')).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether this checkout holds work no commit has: true dirty, false clean,
+ * NULL when git would not answer.
+ *
+ * `dirtyPaths` cannot be used where the answer guards a delete — it swallows
+ * its own failures and returns `[]`, so a git that could not run reads exactly
+ * like a clean tree. In front of `git worktree remove --force` that difference
+ * is somebody's uncommitted work, so this reports the three states there
+ * really are and lets the caller treat the third as "assume there is
+ * something".
+ *
+ * Untracked files count, and ignored ones do not: `.env` and a data directory
+ * are the human's own and would not have been committed by the mission either,
+ * while an untracked source file is work.
+ */
+export async function uncommittedState(folder: string): Promise<boolean | null> {
+  try {
+    const out = await git(['status', '--porcelain', '--untracked-files=normal'], folder);
+    return out.trim().length > 0;
   } catch {
     return null;
   }

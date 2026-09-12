@@ -58,6 +58,14 @@ export type Entry = {
 };
 
 /**
+ * One preset chosen for one mission: which it is, and whether its PASS holds
+ * this run. `required` absent means the preset's own `requiredForDone` — the
+ * composer sends an answer, older stored selections and older clients send
+ * only ids, and both shapes are read wherever a choice is loaded.
+ */
+export type CrewChoice = { id: string; required?: boolean };
+
+/**
  * A crew preset frozen onto a run at dispatch. Standing configuration — the
  * mission opts in, Settings edits it, no run surface may change it.
  */
@@ -668,7 +676,14 @@ function applyWire(s: RunView, e: WireEvent): RunView {
       return {
         ...s,
         entries: [...s.entries, {
-          id: ++seq, ts, agent: 'system', kind: (e.event === 'git_committed' && d.error) || e.event === 'git_note' ? 'error' : 'system',
+          // `git_note` used to mean only "git would not do what was asked", so
+          // every one of them was painted as an error. Since worktrees it also
+          // carries plain reports — a worktree removed, a worktree kept for a
+          // resume — and those read as four failures at the end of a mission
+          // that had none. The emitter says which it is; only a note that
+          // actually failed is an error.
+          id: ++seq, ts, agent: 'system',
+          kind: ((e.event === 'git_committed' || e.event === 'git_note') && d.error) ? 'error' : 'system',
           title: e.event === 'git_branch' ? `branch · ${String(d.branch ?? '')}` : e.event === 'git_committed' ? 'branch closed' : e.event === 'run_note' ? 'note' : 'git',
           body: String(d.text ?? ''),
         }],
@@ -1079,7 +1094,7 @@ export type MissionProposal = {
   /** The planner's one line on why those two, shown beside the pickers. */
   modelRationale?: string;
   /** Crew preset ids the planner suggests; the card's toggles start there. */
-  crew?: string[];
+  crew?: (string | CrewChoice)[];
   createdAt: number;
 };
 
@@ -1529,8 +1544,12 @@ export const api = {
     /** Where each role runs, from the picked model. Absent = the project's provider. */
     directorProviderId?: string; workerProviderId?: string;
     browserTools?: boolean;
-    /** Crew preset ids the human toggled on. Absent or empty means no crew. */
-    crew?: string[];
+    /**
+     * The crew the human toggled on, as `{ id, required }` — or bare ids from
+     * a client that predates the per-mission required flag. The server reads
+     * both (frozenCrewFor in src/run-crew.ts).
+     */
+    crew?: (string | CrewChoice)[];
     /** Start even though the checkout has uncommitted changes (see the dirty-checkout refusal). */
     allowDirty?: boolean;
   } = {}) =>

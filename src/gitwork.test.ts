@@ -284,6 +284,19 @@ test('the fingerprint is scoped to the project folder, and sees a retargeted sym
   await writeFile(path.join(project, 'index.ts'), 'export const a = 2;\n');
   assert.notEqual(await changeFingerprint(project), reviewed, 'its own change still counts');
 
+  // In a repository, a retargeted link is a change too. `git hash-object`
+  // FOLLOWS a link, so hashing what it points at would call a repointed link
+  // unchanged whenever the two targets happen to hold the same bytes.
+  await writeFile(path.join(project, 'a.txt'), 'same\n');
+  await writeFile(path.join(project, 'b.txt'), 'same\n');
+  await symlink('a.txt', path.join(project, 'current'));
+  const pointingAtA = await changeFingerprint(project);
+  assert.ok(pointingAtA);
+  await unlink(path.join(project, 'current'));
+  await symlink('b.txt', path.join(project, 'current'));
+  assert.notEqual(await changeFingerprint(project), pointingAtA,
+    'a link repointed at identical content is still a change to the tree');
+
   // Non-git folder: a symlink is neither file nor directory, and retargeting
   // one changes the project without changing any content.
   const plain = await mkdtemp(path.join(os.tmpdir(), 'links-'));

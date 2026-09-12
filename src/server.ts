@@ -85,8 +85,8 @@ import { budgetAnchor, modelRecords, projectRecord, recordLine } from './track-r
 import { reconcileRole } from './role-provider.js';
 import { detectBrowser, installChromium } from './browser.js';
 import { frozenDeck, frozenMissionDoc, parkMissionDoc, restoreMissionDoc, snapshotRun } from './snapshot.js';
-import { addMissionWorktree, closeMissionBranch, compareUrl, createPullRequest, dirtyPaths, ensureMissionBranch, ghReady, gitInfo, removeMissionWorktree, resolvePrBase, worktreeBranchMerged, worktreeGrant, worktreeParent, missionBranchName, prDraft, pullRequestState, pushBranch, renameMissionBranch, startMissionBranch, type GitInfo } from './gitwork.js';
-import { crewPresetsFrom, type CrewPreset } from './crew.js';
+import { addMissionWorktree, changeFingerprint, closeMissionBranch, compareUrl, createPullRequest, dirtyPaths, ensureMissionBranch, ghReady, gitInfo, removeMissionWorktree, resolvePrBase, uncommittedState, worktreeBranchMerged, worktreeGrant, worktreeParent, missionBranchName, prDraft, pullRequestState, pushBranch, renameMissionBranch, startMissionBranch, type GitInfo } from './gitwork.js';
+import { crewPresetsFrom, reviewBlockers, type CrewPreset } from './crew.js';
 import { frozenCrewFor, reviewReportLines, reviewedByNames } from './run-crew.js';
 import { detectTailscale, tailnetUrl } from './tailscale.js';
 import { checkForUpdate, currentVersion, type UpdateInfo } from './update.js';
@@ -1973,10 +1973,14 @@ async function driveRun(
     // Only roles that actually go through a gateway are counted there; a
     // native role's tokens arrive on the SDK's own result message, and adding
     // both would double every one of them.
+    // Resolved once: this reads every crew preset's provider off disk, and
+    // both the ledger-polling question and the run's per-preset bases are
+    // asked of the same answer.
+    const crewBases = await crewBasesFor(meta);
     gatewayRoles = {
       // A crew preset on a gateway sends its tokens to the same ledger, so
       // polling has to run even when both ordinary roles are native.
-      crew: Object.values(await crewBasesFor(meta) ?? {}).some((c) => !c.native),
+      crew: Object.values(crewBases ?? {}).some((c) => !c.native),
       director: directorProvider.wire !== 'anthropic-native',
       worker: workerProvider.wire !== 'anthropic-native',
     };
@@ -1986,7 +1990,7 @@ async function driveRun(
       : await roleCost(workerProvider, meta.workerModel);
     roleBasis = combineBasis(directorCost.basis, workerCost.basis);
     prices = { director: directorCost.price, worker: workerCost.price };
-    roleBases = { director: directorCost.basis, worker: workerCost.basis, crew: await crewBasesFor(meta) };
+    roleBases = { director: directorCost.basis, worker: workerCost.basis, crew: crewBases };
   } catch (err) {
     meta.status = 'error';
     meta.endedAt = Date.now();
@@ -2094,6 +2098,42 @@ async function driveRun(
             ? `Could not commit the mission's work on ${closed.branch}: ${closed.error}`
             : `${closed.committed ? `Committed the mission's work as ${closed.commit}` : 'Nothing left to commit'} — ${closed.branch} is ${ahead} commit${ahead === 1 ? '' : 's'} ahead of ${closed.base}. Merge or open a pull request when you are ready; Foreman does neither.`,
         });
+        // The closing commit runs the repository's hooks — `git commit` here is
+        // not `--no-verify` — and a pre-commit hook that reformats or stages
+        // files changes the code AFTER the reviewer gate accepted it. The run
+        // would keep its 'done' and wear the reviewed badge over content nobody
+        // read, which is the same hole as a stale PASS, entered from the other
+        // end. So the gate is asked once more, against the tree as it now
+        // stands.
+        //
+        // Only where a commit actually happened, and only for a run with a
+        // required reviewer: the fingerprint is anchored to the mission's base
+        // (see changeFingerprint), so a commit that preserved the content
+        // hashes identically and this costs one git call and changes nothing.
+        if (closed.committed && !closed.error && (meta.crew ?? []).some((p) => p.requiredForDone)) {
+          const after = await changeFingerprint(meta.folder, meta.git.baseHead ?? null);
+          // Null is "cannot verify", which is not grounds to undo a status the
+          // gate already granted on a hash it could read: the gate itself
+          // fails closed at the moment it matters, and demoting a finished run
+          // because git went quiet afterwards would strand it.
+          const blockers = after === null ? [] : reviewBlockers(meta.crew, meta.reviews, after);
+          if (blockers.length) {
+            meta.status = 'interrupted';
+            await store.writeMeta(meta).catch(() => {});
+            emit('mission_unreviewed', {
+              blockers,
+              text: 'The closing commit changed the mission\'s files — a pre-commit hook rewrote or staged '
+                + `something — so ${blockers.map((b) => b.name).join(', ')} no longer `
+                + `${blockers.length === 1 ? 'has' : 'have'} a PASS on the code this run actually ends with. `
+                + 'This run is not done. Resume to continue it.',
+            });
+            // The orchestrator has already said 'done' down this channel: the
+            // closing commit happens after the run ends. So the corrected
+            // status is sent again, or a page that is open keeps the badge the
+            // record no longer agrees with.
+            emit('run_finished', { status: meta.status, costUsd: meta.costUsd });
+          }
+        }
       }
       // What becomes of the worktree. Only a run that FINISHED and left no commit
       // is cleaned up: an empty checkout is nothing but clutter, and the branch
@@ -2112,16 +2152,22 @@ async function driveRun(
         // A closing commit that failed leaves an unknown outcome, not an empty
         // mission — see worktreeAutoRemove. The tree is asked directly, because
         // "nothing was committed" and "nothing is there" are different facts.
-        const leftovers = await dirtyPaths(wt.path, 1).catch(() => null);
+        //
+        // uncommittedState, not dirtyPaths: dirtyPaths swallows its own
+        // failures and answers `[]`, so a git that could not run read exactly
+        // like a clean tree and worktreeAutoRemove's "nobody could look" branch
+        // was unreachable from here. The distinction is the whole point of the
+        // rule, so the call site has to be able to make it.
+        const leftovers = await uncommittedState(wt.path);
         if (worktreeAutoRemove({
           status: meta.status,
           closeError: closeOutcome?.error ?? null,
           commits: typeof meta.git?.commits === 'number' ? meta.git.commits : undefined,
-          dirty: leftovers === null ? undefined : leftovers.length > 0,
+          dirty: leftovers ?? undefined,
         })) {
           const failed = await removeMissionWorktree(wt.repo, wt.path);
           if (failed) {
-            emit('git_note', { text: `Could not remove this mission's empty worktree at ${wt.path}: ${failed}. It is safe to delete by hand.` });
+            emit('git_note', { error: true, text: `Could not remove this mission's empty worktree at ${wt.path}: ${failed}. It is safe to delete by hand.` });
           } else {
             wt.removedAt = Date.now();
             await store.writeMeta(meta).catch(() => {});
@@ -2421,7 +2467,7 @@ async function grantWorktreeParent(
     await store.writeMeta(meta).catch(() => {});
   }
   for (const p of withdrawn) {
-    emit('git_note', { text: `Closed ${p} again: ${decision.reason ?? 'Foreman no longer opens it for this mission'}. The crew will ask before it steps outside the mission folder.` });
+    emit('git_note', { error: true, text: `Closed ${p} again: ${decision.reason ?? 'Foreman no longer opens it for this mission'}. The crew will ask before it steps outside the mission folder.` });
   }
   if (decision.grant && !previous.includes(decision.grant)) {
     emit('root_allowed', {
@@ -2429,7 +2475,7 @@ async function grantWorktreeParent(
       reason: 'this mission runs in a worktree of that repository',
     });
   } else if (!decision.grant && decision.reason && !withdrawn.length) {
-    emit('git_note', { text: `Left closed: ${decision.reason}. The crew will ask before it steps outside the mission folder.` });
+    emit('git_note', { error: true, text: `Left closed: ${decision.reason}. The crew will ask before it steps outside the mission folder.` });
   }
 }
 
@@ -2582,7 +2628,7 @@ async function startRun(
     const g = await startMissionBranch(folder, mission, meta.id);
     const emit = makeEmitter(meta.id, projectId);
     if ('error' in g) {
-      if (g.error !== 'not a git repository') emit('git_note', { text: `Could not give this mission its own branch (${g.error}); running on the current branch.` });
+      if (g.error !== 'not a git repository') emit('git_note', { error: true, text: `Could not give this mission its own branch (${g.error}); running on the current branch.` });
     } else {
       meta.git = g;
       await store.writeMeta(meta).catch(() => {});
@@ -2591,6 +2637,9 @@ async function startRun(
       // Whoever started this may not have been at the keyboard to be asked.
       if (carried.length) {
         emit('git_note', {
+          // A caution rather than a failure, but one the human has to see: it
+          // changes what the mission's closing commit will contain.
+          error: true,
           text: `The checkout had uncommitted changes when this mission started, and they came along to ${g.branch}: `
             + `${carried.slice(0, 5).join(', ')}${carried.length > 5 ? `, and ${carried.length - 5} more` : ''}. `
             + "They will be part of the mission's closing commit unless you take them off the branch first.",
@@ -2668,7 +2717,7 @@ async function resumeRun(projectId: string, ticket: string, meta: RunMeta, pick:
   }
   if (meta.git) {
     const back = await ensureMissionBranch(meta.folder, meta.git.branch);
-    if (back) makeEmitter(meta.id, projectId)('git_note', { text: `Could not return to ${meta.git.branch} (${back}); the resumed mission runs on whatever is checked out.` });
+    if (back) makeEmitter(meta.id, projectId)('git_note', { error: true, text: `Could not return to ${meta.git.branch} (${back}); the resumed mission runs on whatever is checked out.` });
     gitInfoCache.delete(meta.folder);
   }
   await grantWorktreeParent(meta, (await effectiveSettings(projectId)).allowWorktreeParent, makeEmitter(meta.id, projectId));
@@ -3887,7 +3936,8 @@ const server = http.createServer(async (req, res) => {
       // worktreeRemoval() in src/isolation.ts, and it is the ONLY way this route
       // reaches a delete: no recorded worktree, a live run, or a path outside
       // `<FOREMAN_HOME>/worktrees` each refuse rather than guess. `force`
-      // answers its one warning — unmerged work is the human's to discard.
+      // answers its warning — work that exists only here is the human's to
+      // discard, once they have been told it is there.
       const meta = await store.readMeta(worktreeRemoveMatch[1]).catch(() => null);
       if (!meta) return json(res, 404, { error: 'unknown run' });
       const { force } = await readBody(req).catch(() => ({ force: false }));
@@ -3896,18 +3946,35 @@ const server = http.createServer(async (req, res) => {
       // worktree — so the record is asked too. Deleting the checkout out from
       // under a mission seconds before its first turn is the same accident as
       // deleting it mid-run, and this is the guard in front of a recursive rm.
-      const live = meta.status === 'running' || activeRuns().some((r) => r.meta.id === meta.id);
+      //
+      // `resuming` is the third state, and the record cannot stand in for it:
+      // a resume sets `status` to 'running' in memory and persists it only
+      // after it has read settings, checked the branch out and restored the
+      // mission doc, so for that whole window the run on disk still says
+      // 'interrupted' and is not attached anywhere. It is live all the same.
+      const live = meta.status === 'running' || resuming.has(meta.id)
+        || activeRuns().some((r) => r.meta.id === meta.id);
       // "Cannot tell" counts as unmerged: a null from git means the base ref is
       // gone, and reading that as merged would discard work nobody else has.
       const unmerged = meta.git
         ? (await worktreeBranchMerged(meta.worktree?.repo ?? meta.folder, meta.git.branch, meta.git.base)) !== true
         : false;
+      // What is in the worktree, which commits do not answer: an INTERRUPTED
+      // run never had its closing commit, so everything the crew wrote is
+      // uncommitted, its branch is level with its base and `commits` is
+      // undefined. Asked of the worktree itself, and `null` — git would not
+      // say — reaches the guard as the unknown it is.
+      const dirty = meta.worktree?.path
+        ? await uncommittedState(meta.worktree.path) ?? undefined
+        : undefined;
       const d = worktreeRemoval({
         path: meta.worktree?.path ?? null, foremanHome: store.root, live,
-        commits: meta.git?.commits, unmerged,
+        commits: meta.git?.commits, unmerged, dirty,
       });
       if (!d.ok) return json(res, 409, { error: d.reason, code: live ? 'live' : 'blocked' });
-      if (d.warn && force !== true) return json(res, 409, { error: d.warn, code: 'unmerged' });
+      // `would-discard`, not `unmerged`: since the guard learned about
+      // uncommitted work this warning is usually not about commits at all.
+      if (d.warn && force !== true) return json(res, 409, { error: d.warn, code: 'would-discard' });
       const wt = meta.worktree!;
       const failed = await removeMissionWorktree(wt.repo, wt.path);
       if (failed) return json(res, 500, { error: failed });

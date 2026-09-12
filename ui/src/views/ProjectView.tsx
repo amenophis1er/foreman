@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   api, basisOf, providerHome, reviewedByNames, useChat, useRunHistory, useRunView, useSchedules,
-  type Cadence, type CostBasis, type Entry, type ProjectSummary, type RunSummary,
+  type Cadence, type CostBasis, type CrewChoice, type Entry, type ProjectSummary, type RunSummary,
   type RunView as RunViewState, type Schedule, type ScheduleInput, type TokenUsage, withAttachments,
 } from '../state';
 import { useDeck, useProjectTree } from '../deck';
@@ -159,17 +159,39 @@ function crewPresetsOf(settings: { global: Settings; project?: Settings }): unkn
   return pick(settings.project) ?? pick(settings.global);
 }
 
-/** Ids no longer offered are dropped: a preset deleted in Settings is gone. */
-function readCrew(projectId: string, presets: CrewPreset[]): string[] {
+/**
+ * The crew remembered for this project: which presets, and whether each one
+ * was made required for the mission being written.
+ *
+ * Two shapes are read, because both have been stored: bare ids from before a
+ * choice could be required, and `{ id, required }` since. Reading only the
+ * first is what broke it — the toggles emit objects and this searched them for
+ * strings, so every selection came back empty after a reload, and the effect
+ * that re-reads on a settings change wiped it mid-compose.
+ *
+ * Ids no longer offered are dropped either way: a preset deleted in Settings
+ * is gone.
+ */
+function readCrew(projectId: string, presets: CrewPreset[]): CrewChoice[] {
   try {
     const raw = JSON.parse(localStorage.getItem(crewKey(projectId)) || 'null');
     if (!Array.isArray(raw)) return [];
-    return presets.filter((p) => raw.includes(p.id)).map((p) => p.id);
+    const stored = new Map<string, CrewChoice>();
+    for (const entry of raw) {
+      const choice: CrewChoice | null = typeof entry === 'string'
+        ? { id: entry }
+        : entry && typeof entry.id === 'string'
+          ? { id: entry.id, ...(typeof entry.required === 'boolean' ? { required: entry.required } : {}) }
+          : null;
+      if (choice && !stored.has(choice.id)) stored.set(choice.id, choice);
+    }
+    // Presets order, so the toggles read the same way they are configured.
+    return presets.filter((p) => stored.has(p.id)).map((p) => stored.get(p.id)!);
   } catch { return []; }
 }
 
-function writeCrew(projectId: string, ids: string[]): void {
-  try { localStorage.setItem(crewKey(projectId), JSON.stringify(ids)); } catch { /* private mode */ }
+function writeCrew(projectId: string, crew: CrewChoice[]): void {
+  try { localStorage.setItem(crewKey(projectId), JSON.stringify(crew)); } catch { /* private mode */ }
 }
 
 /**
@@ -517,14 +539,14 @@ function PlanPane({
   onStart: (v: {
     mission: string; budget: number; directorModel?: string; workerModel?: string;
     directorProviderId?: string; workerProviderId?: string; browserTools?: boolean;
-    crew?: string[];
+    crew?: (string | CrewChoice)[];
     attachments?: File[];
   }) => void;
   /** The crew roles Settings offers, and the ones this project last used —
    *  the proposal's own `crew` suggestion wins over the remembered set. */
   crewPresets?: CrewPreset[];
-  crew?: string[];
-  onCrewChange?: (ids: string[]) => void;
+  crew?: (string | CrewChoice)[];
+  onCrewChange?: (crew: CrewChoice[]) => void;
   /** "Skip the talk": open the mission composer instead. */
   onCompose: () => void;
   /** The project has finished runs — the empty state can point at "Plan the next step". */
@@ -788,8 +810,12 @@ function WorktreeLine({ r, live, onRemoved }: {
       const res = await api.removeWorktree(r.id, force);
       if (res.ok) { setGone(true); setWarning(''); onRemoved?.(); return; }
       const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
-      if (body.code === 'unmerged') setWarning(body.error ?? 'This branch has commits its base does not have.');
-      else setErr(body.error ?? `HTTP ${res.status}`);
+      // The server's own sentence: it names everything the removal would take,
+      // which since the guard learned about uncommitted work is usually the
+      // crew's unsaved work rather than commits.
+      if (body.code === 'would-discard' || body.code === 'unmerged') {
+        setWarning(body.error ?? 'This worktree holds work that exists nowhere else.');
+      } else setErr(body.error ?? `HTTP ${res.status}`);
     } catch { setErr('could not reach the server'); }
     finally { setBusy(false); }
   };
@@ -821,7 +847,7 @@ function WorktreeLine({ r, live, onRemoved }: {
             <Button variant={warning ? 'danger' : 'ghost'} size="sm" icon="close" disabled={busy || live}
               title={live
                 ? 'This mission is still running in it — its worktree can be removed once it ends.'
-                : warning ? 'Remove the worktree and its branch anyway' : `Remove ${w.path}. The project folder is untouched.`}
+                : warning ? 'Remove it anyway, discarding what the warning names' : `Remove ${w.path}. The project folder is untouched.`}
               onClick={() => void remove(Boolean(warning))}>
               {busy ? 'Removing…' : warning ? 'Remove anyway' : 'Remove worktree'}
             </Button>
@@ -965,9 +991,9 @@ export function ProjectView({
     () => (Array.isArray(storedCrewPresets) ? storedCrewPresets as CrewPreset[] : BUILT_IN_CREW),
     [storedCrewPresets],
   );
-  const [crew, setCrew] = useState<string[]>(() => readCrew(p.id, crewPresets));
+  const [crew, setCrew] = useState<CrewChoice[]>(() => readCrew(p.id, crewPresets));
   useEffect(() => { setCrew(readCrew(p.id, crewPresets)); }, [p.id, crewPresets]);
-  const rememberCrew = (ids: string[]) => { setCrew(ids); writeCrew(p.id, ids); };
+  const rememberCrew = (next: CrewChoice[]) => { setCrew(next); writeCrew(p.id, next); };
   // What a mission here will run on, in one line. The rail's settings block
   // said the same in eight rows; the gear is the way to change it.
   const runsOnLine = (
@@ -1162,8 +1188,8 @@ export function ProjectView({
   const startMission = async (v: {
     mission: string; budget: number; directorModel?: string; workerModel?: string;
     directorProviderId?: string; workerProviderId?: string; browserTools?: boolean;
-    /** Crew preset ids the human toggled on. Empty and absent both mean no crew. */
-    crew?: string[];
+    /** The crew the human toggled on, each with its per-mission required flag. */
+    crew?: (string | CrewChoice)[];
     attachments?: File[];
   }, allowDirty = false) => {
     setComposerErr('');

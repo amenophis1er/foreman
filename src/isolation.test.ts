@@ -201,10 +201,36 @@ test('repoClaim: a repository another run holds is refused, whoever asks and whe
   assert.equal(repoClaim({ repo: '/repos/alpha', holder: 'newer', runId: 'older' }).hold, false);
 });
 
-test('worktreeRemoval: a finished run\'s worktree under FOREMAN_HOME is removable', () => {
+test('worktreeRemoval: a finished run\'s empty worktree under FOREMAN_HOME is removable', () => {
+  // `dirty: false` is what "empty" means here, and it has to be SAID: see the
+  // unknown-state case below for why silence is not this answer.
   assert.deepEqual(worktreeRemoval({
-    path: path.join(HOME, 'worktrees', 'p1', 'r1'), foremanHome: HOME, live: false,
+    path: path.join(HOME, 'worktrees', 'p1', 'r1'), foremanHome: HOME, live: false, dirty: false,
   }), { ok: true });
+});
+
+test('worktreeRemoval: uncommitted work is warned about before it is discarded', () => {
+  const at = path.join(HOME, 'worktrees', 'p1', 'r1');
+  // The case this exists for: a run that was INTERRUPTED. Its work is all
+  // uncommitted, because the closing commit only happens for a run that
+  // finished — so its branch is level with its base, there are no commits to
+  // count and nothing is unmerged. Judged on commits alone this passed with no
+  // warning at all, and the first click deleted the lot.
+  const dirty = worktreeRemoval({ path: at, foremanHome: HOME, live: false, dirty: true });
+  assert.equal(dirty.ok, true, 'discarding their own work is still the human\'s call');
+  assert.ok(dirty.ok && /uncommitted changes/.test(dirty.warn ?? ''),
+    `the warning names what is at stake: ${dirty.ok && dirty.warn}`);
+  // "I could not look" is not "there is nothing there". In front of a
+  // recursive delete the two must not read the same.
+  const unknown = worktreeRemoval({ path: at, foremanHome: HOME, live: false });
+  assert.ok(unknown.ok && (unknown.warn ?? '').length > 0,
+    'an unanswerable git is warned about, not waved through');
+  assert.ok(unknown.ok && /could not tell/.test(unknown.warn ?? ''),
+    `the warning says the state is unknown: ${unknown.ok && unknown.warn}`);
+  // Both at once: one sentence, because the human answers it with one click.
+  const both = worktreeRemoval({ path: at, foremanHome: HOME, live: false, dirty: true, unmerged: true, commits: 2 });
+  assert.ok(both.ok && /uncommitted changes/.test(both.warn ?? '') && /2 commits/.test(both.warn ?? ''),
+    `everything that is about to go is named: ${both.ok && both.warn}`);
 });
 
 test('worktreeRemoval: no recorded worktree, or a live run, refuses', () => {
@@ -233,17 +259,17 @@ test('worktreeRemoval: a path outside FOREMAN_HOME is never removable', () => {
 
 test('worktreeRemoval: unmerged work is a warning, not a refusal', () => {
   const at = path.join(HOME, 'worktrees', 'p1', 'r1');
-  const unmerged = worktreeRemoval({ path: at, foremanHome: HOME, live: false, unmerged: true, commits: 3 });
+  const unmerged = worktreeRemoval({ path: at, foremanHome: HOME, live: false, dirty: false, unmerged: true, commits: 3 });
   assert.equal(unmerged.ok, true, 'discarding their own work is the human\'s call');
   assert.ok(unmerged.ok && /3 commits that are not merged anywhere else/.test(unmerged.warn ?? ''), `the warning counts what is at stake: ${unmerged.ok && unmerged.warn}`);
-  const one = worktreeRemoval({ path: at, foremanHome: HOME, live: false, unmerged: true, commits: 1 });
+  const one = worktreeRemoval({ path: at, foremanHome: HOME, live: false, dirty: false, unmerged: true, commits: 1 });
   // The verb agrees with the count: "1 commit that IS not merged".
   assert.ok(one.ok && /1 commit that is not merged anywhere else/.test(one.warn ?? ''), `one commit, singular: ${one.ok && one.warn}`);
-  const noCount = worktreeRemoval({ path: at, foremanHome: HOME, live: false, unmerged: true });
+  const noCount = worktreeRemoval({ path: at, foremanHome: HOME, live: false, dirty: false, unmerged: true });
   assert.ok(noCount.ok && /not merged/.test(noCount.warn ?? ''), 'unmerged still warns without a count');
-  const merged = worktreeRemoval({ path: at, foremanHome: HOME, live: false, commits: 2 });
+  const merged = worktreeRemoval({ path: at, foremanHome: HOME, live: false, dirty: false, commits: 2 });
   assert.ok(merged.ok && /2 commits/.test(merged.warn ?? ''), 'commits alone are still worth mentioning');
-  const clean = worktreeRemoval({ path: at, foremanHome: HOME, live: false, commits: 0, unmerged: false });
+  const clean = worktreeRemoval({ path: at, foremanHome: HOME, live: false, dirty: false, commits: 0, unmerged: false });
   assert.deepEqual(clean, { ok: true }, 'nothing to lose, nothing to warn about');
 });
 

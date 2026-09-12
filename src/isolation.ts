@@ -226,9 +226,27 @@ export function repoClaim(input: {
  *
  * `warn` is not a refusal: work that exists only here is the human's to discard,
  * and all Foreman can usefully do is say so before asking again.
+ *
+ * UNCOMMITTED work is the loudest of those warnings, and it is the reason this
+ * takes a `dirty` at all. Commits are not the only thing in a worktree: a run
+ * that was interrupted still has everything the crew wrote sitting uncommitted
+ * — the closing commit only happens for a run that finished — so its branch is
+ * level with its base, `commits` is undefined and `unmerged` is false. Judged
+ * on commits alone this said `{ ok: true }` with nothing to read, and the
+ * first click ran `git worktree remove --force` over hours of work that
+ * existed in exactly one place. `dirty` undefined — git would not answer — is
+ * warned about too: in front of a recursive delete, "I could not look" and
+ * "there is nothing there" must not be the same answer.
  */
 export function worktreeRemoval(input: {
   path: string | null; foremanHome: string; live: boolean; commits?: number; unmerged?: boolean;
+  /**
+   * Whether the worktree holds changes no commit has. Undefined means nobody
+   * could look, which is warned about rather than waved through — see
+   * uncommittedState() in gitwork.ts, which reports that third state on
+   * purpose.
+   */
+  dirty?: boolean;
 }): { ok: true; warn?: string } | { ok: false; reason: string } {
   if (!input.path) return { ok: false, reason: 'this run has no recorded worktree' };
   if (input.live) return { ok: false, reason: 'this run is still live; stop it before removing its worktree' };
@@ -238,21 +256,29 @@ export function worktreeRemoval(input: {
     return { ok: false, reason: 'that path is not inside Foreman\'s worktrees directory' };
   }
   const commits = typeof input.commits === 'number' && input.commits > 0 ? input.commits : 0;
+  // Everything this removal takes with it, in one warning: the human answers
+  // it with a single "remove anyway", so it has to name all of it rather than
+  // the first thing that was noticed. Uncommitted work leads, because it is
+  // the only one of these that exists in exactly one place on earth.
+  const losses: string[] = [];
+  if (input.dirty === true) {
+    losses.push('it has uncommitted changes that exist nowhere else, and removing it discards them');
+  } else if (input.dirty === undefined) {
+    losses.push('Foreman could not tell whether it has uncommitted changes, and removing it discards anything that is there');
+  }
+  // The branch itself survives a removal — `git worktree remove` takes the
+  // checkout, not the ref — so these are facts to weigh rather than losses.
   if (input.unmerged && commits) {
-    return {
-      ok: true,
-      warn: commits === 1
-        ? 'this worktree\'s branch has 1 commit that is not merged anywhere else; removing it discards it'
-        : `this worktree's branch has ${commits} commits that are not merged anywhere else; removing it discards them`,
-    };
+    losses.push(commits === 1
+      ? 'its branch has 1 commit that is not merged anywhere else'
+      : `its branch has ${commits} commits that are not merged anywhere else`);
+  } else if (input.unmerged) {
+    losses.push('its branch is not merged anywhere else');
+  } else if (commits) {
+    losses.push(`its branch has ${commits} commit${commits === 1 ? '' : 's'}`);
   }
-  if (input.unmerged) {
-    return { ok: true, warn: 'this worktree\'s branch is not merged anywhere else; removing it discards it' };
-  }
-  if (commits) {
-    return { ok: true, warn: `this worktree's branch has ${commits} commit${commits === 1 ? '' : 's'}` };
-  }
-  return { ok: true };
+  if (!losses.length) return { ok: true };
+  return { ok: true, warn: `this worktree is not empty: ${losses.join('; and ')}` };
 }
 
 /**
