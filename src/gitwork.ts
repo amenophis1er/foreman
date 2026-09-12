@@ -373,8 +373,11 @@ export async function changeFingerprint(folder: string, base?: string | null): P
       // fail on it. Recorded as the change of shape it is rather than failing
       // the whole fingerprint.
       if (!st.isFile()) { entries.push({ p, line: `${p}\0not-a-file` }); continue; }
-      // The executable bit rides with the content, as git records it.
-      modes.set(p, filemode && (st.mode & 0o111) !== 0 ? 'x' : '-');
+      // The executable bit rides with the content, by git's own rule: it reads
+      // S_IXUSR and nothing else, recording 100755 or 100644. Testing all three
+      // execute bits would call a file git considers 644 executable, and a
+      // chmod git does not see would then invalidate a PASS.
+      modes.set(p, filemode && (st.mode & 0o100) !== 0 ? 'x' : '-');
       entries.push({ p, hashMe: true });
     }
     // Hashed in batches rather than one process per file: a refactor touching
