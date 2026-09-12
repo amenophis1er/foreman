@@ -555,6 +555,23 @@ const activeByProject = new Map<string, Map<string, MissionRun | null>>();
  * reserveProject.
  */
 const resuming = new Set<string>();
+
+/**
+ * Run ids whose worktree is being removed right now.
+ *
+ * The removal route cannot decide with a single check that a run is not live:
+ * it then asks git two questions — is the branch merged, is the tree dirty —
+ * and a resume arriving during those awaits gets past a `live` that was read
+ * as false a moment earlier. The removal would then delete the checkout out
+ * from under a mission that had just started in it, and write the metadata it
+ * read beforehand back over the running record.
+ *
+ * So the removal claims the run for as long as it takes, and the resume route
+ * refuses a run that is claimed. Both claims are synchronous check-and-set with
+ * no await in between, like reserveProject: whichever gets there first wins and
+ * the other is told why.
+ */
+const removingWorktrees = new Set<string>();
 const sseClients = new Set<http.ServerResponse>();
 
 /**
@@ -3952,38 +3969,62 @@ const server = http.createServer(async (req, res) => {
       // after it has read settings, checked the branch out and restored the
       // mission doc, so for that whole window the run on disk still says
       // 'interrupted' and is not attached anywhere. It is live all the same.
+      // Claimed here, with no await between the check and the set: the two
+      // questions below are awaits, and a resume arriving during them would
+      // otherwise get past a `live` that was true a moment ago. See
+      // removingWorktrees, which the resume route honours in the same way.
       const live = meta.status === 'running' || resuming.has(meta.id)
         || activeRuns().some((r) => r.meta.id === meta.id);
-      // "Cannot tell" counts as unmerged: a null from git means the base ref is
-      // gone, and reading that as merged would discard work nobody else has.
-      const unmerged = meta.git
-        ? (await worktreeBranchMerged(meta.worktree?.repo ?? meta.folder, meta.git.branch, meta.git.base)) !== true
-        : false;
-      // What is in the worktree, which commits do not answer: an INTERRUPTED
-      // run never had its closing commit, so everything the crew wrote is
-      // uncommitted, its branch is level with its base and `commits` is
-      // undefined. Asked of the worktree itself, and `null` — git would not
-      // say — reaches the guard as the unknown it is.
-      const dirty = meta.worktree?.path
-        ? await uncommittedState(meta.worktree.path) ?? undefined
-        : undefined;
-      const d = worktreeRemoval({
-        path: meta.worktree?.path ?? null, foremanHome: store.root, live,
-        commits: meta.git?.commits, unmerged, dirty,
-      });
-      if (!d.ok) return json(res, 409, { error: d.reason, code: live ? 'live' : 'blocked' });
-      // `would-discard`, not `unmerged`: since the guard learned about
-      // uncommitted work this warning is usually not about commits at all.
-      if (d.warn && force !== true) return json(res, 409, { error: d.warn, code: 'would-discard' });
-      const wt = meta.worktree!;
-      const failed = await removeMissionWorktree(wt.repo, wt.path);
-      if (failed) return json(res, 500, { error: failed });
-      wt.removedAt = Date.now();
-      await store.writeMeta(meta).catch(() => {});
-      gitInfoCache.delete(wt.path);
-      gitInfoCache.delete(wt.repo);
-      makeEmitter(meta.id, meta.projectId ?? '')('git_note', { text: `Removed this mission's worktree at ${wt.path}, at your request.` });
-      json(res, 200, { ok: true });
+      if (!live && removingWorktrees.has(meta.id)) {
+        return json(res, 409, { error: 'that worktree is already being removed', code: 'busy' });
+      }
+      // Only the request that TOOK the claim gives it back. A request that
+      // found the run live never took one, and releasing it in the `finally`
+      // regardless would hand the worktree back mid-delete — freeing another
+      // request's claim is the same hole this was opened to close.
+      const claimed = !live;
+      if (claimed) removingWorktrees.add(meta.id);
+      try {
+        // "Cannot tell" counts as unmerged: a null from git means the base ref
+        // is gone, and reading that as merged would discard work nobody else
+        // has.
+        const unmerged = meta.git
+          ? (await worktreeBranchMerged(meta.worktree?.repo ?? meta.folder, meta.git.branch, meta.git.base)) !== true
+          : false;
+        // What is in the worktree, which commits do not answer: an INTERRUPTED
+        // run never had its closing commit, so everything the crew wrote is
+        // uncommitted, its branch is level with its base and `commits` is
+        // undefined. Asked of the worktree itself, and `null` — git would not
+        // say — reaches the guard as the unknown it is.
+        const dirty = meta.worktree?.path
+          ? await uncommittedState(meta.worktree.path) ?? undefined
+          : undefined;
+        const d = worktreeRemoval({
+          path: meta.worktree?.path ?? null, foremanHome: store.root, live,
+          commits: meta.git?.commits, unmerged, dirty,
+        });
+        if (!d.ok) return json(res, 409, { error: d.reason, code: live ? 'live' : 'blocked' });
+        // `would-discard`, not `unmerged`: since the guard learned about
+        // uncommitted work this warning is usually not about commits at all.
+        if (d.warn && force !== true) return json(res, 409, { error: d.warn, code: 'would-discard' });
+        const wt = meta.worktree!;
+        const failed = await removeMissionWorktree(wt.repo, wt.path);
+        if (failed) return json(res, 500, { error: failed });
+        // Stamped on the record as it is NOW, not on the copy this route read
+        // before it did any of the above: writing that one back would undo
+        // whatever else has been recorded about the run since — the reason a
+        // removal racing a resume was able to mark a running mission
+        // interrupted.
+        const fresh = (await store.readMeta(meta.id).catch(() => null)) ?? meta;
+        if (fresh.worktree) fresh.worktree.removedAt = Date.now();
+        await store.writeMeta(fresh).catch(() => {});
+        gitInfoCache.delete(wt.path);
+        gitInfoCache.delete(wt.repo);
+        makeEmitter(meta.id, meta.projectId ?? '')('git_note', { text: `Removed this mission's worktree at ${wt.path}, at your request.` });
+        json(res, 200, { ok: true });
+      } finally {
+        if (claimed) removingWorktrees.delete(meta.id);
+      }
 
     } else if (prStateMatch && req.method === 'GET') {
       // What became of the run's pull request. A final answer (merged,
@@ -4143,6 +4184,12 @@ const server = http.createServer(async (req, res) => {
       // anything else can read this record as resumable.
       if (resuming.has(meta.id) || activeRuns().some((r) => r.meta.id === meta.id)) {
         return json(res, 409, { error: 'that run is already being resumed' });
+      }
+      // Its worktree is being deleted as we speak: resuming into a checkout
+      // that is halfway through `git worktree remove --force` is worse than
+      // waiting. The removal is quick and the human can resume after it.
+      if (removingWorktrees.has(meta.id)) {
+        return json(res, 409, { error: 'this run\'s worktree is being removed; resume it once that has finished', code: 'worktree-removing' });
       }
       resuming.add(meta.id);
       const reserved = reserveProject(project.id, {

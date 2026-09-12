@@ -97,7 +97,7 @@ import { combineBasis, costBasisOf, isPriced, type CostBasis } from './types.js'
 import { priceUsage, type ModelPrice } from './prices.js';
 import { captureBaseline, deckFor, type Deck } from './deck.js';
 import { changeFingerprint } from './gitwork.js';
-import { memorySection, readMemory, writeMemory } from './memory.js';
+import { memoryFolderFor, memorySection, readMemory, writeMemory } from './memory.js';
 import {
   REVIEWER_TOOL_POLICY, diffHash, parseVerdict, reviewBlockers, reviewBriefFor, unreviewedText,
   type ReviewBlocker, type ReviewVerdict,
@@ -1329,11 +1329,11 @@ export class MissionRun {
         this.worktreeLine() +
         this.crewLine() +
         this.budgetNote() +
-        memorySection((await readMemory(this.meta.folder)).text, 'director')
+        memorySection((await readMemory(this.memoryFolder())).text, 'director')
       : `MISSION: ${this.meta.mission}\n\n${this.budgetLine()} ` +
         `Working directory: ${this.meta.folder}. ${this.gitLine()}${this.worktreeLine()}Begin by writing .foreman/MISSION.md, then execute the plan.` +
         this.crewLine() +
-        memorySection((await readMemory(this.meta.folder)).text, 'director');
+        memorySection((await readMemory(this.memoryFolder())).text, 'director');
 
     try {
       // The mission doc directory ignores itself wholesale (`*`, which also
@@ -1358,7 +1358,7 @@ export class MissionRun {
         void captureBaseline(this.meta.folder, this.meta.id).catch(() => {});
       }
       await mkdir(path.join(this.meta.folder, WORK_DIR), { recursive: true }).catch(() => {});
-      this.memoryForWorkers = memorySection((await readMemory(this.meta.folder)).text, 'worker');
+      this.memoryForWorkers = memorySection((await readMemory(this.memoryFolder())).text, 'worker');
       // Covers a .claude/ left by an earlier run; the one this run creates is
       // handled again on the way out.
       await this.ignoreLocalSettings();
@@ -2667,6 +2667,17 @@ export class MissionRun {
     return this.meta.git?.baseHead ?? null;
   }
 
+  /**
+   * The folder whose `.foreman/MEMORY.md` this run reads and writes: the
+   * PROJECT's, not the worktree it is working in. See memoryFolderFor() —
+   * memory is the one thing in there that is meant to be shared between
+   * missions, and following `folder` into a worktree made every isolated
+   * mission start with none and leave none behind.
+   */
+  private memoryFolder(): string {
+    return memoryFolderFor(this.meta);
+  }
+
   private async requestReviewTool({ presetId, notes }: { presetId: string; notes?: string }): Promise<string> {
     const crew = this.meta.crew ?? [];
     if (!crew.length) {
@@ -3034,7 +3045,7 @@ export class MissionRun {
       'append forever. Never a secret; anything that looks like one is stripped.',
       { text: z.string().max(20_000).describe('The complete memory file content, Markdown') },
       async ({ text: body }) => {
-        const r = await writeMemory(this.meta.folder, body);
+        const r = await writeMemory(this.memoryFolder(), body);
         this.emit('memory_updated', { bytes: r.bytes, redacted: r.redacted, trimmed: r.trimmed,
           text: `Project memory rewritten (${r.bytes} bytes${r.redacted ? `, ${r.redacted} secret-looking value${r.redacted === 1 ? '' : 's'} stripped` : ''}${r.trimmed ? ', trimmed to the cap' : ''}).` });
         return { content: [{ type: 'text' as const, text:

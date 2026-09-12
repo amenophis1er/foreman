@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, realpath, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { addMissionWorktree, changeFingerprint, closeMissionBranch, defaultBranch, removeMissionWorktree, worktreeBranchMerged, worktreeGrant, worktreeParent, ensureMissionBranch, gitInfo, missionBranchName, pruneWorktrees, remoteHasBranch, resolvePrBase, startMissionBranch, renameMissionBranch, dirtyPaths,
 } from './gitwork.js';
 import type { ReviewVerdict } from './crew.js';
@@ -308,6 +308,50 @@ test('the fingerprint is scoped to the project folder, and sees a retargeted sym
   await unlink(path.join(plain, 'current'));
   await symlink('two.txt', path.join(plain, 'current'));
   assert.notEqual(await changeFingerprint(plain), linked, 'a retargeted link moves the fingerprint');
+});
+
+test('the fingerprint sees a mode change and a moved submodule, not just content', async () => {
+  const repoRoot = await repo();
+  // The executable bit is the one file MODE git records, and losing it off a
+  // script is a change the final diff shows — so a PASS must not survive it.
+  await writeFile(path.join(repoRoot, 'run.sh'), '#!/bin/sh\necho hi\n', { mode: 0o755 });
+  sh(repoRoot, 'add', '-A'); sh(repoRoot, 'commit', '-q', '-m', 'a script');
+  const base = sh(repoRoot, 'rev-parse', 'HEAD').trim();
+  await writeFile(path.join(repoRoot, 'run.sh'), '#!/bin/sh\necho changed\n', { mode: 0o755 });
+  const reviewed = await changeFingerprint(repoRoot, base);
+  assert.ok(reviewed);
+  await chmod(path.join(repoRoot, 'run.sh'), 0o644);
+  assert.notEqual(await changeFingerprint(repoRoot, base), reviewed,
+    'chmod -x on a reviewed script is a change to the work');
+
+  // A submodule is a directory to the filesystem, so hashing it by shape alone
+  // made every revision of it look identical: a reviewer passes the move from
+  // A to B, and moving it to C would clear the same gate.
+  const source = await repo();
+  const revs: string[] = [];
+  for (const n of ['one', 'two', 'three']) {
+    await writeFile(path.join(source, 'lib.txt'), `${n}\n`);
+    sh(source, 'add', '-A'); sh(source, 'commit', '-q', '-m', n);
+    revs.push(sh(source, 'rev-parse', 'HEAD').trim());
+  }
+  const host = await repo();
+  sh(host, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', source, 'dep');
+  const dep = path.join(host, 'dep');
+  sh(dep, 'checkout', '-q', revs[0]);
+  sh(host, 'add', '-A'); sh(host, 'commit', '-q', '-m', 'vendor a dependency');
+  const hostBase = sh(host, 'rev-parse', 'HEAD').trim();
+
+  sh(dep, 'checkout', '-q', revs[1]);
+  const atB = await changeFingerprint(host, hostBase);
+  assert.ok(atB, 'a repository with a submodule still fingerprints');
+  sh(dep, 'checkout', '-q', revs[2]);
+  assert.notEqual(await changeFingerprint(host, hostBase), atB,
+    'moving the submodule to another commit is a change the gate can see');
+
+  // And work left uncommitted inside the submodule counts as work.
+  await writeFile(path.join(dep, 'lib.txt'), 'edited in place\n');
+  assert.notEqual(await changeFingerprint(host, hostBase), atB,
+    'a dirty submodule is not the same tree as a clean one');
 });
 
 test('a mission worktree is made from the default branch, and the repository does not move', async () => {

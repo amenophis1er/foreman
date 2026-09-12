@@ -304,10 +304,18 @@ export async function changeFingerprint(folder: string, base?: string | null): P
     // must not collide — and which KIND of point it was, so a pinned hash and
     // a HEAD-relative one can never be mistaken for each other.
     const parts: string[] = [pinned ? `BASE\0${pinned}` : `HEAD\0${head || 'none'}`];
+    // Whether git tracks the executable bit here. It is the one piece of file
+    // MODE git records, and `chmod -x` on a reviewed script is a change to the
+    // work that no content hash can see — the final diff shows it, so the gate
+    // must too. Asked rather than assumed, because on a filesystem where git
+    // ignores the bit (`core.filemode=false`, the Windows default) reading it
+    // would make a chmod that git itself does not see invalidate a PASS.
+    const filemode = (await git(['config', '--get', 'core.filemode'], folder).catch(() => 'true')).trim() !== 'false';
     // What each path IS, before anything is hashed: lstat, not stat, so a
     // symlink is judged as a link and not as whatever it points at.
     type Entry = { p: string; line: string } | { p: string; hashMe: true };
     const entries: Entry[] = [];
+    const modes = new Map<string, string>();
     for (const p of paths) {
       const full = path.resolve(folder, p);
       const st = await lstat(full).catch(() => null);
@@ -325,10 +333,39 @@ export async function changeFingerprint(folder: string, base?: string | null): P
         entries.push({ p, line: `${p}\0link\0${target}` });
         continue;
       }
-      // A file replaced by a directory (or a socket, or a device) has no blob
-      // either, and `hash-object` would fail on it. Recorded as the change of
-      // shape it is rather than failing the whole fingerprint.
+      // A directory among the changed paths is a SUBMODULE — that is the only
+      // way git reports one — and what changed about it is which commit it
+      // points at, plus whatever is uncommitted inside it. Recording it as a
+      // shape ("not a file") collapsed every revision to one marker, so moving
+      // a submodule from one commit to another after a PASS left the
+      // fingerprint untouched and cleared the gate.
+      if (st.isDirectory()) {
+        const at = (await git(['rev-parse', 'HEAD'], full).catch(() => '')).trim();
+        if (!at) {
+          // Not a work tree: a plain directory where the base had a file. A
+          // change of shape, and the content it holds is hashed under its own
+          // paths anyway. But a directory that IS a repository whose HEAD will
+          // not answer is a submodule nobody can pin, and that fails closed.
+          const isRepo = await stat(path.join(full, '.git')).then(() => true).catch(() => false);
+          if (isRepo) return null;
+          entries.push({ p, line: `${p}\0not-a-file` });
+          continue;
+        }
+        // The submodule's own working tree, by the same rule as this one: its
+        // commit is the pointer, and this covers anything uncommitted inside
+        // it — a dirty submodule is work too, and recursion is how nested ones
+        // are reached.
+        const inner = await changeFingerprint(full, at);
+        if (inner === null) return null;
+        entries.push({ p, line: `${p}\0submodule\0${at}\0${inner}` });
+        continue;
+      }
+      // A socket, a device, a fifo: no blob to hash, and `hash-object` would
+      // fail on it. Recorded as the change of shape it is rather than failing
+      // the whole fingerprint.
       if (!st.isFile()) { entries.push({ p, line: `${p}\0not-a-file` }); continue; }
+      // The executable bit rides with the content, as git records it.
+      modes.set(p, filemode && (st.mode & 0o111) !== 0 ? 'x' : '-');
       entries.push({ p, hashMe: true });
     }
     // Hashed in batches rather than one process per file: a refactor touching
@@ -350,7 +387,7 @@ export async function changeFingerprint(folder: string, base?: string | null): P
       chunk.forEach((p, j) => blobs.set(p, out[j]));
     }
     for (const e of entries) {
-      parts.push('line' in e ? e.line : `${e.p}\0${blobs.get(e.p)}`);
+      parts.push('line' in e ? e.line : `${e.p}\0${modes.get(e.p)}\0${blobs.get(e.p)}`);
     }
     return createHash('sha256').update(parts.join('\n')).digest('hex');
   } catch {
