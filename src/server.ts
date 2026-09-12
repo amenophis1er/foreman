@@ -2200,6 +2200,7 @@ async function driveRun(
             emit('git_note', { error: true, text: `Could not remove this mission's empty worktree at ${wt.path}: ${failed}. It is safe to delete by hand.` });
           } else {
             wt.removedAt = Date.now();
+            wt.removedBy = 'foreman';
             await store.writeMeta(meta).catch(() => {});
             gitInfoCache.delete(wt.path);
             emit('git_note', { text: `Removed this mission's worktree at ${wt.path}: it ended with no commits, so there was nothing in it to keep.` });
@@ -2387,6 +2388,14 @@ function worktreeGoneReason(meta: RunMeta): string | null {
   if (meta.git?.commits) {
     return `this mission's worktree at ${wt.path} has been removed, so its files are no longer on disk; `
       + `its work is on ${meta.git.branch} in ${wt.repo}`;
+  }
+  // Who removed it decides the sentence. A run the HUMAN removed has no commits
+  // either — that is the ordinary case, they were shown what was in it and said
+  // remove anyway — so deriving the reason from the count told them Foreman had
+  // tidied up an empty mission when they had just discarded their own work.
+  if (wt.removedBy === 'human') {
+    return `this mission's worktree at ${wt.path} was removed at your request, so its files are no longer `
+      + `on disk; ${meta.git ? `its branch ${meta.git.branch} is still in ${wt.repo}` : 'nothing was committed'}`;
   }
   return `this mission's worktree at ${wt.path} was removed because the run ended with no commits, `
     + 'so there is nothing left to push or browse';
@@ -4057,7 +4066,10 @@ const server = http.createServer(async (req, res) => {
         // removal racing a resume was able to mark a running mission
         // interrupted.
         const fresh = (await store.readMeta(meta.id).catch(() => null)) ?? meta;
-        if (fresh.worktree) fresh.worktree.removedAt = Date.now();
+        if (fresh.worktree) {
+          fresh.worktree.removedAt = Date.now();
+          fresh.worktree.removedBy = 'human';
+        }
         await store.writeMeta(fresh).catch(() => {});
         gitInfoCache.delete(wt.path);
         gitInfoCache.delete(wt.repo);

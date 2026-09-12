@@ -402,6 +402,18 @@ export interface RunMeta {
      * checkout vanished and a resume must refuse" — see resumeWorktree().
      */
     removedAt?: number;
+    /**
+     * Who removed it: Foreman, tidying up a mission that ended with nothing in
+     * it, or the human, who was shown what it held and asked anyway.
+     *
+     * The two are not the same sentence afterwards, and the commit count cannot
+     * stand in for it — a run the human force-removed has no commits either, so
+     * a message derived from that told them the worktree "was removed because
+     * the run ended with no commits" when in fact they had just discarded
+     * uncommitted work on purpose. Absent on records written before this
+     * existed, where the count is the only clue there is.
+     */
+    removedBy?: 'foreman' | 'human';
   };
   /** Tools the human granted "always allow" for this run (survives resume). */
   allowedTools?: string[];

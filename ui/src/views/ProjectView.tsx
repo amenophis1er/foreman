@@ -827,7 +827,12 @@ function WorktreeLine({ r, live, onRemoved }: {
         <span>
           Ran in a worktree at{' '}
           <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--ink-1)', wordBreak: 'break-all' }}>{w.path}</span>
-          , removed {when}.
+          {/* Who removed it, because "removed" alone reads as something that
+              happened TO the run: Foreman tidies away a mission that ended with
+              nothing in it, and that is not the same event as the human being
+              shown what a worktree held and removing it anyway. */}
+          {w.removedBy === 'human' ? ', removed at your request ' : w.removedBy === 'foreman' ? ', removed by Foreman as empty ' : ', removed '}
+          {when}.
         </span>
       </div>
     );

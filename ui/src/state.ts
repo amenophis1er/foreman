@@ -189,6 +189,8 @@ export type RunSummary = {
     path: string; repo: string; base: string;
     /** When Foreman removed it, if it has — the UI stops offering to remove it. */
     removedAt?: number;
+    /** Who removed it: Foreman tidying an empty mission, or the human, asked. */
+    removedBy?: 'foreman' | 'human';
   };
   /** The crew presets this mission opted into, frozen at dispatch. */
   crew?: CrewPreset[];
