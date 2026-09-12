@@ -878,25 +878,31 @@ async function crewBasesFor(meta: RunMeta): Promise<Record<string, { basis: Cost
   const wanted = (meta.crew ?? []).filter((p) => p.providerId);
   if (!wanted.length) return undefined;
   const out: Record<string, { basis: CostBasis; native: boolean }> = {};
-  const seen = new Map<string, { basis: CostBasis; native: boolean } | null>();
+  // The PROVIDER is cached by id — resolving one reads a key off disk — but the
+  // BASIS is computed per preset, because roleCost answers about a provider AND
+  // a model. One endpoint can serve a free local model beside a priced remote
+  // one, so caching the basis by provider gave the second preset whatever the
+  // first preset's model happened to cost: a paid reviewer inheriting a free
+  // basis is a reviewer whose spending never arms the dollar cap.
+  const providers = new Map<string, Awaited<ReturnType<typeof resolveProvider>> | null>();
   for (const preset of wanted) {
     const id = preset.providerId as string;
-    if (!seen.has(id)) {
+    if (!providers.has(id)) {
       const ref = providerForRole(meta, id);
       const resolved = 'id' in ref && ref.id === id
         ? await resolveProvider(ref, store.root).catch(() => null)
         : null;
-      seen.set(id, resolved && !providerProblem(resolved)
-        ? {
-          basis: (await roleCost(withRoleModel(resolved, preset.model ?? meta.workerModel), preset.model ?? meta.workerModel)).basis,
-          // Whether the SDK's dollar figure for this preset IS the bill, or
-          // whether it is a gateway that reports through the run's ledger.
-          native: resolved.wire === 'anthropic-native',
-        }
-        : null);
+      providers.set(id, resolved && !providerProblem(resolved) ? resolved : null);
     }
-    const cost = seen.get(id);
-    if (cost) out[preset.id] = cost;
+    const resolved = providers.get(id);
+    if (!resolved) continue;
+    const model = preset.model ?? meta.workerModel;
+    out[preset.id] = {
+      basis: (await roleCost(withRoleModel(resolved, model), model)).basis,
+      // Whether the SDK's dollar figure for this preset IS the bill, or
+      // whether it is a gateway that reports through the run's ledger.
+      native: resolved.wire === 'anthropic-native',
+    };
   }
   return Object.keys(out).length ? out : undefined;
 }
@@ -4067,7 +4073,13 @@ const server = http.createServer(async (req, res) => {
       const meta = await store.readMeta(prStateMatch[1]).catch(() => null);
       if (!meta?.git?.pr) return json(res, 404, { error: 'no pull request on this run' });
       if (meta.git.prState) return json(res, 200, { url: meta.git.pr, state: meta.git.prState, cached: true });
-      const s = await pullRequestState(meta.folder, meta.git.pr);
+      // Asked from the REPOSITORY for a worktree run, not from the run's own
+      // folder: a removed worktree leaves `meta.folder` naming a directory that
+      // is not there, and `gh` run in a missing cwd fails every time — so the
+      // dashboard would never learn that the PR merged. The repository outlives
+      // the worktree and knows the same pull request.
+      const askFrom = meta.worktree?.repo ?? meta.folder;
+      const s = await pullRequestState(askFrom, meta.git.pr);
       if (s && s.state !== 'open') {
         meta.git = { ...meta.git, prState: s.state };
         await store.writeMeta(meta).catch(() => {});
