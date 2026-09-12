@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import { mkdtemp, readFile } from 'node:fs/promises';
-import { MEMORY_CAP_BYTES, memorySection, readMemory, scrubSecrets, writeMemory } from './memory.js';
+import { MEMORY_CAP_BYTES, memoryFolderFor, memorySection, readMemory, scrubSecrets, writeMemory } from './memory.js';
 
 test('scrubSecrets removes what looks like a credential and keeps the line readable', () => {
   const r = scrubSecrets([
@@ -43,4 +43,27 @@ test('memorySection: the director is told to write an empty memory; workers and 
   assert.match(s, /PROJECT MEMORY — what earlier crews learned/);
   assert.match(s, /---\n- port 8420 is taken\n---/);
   assert.match(memorySection('x', 'planner'), /Ground your advice in it/);
+});
+
+test('memoryFolderFor: a mission in a worktree still reads and writes the PROJECT\'s memory', async () => {
+  // Everything else a run keeps in `.foreman` is its own, and isolation is
+  // what protects it. Memory is the opposite: it is what the project knows,
+  // and the planner and the run page read it from the project folder.
+  assert.equal(
+    memoryFolderFor({ folder: '/home/me/.foreman-home/worktrees/p1/r1', worktree: { repo: '/repos/alpha' } }),
+    '/repos/alpha',
+    'a worktree run\'s memory is the repository\'s, not the checkout it works in',
+  );
+  // A shared-checkout run is unchanged: its folder IS the project.
+  assert.equal(memoryFolderFor({ folder: '/repos/alpha' }), '/repos/alpha');
+  // A malformed record must not resolve to nothing and write memory to '/'.
+  assert.equal(memoryFolderFor({ folder: '/repos/alpha', worktree: { repo: '' } }), '/repos/alpha');
+
+  // And it round-trips: notes written against the resolved folder are the ones
+  // the next mission reads, which is the whole point of the file.
+  const project = await mkdtemp(path.join(os.tmpdir(), 'memory-project-'));
+  const run = { folder: path.join(project, 'not-here', 'worktree'), worktree: { repo: project } };
+  await writeMemory(memoryFolderFor(run), 'The tests need PGHOST set.\n');
+  assert.match((await readMemory(project)).text, /PGHOST/, 'the project holds the notes');
+  assert.match((await readMemory(memoryFolderFor(run))).text, /PGHOST/, 'and the next isolated mission reads them');
 });

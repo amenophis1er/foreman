@@ -14,6 +14,48 @@ export interface MissionTemplate {
   worker: string;
 }
 
+/**
+ * A named role a mission can opt into, as Settings stores it. A reviewer is a
+ * worker with a fixed brief, its own model and (usually) a read-only tool
+ * policy; when `requiredForDone`, its PASS verdict on the final diff is a
+ * condition of the run being recorded done.
+ *
+ * Structurally the `CrewPreset` Settings edits (`ds/settings/SettingsModal`),
+ * declared here so the composer does not depend on the settings surface.
+ */
+export interface CrewPreset {
+  id: string;
+  name: string;
+  kind: 'reviewer' | 'specialist';
+  /** Model id; absent inherits the project's worker model. */
+  model?: string;
+  providerId?: string;
+  brief?: string;
+  toolPolicy?: 'read-only' | 'default';
+  requiredForDone?: boolean;
+}
+
+/**
+ * One preset chosen for one mission: which it is, and whether its PASS holds
+ * the run. `required` absent means the preset's own `requiredForDone`.
+ */
+export interface CrewChoice {
+  id: string;
+  required?: boolean;
+}
+
+/** The crew row shared by the Composer and the ProposalCard. Renders nothing when `presets` is empty. */
+export interface CrewTogglesProps {
+  presets?: CrewPreset[];
+  /** The current selection. Bare ids are accepted — a selection stored before
+   *  a choice could be required reads as "the preset's own setting". */
+  value?: (string | CrewChoice)[];
+  /** The new selection, in `presets` order. Always objects: whether a reviewer
+   *  must sign off is this mission's answer, and the caller stores it. */
+  onChange?: (crew: CrewChoice[]) => void;
+  style?: CSSProperties;
+}
+
 /** One action offered beside the error, e.g. "Start anyway" after a refusal the human can override. */
 export interface ComposerErrorAction {
   label: string;
@@ -29,6 +71,10 @@ export interface ComposerResult {
    *  the project's provider — which is every Anthropic pick. */
   directorProviderId?: string;
   workerProviderId?: string;
+  browserTools?: boolean;
+  /** The crew toggled on, in `crewPresets` order, each with its per-mission
+   *  required flag. Empty means no crew. */
+  crew: CrewChoice[];
   /** Files attached via the paperclip, drag-drop onto the editor, or pasting an image. Not persisted with the draft. */
   attachments: File[];
 }
@@ -56,9 +102,17 @@ export interface ComposerProps {
   modelsNote?: string;
   /** What the pickers' Default row inherits from on this provider. */
   modelsInheritNote?: string;
+  /** Crew roles offered as toggles, from Settings. Empty hides the row entirely. */
+  crewPresets?: CrewPreset[];
+  /** Initial selection — the caller remembers it per project. Bare ids are
+   *  accepted, for a selection stored before the required flag existed. */
+  crew?: (string | CrewChoice)[];
+  /** Every change to the selection, so the caller can remember it. */
+  onCrewChange?: (crew: CrewChoice[]) => void;
   onStart?: (v: ComposerResult) => void;
   style?: CSSProperties;
 }
 
 export declare function Composer(props: ComposerProps): JSX.Element;
+export declare function CrewToggles(props: CrewTogglesProps): JSX.Element | null;
 export declare const MISSION_TEMPLATES: MissionTemplate[];

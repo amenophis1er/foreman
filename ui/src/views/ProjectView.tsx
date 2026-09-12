@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, basisOf, providerHome, useChat, useRunHistory, useRunView, useSchedules,
-  type Cadence, type CostBasis, type Entry, type ProjectSummary, type RunSummary,
+  api, basisOf, providerHome, reviewedByNames, useChat, useRunHistory, useRunView, useSchedules,
+  type Cadence, type CostBasis, type CrewChoice, type Entry, type ProjectSummary, type RunSummary,
   type RunView as RunViewState, type Schedule, type ScheduleInput, type TokenUsage, withAttachments,
 } from '../state';
 import { useDeck, useProjectTree } from '../deck';
@@ -21,7 +21,7 @@ import { TranscriptEntry } from '../ds/mission/TranscriptEntry';
 import { PlanBoard } from '../ds/mission/PlanBoard';
 import { RichText } from '../ds/core/RichText';
 import { onSse } from '../sse';
-import { Composer } from '../ds/mission/Composer';
+import { Composer, type CrewPreset } from '../ds/mission/Composer';
 import { ChatBar } from '../ds/mission/ChatBar';
 import { QuestionPicker } from '../ds/mission/QuestionPicker';
 import { ProposalCard } from '../ds/mission/ProposalCard';
@@ -137,6 +137,63 @@ const RAIL_KEY = 'foreman.railWidth';
 const RAIL_MIN = 280;
 const RAIL_DEFAULT = 340;
 
+/** The crew toggled on last time, per project — a project habit, not a draft. */
+const crewKey = (projectId: string) => `foreman.crew.${projectId}`;
+
+/**
+ * The crew roles offered as toggles. Settings holds them under `crewPresets`,
+ * and a project's list replaces the global one whole rather than merging —
+ * a crew is a set, and half of somebody else's set is nobody's.
+ *
+ * The two built-ins below mirror `CREW_PRESETS` in src/crew.ts; the ui build
+ * cannot import from src/, so the ids and names are kept identical by hand.
+ */
+const BUILT_IN_CREW: CrewPreset[] = [
+  { id: 'reviewer', name: 'Reviewer', kind: 'reviewer', model: 'opus', brief: '', toolPolicy: 'read-only', requiredForDone: true },
+  { id: 'security-review', name: 'Security review', kind: 'reviewer', model: 'opus', brief: '', toolPolicy: 'read-only', requiredForDone: false },
+];
+
+/** The stored list, project's over global's; nothing stored anywhere = the built-ins. */
+function crewPresetsOf(settings: { global: Settings; project?: Settings }): unknown {
+  const pick = (s?: Settings) => (s as Record<string, unknown> | undefined)?.crewPresets;
+  return pick(settings.project) ?? pick(settings.global);
+}
+
+/**
+ * The crew remembered for this project: which presets, and whether each one
+ * was made required for the mission being written.
+ *
+ * Two shapes are read, because both have been stored: bare ids from before a
+ * choice could be required, and `{ id, required }` since. Reading only the
+ * first is what broke it — the toggles emit objects and this searched them for
+ * strings, so every selection came back empty after a reload, and the effect
+ * that re-reads on a settings change wiped it mid-compose.
+ *
+ * Ids no longer offered are dropped either way: a preset deleted in Settings
+ * is gone.
+ */
+function readCrew(projectId: string, presets: CrewPreset[]): CrewChoice[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(crewKey(projectId)) || 'null');
+    if (!Array.isArray(raw)) return [];
+    const stored = new Map<string, CrewChoice>();
+    for (const entry of raw) {
+      const choice: CrewChoice | null = typeof entry === 'string'
+        ? { id: entry }
+        : entry && typeof entry.id === 'string'
+          ? { id: entry.id, ...(typeof entry.required === 'boolean' ? { required: entry.required } : {}) }
+          : null;
+      if (choice && !stored.has(choice.id)) stored.set(choice.id, choice);
+    }
+    // Presets order, so the toggles read the same way they are configured.
+    return presets.filter((p) => stored.has(p.id)).map((p) => stored.get(p.id)!);
+  } catch { return []; }
+}
+
+function writeCrew(projectId: string, crew: CrewChoice[]): void {
+  try { localStorage.setItem(crewKey(projectId), JSON.stringify(crew)); } catch { /* private mode */ }
+}
+
 /**
  * Reading order for the transcript, remembered across runs and reloads.
  *
@@ -229,7 +286,8 @@ function Transcript({ run, filter, jump, order, header }: {
           {/* Tool calls as one quiet line; decisions, asks and the human's
               words keep their cards. Weight follows meaning. */}
           <TranscriptEntry agent={e.agent} title={e.title} dense
-            kind={e.kind} body={e.body} ts={e.ts} to={e.to} timing={e.timing} />
+            kind={e.kind} body={e.body} ts={e.ts} to={e.to} timing={e.timing}
+            review={e.review} costBasis={run.costBasis} />
         </div>
       ))}
       </div>
@@ -453,6 +511,7 @@ function PullRequestSheet({ runId, onClose, onDone }: { runId: string; onClose: 
 
 function PlanPane({
   chat, folder, starting, error, errorAction, models, modelsLoading, modelsNote, modelsInheritNote, onStart, onCompose, hasRuns, projectId, onSettings,
+  crewPresets = [], crew = [], onCrewChange,
   recent = [], runsOn, onOpenRun, onForkRun, forking = false,
 }: {
   /** Offered beside the error when the human can override the refusal. */
@@ -480,8 +539,14 @@ function PlanPane({
   onStart: (v: {
     mission: string; budget: number; directorModel?: string; workerModel?: string;
     directorProviderId?: string; workerProviderId?: string; browserTools?: boolean;
+    crew?: (string | CrewChoice)[];
     attachments?: File[];
   }) => void;
+  /** The crew roles Settings offers, and the ones this project last used —
+   *  the proposal's own `crew` suggestion wins over the remembered set. */
+  crewPresets?: CrewPreset[];
+  crew?: (string | CrewChoice)[];
+  onCrewChange?: (crew: CrewChoice[]) => void;
   /** "Skip the talk": open the mission composer instead. */
   onCompose: () => void;
   /** The project has finished runs — the empty state can point at "Plan the next step". */
@@ -647,6 +712,9 @@ function PlanPane({
             directorProviderId={chat.proposal.directorProviderId}
             workerProviderId={chat.proposal.workerProviderId}
             modelRationale={chat.proposal.modelRationale}
+            crewPresets={crewPresets}
+            crew={chat.proposal.crew ?? crew}
+            onCrewChange={onCrewChange}
             models={models} modelsLoading={modelsLoading}
             modelsNote={modelsNote} modelsInheritNote={modelsInheritNote}
             busy={starting} error={error} errorAction={errorAction}
@@ -709,6 +777,85 @@ function PlanPane({
         <Icon name="chevronRight" size={12} style={{ marginLeft: 'auto' }} />
       </button>
     </>
+  );
+}
+
+/**
+ * Where an isolated mission worked, and the way to reclaim the disk.
+ *
+ * A worktree run never touched the project folder — it had a checkout of its
+ * own under Foreman's home — so the path is the answer to "where is the work",
+ * which the branch pill alone does not give. Removing it is refused by the
+ * server while the run is alive, and refused again when the branch holds
+ * commits its base does not: that second refusal comes back as a sentence to
+ * read, and the same button then offers to go ahead anyway. Two clicks, no
+ * modal — the warning is the confirmation.
+ *
+ * Once `removedAt` is stamped the checkout is gone for good, so the line turns
+ * past tense and drops the button: offering to remove a directory Foreman
+ * already reclaimed only earns a success message about nothing.
+ */
+function WorktreeLine({ r, live, onRemoved }: {
+  r: RunSummary; live: boolean; onRemoved?: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [warning, setWarning] = useState('');
+  const [gone, setGone] = useState(false);
+  const w = r.worktree!;
+
+  const remove = async (force: boolean) => {
+    setBusy(true); setErr('');
+    try {
+      const res = await api.removeWorktree(r.id, force);
+      if (res.ok) { setGone(true); setWarning(''); onRemoved?.(); return; }
+      const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
+      // The server's own sentence: it names everything the removal would take,
+      // which since the guard learned about uncommitted work is usually the
+      // crew's unsaved work rather than commits.
+      if (body.code === 'would-discard' || body.code === 'unmerged') {
+        setWarning(body.error ?? 'This worktree holds work that exists nowhere else.');
+      } else setErr(body.error ?? `HTTP ${res.status}`);
+    } catch { setErr('could not reach the server'); }
+    finally { setBusy(false); }
+  };
+
+  if (w.removedAt) {
+    const when = new Date(w.removedAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    return (
+      <div style={{ marginTop: 8, fontSize: 'var(--fs-xs)', color: 'var(--ink-2)' }}>
+        <span>
+          Ran in a worktree at{' '}
+          <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--ink-1)', wordBreak: 'break-all' }}>{w.path}</span>
+          , removed {when}.
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 4, fontSize: 'var(--fs-xs)', color: 'var(--ink-2)' }}>
+      <span>
+        Ran in a worktree at{' '}
+        <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--ink-1)', wordBreak: 'break-all' }}>{w.path}</span>
+        , made from <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--ink-1)', wordBreak: 'break-all' }}>{w.repo}</span>.
+      </span>
+      {gone ? <span>Worktree removed.</span> : (
+        <>
+          {warning && <span style={{ color: 'var(--status-warning)' }}>{warning}</span>}
+          <span>
+            <Button variant={warning ? 'danger' : 'ghost'} size="sm" icon="close" disabled={busy || live}
+              title={live
+                ? 'This mission is still running in it — its worktree can be removed once it ends.'
+                : warning ? 'Remove it anyway, discarding what the warning names' : `Remove ${w.path}. The project folder is untouched.`}
+              onClick={() => void remove(Boolean(warning))}>
+              {busy ? 'Removing…' : warning ? 'Remove anyway' : 'Remove worktree'}
+            </Button>
+          </span>
+          {err && <span style={{ color: 'var(--status-critical)' }}>{err}</span>}
+        </>
+      )}
+    </div>
   );
 }
 
@@ -791,6 +938,7 @@ function RunDetails({ r, live, liveCost, liveBasis, liveUsage, liveTurns, onChan
           </>
         ) : null}
       </div>
+      {r.worktree && <WorktreeLine r={r} live={Boolean(live)} onRemoved={onChanged} />}
       {err && <div style={{ marginTop: 4, color: 'var(--status-critical)' }}>{err}</div>}
     </div>
   );
@@ -834,6 +982,18 @@ export function ProjectView({
   const effectiveSettings = { ...DEFAULT_SETTINGS, ...settings.global, ...(settings.project ?? {}) } as Settings;
   const settingOverrides = Object.keys(settings.project ?? {});
   const branchPerMission = (effectiveSettings as Record<string, unknown>).gitBranchPerMission !== false;
+  // The crew on offer, and the crew this project was last started with. The
+  // remembered ids are filtered against what Settings still offers on read.
+  // `settings` is rebuilt every render, so memoise on the stored array itself:
+  // the effect below must not fire on every render.
+  const storedCrewPresets = crewPresetsOf(settings);
+  const crewPresets = useMemo<CrewPreset[]>(
+    () => (Array.isArray(storedCrewPresets) ? storedCrewPresets as CrewPreset[] : BUILT_IN_CREW),
+    [storedCrewPresets],
+  );
+  const [crew, setCrew] = useState<CrewChoice[]>(() => readCrew(p.id, crewPresets));
+  useEffect(() => { setCrew(readCrew(p.id, crewPresets)); }, [p.id, crewPresets]);
+  const rememberCrew = (next: CrewChoice[]) => { setCrew(next); writeCrew(p.id, next); };
   // What a mission here will run on, in one line. The rail's settings block
   // said the same in eight rows; the gear is the way to change it.
   const runsOnLine = (
@@ -847,23 +1007,55 @@ export function ProjectView({
       <Button variant="ghost" size="sm" icon="settings" onClick={onSettings}>Change…</Button>
     </span>
   );
-  const activeRunId = p.activeRun?.id ?? null;
+  // Every mission live here, newest first. A project isolating its missions in
+  // worktrees runs several at once, so "the" active run is only the newest;
+  // `activeRun` alone is what an un-upgraded server still sends.
+  const liveRuns = p.activeRuns ?? (p.activeRun ? [p.activeRun] : []);
+  const liveKey = liveRuns.map((r) => r.id).join(',');
+  const liveIds = useMemo(() => new Set(liveKey ? liveKey.split(',') : []), [liveKey]);
+  const newestLiveId = liveRuns[0]?.id ?? null;
+  // Room for one more mission here. A project isolating its missions in
+  // worktrees may run several at once; a shared checkout has a limit of 1, so
+  // this is false the moment anything is live and such a project behaves
+  // exactly as before. A server that does not send the limit yet reads as 1.
+  const missionLimit = p.missionLimit ?? 1;
+  const spareCapacity = liveRuns.length < missionLimit;
   // The selected run lives in the URL so a refresh restores the same view.
   const selectedRunId = routeRunId;
   const setSelectedRunId = onSelectRun;
+  // Idle projects open on the conversation: the composer asks for a
+  // well-specified brief at the moment you know least, which is the wrong
+  // order. Writing one directly stays one click away, folded under the chat.
+  // Declared here because the selection effect below has to know about it.
+  const [composeOpen, setComposeOpen] = useState(false);
+  const seenLive = useRef<Set<string>>(new Set());
   useEffect(() => {
-    if (activeRunId) onSelectRun(activeRunId);
-    // Snap to the active run only when it starts/changes, so history
-    // browsing during a live mission is not fought over.
+    const started = [...liveIds].find((id) => !seenLive.current.has(id));
+    seenLive.current = new Set(liveIds);
+    // Snap to a mission that has just started, and to the newest live one when
+    // nothing is on screen — but never over a human's own choice: with two
+    // live runs, selecting the other one is how you switch between them, and
+    // the newest must not steal the page back.
+    if (selectedRunId !== null) { if (!started || liveIds.has(selectedRunId)) return; }
+    // Nothing selected because the human walked off a live run to write the
+    // next mission (a project isolating missions can run several): the newest
+    // live run must not pull the page back out from under the composer. A run
+    // that has just started still wins — that is the one being written. Only
+    // where there is room for it: with no spare capacity there is no composer
+    // to protect, and the newest run must claim the page as it always did.
+    else if (composeOpen && spareCapacity && !started) return;
+    if (started ?? newestLiveId) onSelectRun((started ?? newestLiveId)!);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeRunId]);
+  }, [liveKey, selectedRunId]);
 
-  // While a mission runs, the project folder is its workspace: a commit the
-  // human makes there lands on the mission's branch, and anything left
-  // uncommitted joins the mission's closing commit. Worth saying out loud
-  // rather than leaving to whoever notices the branch pill.
-  const heldBranch = activeRunId ? history.find((r) => r.id === activeRunId)?.git?.branch : undefined;
-  const viewingLive = selectedRunId !== null && selectedRunId === activeRunId;
+  const viewingLive = selectedRunId !== null && liveIds.has(selectedRunId);
+  // While a mission runs in the shared checkout, the project folder is its
+  // workspace: a commit the human makes there lands on the mission's branch,
+  // and anything left uncommitted joins the mission's closing commit. Said of
+  // the run being looked at, since several may be live at once.
+  const heldBranch = viewingLive
+    ? history.find((r) => r.id === selectedRunId && !r.worktree)?.git?.branch
+    : undefined;
   const run = useRunView(selectedRunId, viewingLive);
   const leftovers = useRunServices(selectedRunId, run.runStatus);
   const selectedRun = history.find((r) => r.id === selectedRunId);
@@ -954,11 +1146,9 @@ export function ProjectView({
   // override can retry it without re-uploading the attachments.
   const [dirtyRetry, setDirtyRetry] = useState<{ v: Parameters<typeof startMission>[0] } | null>(null);
   const [starting, setStarting] = useState(false);
-  const chat = useChat(activeRunId ? null : p.id);
-  // Idle projects open on the conversation: the composer asks for a
-  // well-specified brief at the moment you know least, which is the wrong
-  // order. Writing one directly stays one click away, folded under the chat.
-  const [composeOpen, setComposeOpen] = useState(false);
+  // Planning is what an idle project does, so it opens only when nothing at
+  // all is running here — not merely when the run on screen has finished.
+  const chat = useChat(liveRuns.length ? null : p.id);
   const wide = useWide(WIDE_PX);
   const deck = useDeck(selectedRunId, isRunning);
   // The project's folder, for the planning screen's rail and the run's Files
@@ -998,6 +1188,8 @@ export function ProjectView({
   const startMission = async (v: {
     mission: string; budget: number; directorModel?: string; workerModel?: string;
     directorProviderId?: string; workerProviderId?: string; browserTools?: boolean;
+    /** The crew the human toggled on, each with its per-mission required flag. */
+    crew?: (string | CrewChoice)[];
     attachments?: File[];
   }, allowDirty = false) => {
     setComposerErr('');
@@ -1011,11 +1203,16 @@ export function ProjectView({
       .run(p.id, mission, v.budget, {
         directorModel: v.directorModel, workerModel: v.workerModel,
         directorProviderId: v.directorProviderId, workerProviderId: v.workerProviderId,
-        browserTools: v.browserTools, allowDirty: allowDirty || undefined,
+        browserTools: v.browserTools, crew: v.crew,
+        allowDirty: allowDirty || undefined,
       })
       .finally(() => setStarting(false));
     if (r.ok) { refreshFleet(); return; }
     const body = await r.json().catch(() => ({} as { error?: string; code?: string; files?: string[] }));
+    // Every refusal reads the same way, in the server's own words, under the
+    // composer — including the 409 for a project already at its mission limit,
+    // which names the limit. A race (two tabs, or a schedule firing between
+    // the button and the request) is exactly when that sentence is needed.
     setComposerErr(body.error ?? 'could not start');
     // The uncommitted work is the human's, so the refusal is theirs to
     // overrule — retried with the mission text the attachments already
@@ -1026,25 +1223,23 @@ export function ProjectView({
     }
   };
 
-  const idle = !activeRunId && selectedRunId === null;
-  const canResume = !activeRunId && selectedRunId
+  const idle = liveRuns.length === 0 && selectedRunId === null;
+  // Nothing on screen, and the project can take another mission although one
+  // is already running: the composer stands in for the idle screen. Without
+  // this the second worktree mission had nowhere to be written — every
+  // compose surface lived on the screen that only exists when nothing runs.
+  // The planning chat deliberately does not come along: the server refuses to
+  // plan while a mission is running, so offering it here would be a dead end.
+  const composingSpare = selectedRunId === null && liveRuns.length > 0 && spareCapacity;
+  // The reviewers whose PASS still stands on this run, if any.
+  const reviewers = reviewedByNames(selectedRun);
+
+  const canResume = !viewingLive && selectedRunId
     && (selectedRun?.status === 'interrupted' || selectedRun?.status === 'error')
     && selectedRun?.directorSessionId;
 
   // The pill yields below the wide breakpoint so the header stays one row;
   // the rail's Run block carries the same two names in full.
-  const modelsPill = wide && selectedRun && (selectedRun.directorModel || selectedRun.workerModel) ? (
-    <span title={`director: ${selectedRun.directorModel || 'default'} · workers: ${selectedRun.workerModel || 'default'}`}
-      style={{
-        display: 'inline-flex', alignItems: 'center', gap: 4, padding: '2px 8px',
-        borderRadius: 'var(--r-pill)', border: '1px solid var(--line)', background: 'var(--bg-inset)',
-        fontSize: 'var(--fs-xs)', fontFamily: 'var(--font-mono)', color: 'var(--ink-1)',
-        maxWidth: 260, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-      }}>
-      <Icon name="model" size={11} />
-      {selectedRun.directorModel || 'default'} · {selectedRun.workerModel || 'default'}
-    </span>
-  ) : null;
 
   // Who started this run. A scheduled mission had nobody watching it begin,
   // and that is the first thing to know when reading it back — named where a
@@ -1068,6 +1263,46 @@ export function ProjectView({
   ) : null;
 
   // The run's identity, first thing in the rail: what am I looking at.
+  /**
+   * What this run IS, as facts rather than controls: status, who signed it
+   * off, what it spent, what it ran on. It used to live in the header beside
+   * the buttons, where a finished run showed eight things at once and the two
+   * that were actions were the hardest to find. The header keeps what you can
+   * DO; the rail says what is true.
+   */
+  const runFacts = selectedRun && (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--sp-2)', minWidth: 0 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--sp-2)', flexWrap: 'wrap' }}>
+        <StatusBadge status={viewingLive ? run.runStatus : selectedRun.status} />
+        {selectedRun.status === 'done' && selectedRun.stopReason === 'budget' && (
+          <span title="Every DONE WHEN criterion was verified; the run stopped at its cap rather than finishing under it."
+            style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)' }}>at the cap</span>
+        )}
+        {!viewingLive && <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)' }}>read-only</span>}
+      </div>
+      {reviewers.length > 0 && (
+        <div title={`${reviewers.join(', ')} returned PASS on this run's final diff, which is what let Foreman record it done`}
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', minWidth: 0 }}>
+          <Icon name="approval" size={11} color="var(--status-good)" />
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>reviewed by {reviewers.join(', ')}</span>
+        </div>
+      )}
+      <BudgetMeter spent={run.costUsd} budget={run.budgetUsd} detail
+        costBasis={run.costBasis} usage={run.usage} turns={selectedRun.turns}
+        elapsedMs={selectedRun.createdAt
+          ? (isRunning ? now : (selectedRun.endedAt ?? now)) - selectedRun.createdAt
+          : undefined} />
+      {(selectedRun.directorModel || selectedRun.workerModel) && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', minWidth: 0 }}>
+          <Icon name="model" size={11} />
+          <span style={{ fontFamily: 'var(--font-mono)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            {selectedRun.directorModel || 'default'} · {selectedRun.workerModel || 'default'}
+          </span>
+        </div>
+      )}
+      {startedByPill}
+    </div>
+  );
   const runHead = selectedRun && (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
       <div style={{ fontSize: 'var(--fs-sm)', fontWeight: 'var(--fw-semibold)', color: 'var(--ink-0)', lineHeight: 'var(--lh)' }}
@@ -1087,7 +1322,7 @@ export function ProjectView({
       {history.map((r) => (
         <RunRow key={r.id} mission={r.mission} title={r.title} createdAt={r.createdAt}
           costUsd={r.costUsd} costBasis={basisOf(r)} usage={r.usage} status={r.status}
-          selected={r.id === selectedRunId} current={r.id === activeRunId}
+          selected={r.id === selectedRunId} current={liveIds.has(r.id)}
           onSelect={r.id === selectedRunId ? undefined : () => setSelectedRunId(r.id)} />
       ))}
     </div>
@@ -1127,6 +1362,7 @@ export function ProjectView({
   const missionDocPane = (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--sp-3)' }}>
       {runHead}
+      {runFacts}
       <DoneWhenList doc={run.missionDoc} />
       <Disclosure label="Mission doc" open={showDoc} onToggle={() => setShowDoc(!showDoc)}>
         <PlanBoard doc={run.missionDoc ?? undefined} />
@@ -1234,21 +1470,14 @@ export function ProjectView({
               </span>
             : <StatusBadge status={run.runStatus} />
         )}
-        {/* A run that finished its criteria and stopped at its limit reads
-            'done'; this says which, so the meter at 100% is not a puzzle. */}
-        {selectedRunId && selectedRun?.status === 'done' && selectedRun?.stopReason === 'budget' && (
-          <span title="Every DONE WHEN criterion was verified; the run stopped at its cap rather than finishing under it."
-            style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', whiteSpace: 'nowrap' }}>at the cap</span>
-        )}
-        {selectedRunId && (
-          <BudgetMeter spent={run.costUsd} budget={run.budgetUsd} detail
+        {/* A live run keeps its meter in the header: it is the one fact that
+            changes while you watch, and the rail may be scrolled away. The
+            rest of what this run is now lives in the rail's Run block. */}
+        {selectedRunId && isRunning && (
+          <BudgetMeter spent={run.costUsd} budget={run.budgetUsd}
             costBasis={run.costBasis} usage={run.usage} turns={selectedRun?.turns}
-            elapsedMs={selectedRun?.createdAt
-              ? (isRunning ? now : (selectedRun.endedAt ?? now)) - selectedRun.createdAt
-              : undefined} />
+            elapsedMs={selectedRun?.createdAt ? now - selectedRun.createdAt : undefined} />
         )}
-        {startedByPill}
-        {modelsPill}
         {isRunning && (
           <Button variant="danger" onClick={() => void api.interrupt(selectedRunId!)}>Interrupt</Button>
         )}
@@ -1262,7 +1491,13 @@ export function ProjectView({
             opens with its brief, mission doc and final report already read,
             and drafts a separate mission from there. Not a "continue" — a run
             is one mission, and done stays done. */}
-        {!activeRunId && selectedRunId && selectedRun && selectedRun.status !== 'running' && (
+        {/* Only when the PROJECT is idle, not merely the run on screen. The
+            server refuses a fork while anything is running here — proposing the
+            next step beside a mission still in flight is how two overlapping
+            briefs get started — and before a project could run several, those
+            two conditions were the same one. Offering a button that always
+            409s is worse than not offering it. */}
+        {!viewingLive && liveRuns.length === 0 && selectedRunId && selectedRun && selectedRun.status !== 'running' && (
           <Button variant="good" icon="write" disabled={forking}
             title="Start a new planning conversation that builds on what this mission did"
             onClick={() => void forkPlan(selectedRunId)}>
@@ -1272,21 +1507,51 @@ export function ProjectView({
         {/* The one outward-facing act, behind a button and a sheet: a
             finished mission on its own branch, in a repository with a
             remote. Never from an agent, never from the phone. */}
-        {!activeRunId && selectedRunId && selectedRun?.git && selectedRun.status !== 'running' && p.git?.remote && (
+        {!viewingLive && selectedRunId && selectedRun?.git && selectedRun.status !== 'running' && p.git?.remote && (
           selectedRun.git.pr
             ? <Button icon={prState?.state === 'merged' ? 'check' : prState?.state === 'closed' ? 'close' : 'preview'}
                 onClick={() => window.open(selectedRun.git!.pr, '_blank', 'noopener')}
                 title={`${selectedRun.git.pr}${prState?.state ? ` · ${prState.state}` : ''}`}>
                 Pull request{prState?.runId === selectedRunId && prState.state ? ` · ${prState.state}` : ''} ↗
               </Button>
-            : <Button icon="steer" onClick={() => setPrOpen(true)} title={`Push ${selectedRun.git.branch} and open a pull request against ${selectedRun.git.base}`}>Open pull request…</Button>
+            /* Once the worktree is removed the checkout this mission worked in
+               is gone, so there is nothing left to push from. The button says
+               so rather than sending a request the server could only answer
+               with a misleading error. */
+            : selectedRun.worktree?.removedAt
+              ? <Button icon="steer" disabled
+                  title="This mission’s worktree has been removed — its checkout is gone, so there is nothing left to push.">
+                  Open pull request…
+                </Button>
+              : <Button icon="steer" onClick={() => setPrOpen(true)} title={`Push ${selectedRun.git.branch} and open a pull request against ${selectedRun.git.base}`}>Open pull request…</Button>
         )}
-        {!activeRunId && selectedRunId && (
+        {!viewingLive && selectedRunId && (
           <Button variant="primary" onClick={() => setSelectedRunId(null)}>New mission</Button>
+        )}
+        {/* A live mission on screen, and the project has room for another.
+            Clicking lands on the composer rather than merely clearing the
+            selection: the human asked to start a mission, and leaving them to
+            find the writing surface themselves is how the second worktree
+            never gets used. Never shown where the limit is 1. */}
+        {viewingLive && spareCapacity && (
+          <Button variant="primary" icon="write"
+            title={`This project runs each mission in its own git worktree — ${liveRuns.length} of ${missionLimit} running, so there is room for another.`}
+            onClick={() => { setSelectedRunId(null); setComposeOpen(true); }}>New mission</Button>
+        )}
+        {/* At the limit: say so rather than leaving an empty header where the
+            button was. Only where the limit is above one — a shared project
+            never offered a second mission and must not start explaining. */}
+        {viewingLive && !spareCapacity && missionLimit > 1 && (
+          <span title="Each mission here runs in its own git worktree, up to this project's limit. One has to finish before another can start."
+            style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', whiteSpace: 'nowrap' }}>
+            {liveRuns.length} of {missionLimit} missions running
+          </span>
         )}
         {/* The same button on the planning screen: someone arriving with a
             spec written sees the way in before they read anything. */}
-        {!activeRunId && !selectedRunId && !composeOpen && (
+        {/* The planning screen's own way in, so it appears only where that
+            screen is: nothing running here, nothing selected. */}
+        {liveRuns.length === 0 && !selectedRunId && !composeOpen && (
           <Button variant="primary" icon="write" onClick={() => setComposeOpen(true)}
             title="Skip the talk: describe the mission and start it">New mission</Button>
         )}
@@ -1367,14 +1632,14 @@ export function ProjectView({
           {/* The way back, where the reader is when they want it. The header's
               "New mission" says what it starts, not where it goes. */}
           <Button variant="ghost" size="sm" icon="back" style={{ marginLeft: 'var(--sp-2)' }}
-            onClick={() => setSelectedRunId(activeRunId ?? null)}>
-            {activeRunId ? 'Back to the live run' : 'Back to planning'}
+            onClick={() => setSelectedRunId(newestLiveId)}>
+            {newestLiveId ? `Back to the live run${liveRuns.length > 1 ? ' (the newest)' : ''}` : 'Back to planning'}
           </Button>
         </Banner>
       )}
 
 
-      {idle ? (
+      {idle || composingSpare ? (
         <div style={{ flex: 1, minHeight: 0, minWidth: 0, display: wide ? 'grid' : 'flex', flexDirection: 'column', gridTemplateColumns: wide ? `minmax(0, 1fr) ${railWidth}px` : undefined }}>
         <div style={{ minHeight: 0, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
           {/* Narrow: the rail is gone, so the runs — and the schedules, which
@@ -1392,12 +1657,20 @@ export function ProjectView({
               )}
             </div>
           )}
-          {composeOpen ? (
+          {composeOpen || composingSpare ? (
             <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
               <div style={{ padding: 'var(--sp-2) var(--sp-3) 0', flex: '0 0 auto' }}>
-                <Button variant="ghost" size="sm" icon="back" onClick={() => setComposeOpen(false)}>
-                  Back to the conversation
-                </Button>
+                {/* With a mission already running there is no conversation to
+                    go back to — the way back is the mission being left. */}
+                {composingSpare ? (
+                  <Button variant="ghost" size="sm" icon="back" onClick={() => setSelectedRunId(newestLiveId)}>
+                    Back to the live mission{liveRuns.length > 1 ? ' (the newest)' : ''}
+                  </Button>
+                ) : (
+                  <Button variant="ghost" size="sm" icon="back" onClick={() => setComposeOpen(false)}>
+                    Back to the conversation
+                  </Button>
+                )}
               </div>
               {/* margin:auto centers the card vertically yet degrades to normal
                   flow (scrollable) when the composer is taller than the view. */}
@@ -1408,6 +1681,7 @@ export function ProjectView({
                   busy={starting} models={models}
                   modelsLoading={modelsLoading} modelsNote={modelsNote}
                   modelsInheritNote={modelsInheritNote}
+                  crewPresets={crewPresets} crew={crew} onCrewChange={rememberCrew}
                   onStart={(v) => void startMission(v)}
                   style={{
                     background: 'var(--bg-panel)', border: '1px solid var(--line)',
@@ -1433,6 +1707,15 @@ export function ProjectView({
                       · {branchPerMission ? <>on its own branch from <span style={{ fontFamily: 'var(--font-mono)' }}>{p.git.branch}</span></> : <>on <span style={{ fontFamily: 'var(--font-mono)' }}>{p.git.branch}</span> directly</>}
                     </span>
                   )}
+                  {/* What else is running here, at the moment of commitment —
+                      a project that can hold several missions at once should
+                      not make anyone count them. Silent where the limit is 1,
+                      which is every shared project. */}
+                  {missionLimit > 1 && (
+                    <span title="Each mission here runs in a git worktree of its own, so several can run at the same time up to this project's limit.">
+                      · {liveRuns.length} of {missionLimit} missions running
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
@@ -1442,6 +1725,7 @@ export function ProjectView({
                 errorAction={dirtyRetry ? { label: 'Start anyway', onClick: () => void startMission(dirtyRetry.v, true) } : undefined}
                 models={models} modelsLoading={modelsLoading}
                 modelsNote={modelsNote} modelsInheritNote={modelsInheritNote}
+                crewPresets={crewPresets} crew={crew} onCrewChange={rememberCrew}
                 onStart={(v) => void startMission(v)}
                 onCompose={() => setComposeOpen(true)} hasRuns={history.length > 0}
                 recent={history} runsOn={runsOnLine} onOpenRun={(id) => setSelectedRunId(id)} onForkRun={(id) => void forkPlan(id)} forking={forking}

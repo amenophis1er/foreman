@@ -47,12 +47,52 @@ export type Entry = {
   id: number;
   ts: number;
   agent: string;
-  kind: 'text' | 'tool' | 'result' | 'system' | 'error' | 'steer';
+  kind: 'text' | 'tool' | 'result' | 'system' | 'error' | 'steer' | 'review';
   title: string;
   body: string;
   /** steer entries only: recipient and delivery timing. */
   to?: string;
   timing?: 'next' | 'now';
+  /** review entries only: the verdict itself, rendered as a card rather than prose. */
+  review?: ReviewVerdict;
+};
+
+/**
+ * One preset chosen for one mission: which it is, and whether its PASS holds
+ * this run. `required` absent means the preset's own `requiredForDone` — the
+ * composer sends an answer, older stored selections and older clients send
+ * only ids, and both shapes are read wherever a choice is loaded.
+ */
+export type CrewChoice = { id: string; required?: boolean };
+
+/**
+ * A crew preset frozen onto a run at dispatch. Standing configuration — the
+ * mission opts in, Settings edits it, no run surface may change it.
+ */
+export type CrewPreset = {
+  id: string; name: string;
+  kind: 'reviewer' | 'specialist';
+  model?: string;
+  brief: string;
+  toolPolicy?: 'read-only' | 'default';
+  /** A reviewer Foreman will not record `done` without a passing verdict from. */
+  requiredForDone: boolean;
+};
+
+/**
+ * One reviewer's verdict on the diff it was shown. `diffHash` is what makes it
+ * current or stale; the UI never computes it — see {@link reviewedBy}.
+ */
+export type ReviewVerdict = {
+  presetId: string; name: string;
+  pass: boolean;
+  /** Markdown-ish, possibly long, possibly empty. */
+  findings: string;
+  diffHash: string;
+  workerId: string;
+  model?: string;
+  costUsd?: number;
+  at?: number;
 };
 
 export type Approval = {
@@ -70,7 +110,11 @@ export type Approval = {
 
 /** `options` when the director offered choices — rendered as buttons; typing still works. */
 export type Question = { id: string; question: string; options?: string[]; since?: number };
-export type AgentInfo = { id: string; status: Status; task?: string };
+export type AgentInfo = {
+  id: string; status: Status; task?: string;
+  /** When this worker is a crew preset: its name and the model it runs on. */
+  crewName?: string; crewModel?: string;
+};
 
 /** '' inherits; otherwise an id from GET /models or a full claude-* id. */
 export type ModelChoice = string;
@@ -135,7 +179,61 @@ export type RunSummary = {
   /** The schedule that started this run, when one did; the header names it. */
   scheduleId?: string;
   startedBy?: 'human' | 'phone' | 'schedule' | 'mcp';
+  /**
+   * The git worktree this mission ran in, when the project is set to isolate
+   * missions: `path` is the checkout Foreman made under its own home, `repo`
+   * the project folder it was made from, `base` the commit it started at. A
+   * shared-checkout run has none, and that is how the UI tells them apart.
+   */
+  worktree?: {
+    path: string; repo: string; base: string;
+    /** When Foreman removed it, if it has — the UI stops offering to remove it. */
+    removedAt?: number;
+  };
+  /** The crew presets this mission opted into, frozen at dispatch. */
+  crew?: CrewPreset[];
+  /** Verdicts in the order they landed; read through {@link reviewedBy}. */
+  reviews?: ReviewVerdict[];
 };
+
+/**
+ * The reviewers whose PASS still stands, or an empty array — what the run
+ * header's "reviewed by …" mark reads. The mirror of `reviewedByNames` in
+ * src/run-crew.ts, which the fleet's project list computes server-side; this
+ * one exists because GET /runs hands the dashboard whole run metas and the
+ * run header has the crew and the verdicts in front of it already.
+ *
+ * The rule is deliberately not "the run has a passing verdict": a PASS is
+ * against one diff, and a verdict whose `diffHash` is not the run's latest is
+ * stale. The browser cannot hash a diff, so it does not try. Foreman's own
+ * gate does: it records `done` only when every required preset passed on the
+ * diff as it then stood, and downgrades the run to `interrupted` otherwise.
+ * So `status === 'done'` IS the currency check, and all that is left here is
+ * to name the reviewers. A running run shows nothing — there is no final diff
+ * yet for a verdict to be current against.
+ */
+export function reviewedByNames(r: {
+  status?: Status; crew?: CrewPreset[]; reviews?: ReviewVerdict[];
+} | null | undefined): string[] {
+  if (!r || r.status !== 'done') return [];
+  // `requiredForDone` alone, exactly as `reviewBlockers` in src/crew.ts reads
+  // it — the gate does not ask what kind the preset is, and neither may this.
+  const required = (r.crew ?? []).filter((c) => c.requiredForDone === true);
+  if (!required.length) return [];
+  const names: string[] = [];
+  for (const c of required) {
+    // The latest verdict per preset, as the gate reads them: a reviewer asked
+    // twice is answered by its second answer.
+    let latest: ReviewVerdict | undefined;
+    for (const v of r.reviews ?? []) {
+      if (v.presetId !== c.id) continue;
+      if (!latest || (v.at ?? 0) >= (latest.at ?? 0)) latest = v;
+    }
+    if (!latest?.pass) return [];
+    names.push(c.name);
+  }
+  return names;
+}
 
 /** How often a schedule fires. Mirrors `Cadence` in src/schedule.ts. */
 export type Cadence =
@@ -180,15 +278,47 @@ export type ProjectSummary = {
   provider?: ProviderRef;
   /** What this project will actually bill; can differ from the server's mode. */
   billingMode?: AuthMode;
-  /** What git says about the folder: branch, dirty, remote. `repo: false` for a plain folder. */
-  git?: { repo: boolean; branch?: string; dirty?: boolean; head?: string | null; remote?: string };
+  /**
+   * What git says about the folder: branch, dirty, remote. `repo: false` for a
+   * plain folder. `root` is the work tree's top level — a folder can be inside
+   * a repository without being its root, and only the root can run missions in
+   * worktrees.
+   */
+  git?: { repo: boolean; branch?: string; dirty?: boolean; head?: string | null; remote?: string; root?: string };
   defaultBudgetUsd: number;
   activeRun: RunSummary | null;
+  /**
+   * Every live run here, newest first. A project isolating its missions in
+   * worktrees can have several at once, and `activeRun` — kept as
+   * `activeRuns[0] ?? null` so an older client still reads — cannot say so.
+   * Optional because a server mid-upgrade does not send it yet; read it as
+   * `p.activeRuns ?? (p.activeRun ? [p.activeRun] : [])` everywhere.
+   */
+  activeRuns?: RunSummary[];
+  /**
+   * How this project keeps its missions apart: `worktree` gives each one a git
+   * checkout of its own, `shared` runs them in the project folder. Optional
+   * because a server mid-upgrade does not send it; absent reads as shared.
+   */
+  isolation?: 'shared' | 'worktree';
+  /**
+   * How many missions may run here at once — 1 for a project that shares its
+   * checkout, since two agents editing one folder is not a thing to offer.
+   * Absent means 1, which is what every project did before isolation existed.
+   */
+  missionLimit?: number;
   lastRun: {
     id?: string;
     mission: string; title?: string; status: Status; createdAt?: number; costUsd?: number;
     /** The card prints a dollar only when this is `priced`; otherwise tokens, or nothing. */
     costBasis?: CostBasis; usage?: TokenUsage;
+    /**
+     * The reviewers whose PASS let this run be recorded done — names only,
+     * computed by the server (`reviewedByNames` in src/run-crew.ts), because
+     * this projection is polled for every project every few seconds and the
+     * tile draws a glyph and a name. Empty when nothing required a review.
+     */
+    reviewedBy?: string[];
   } | null;
   /** The planner is parked on a question for this project — counted in pendingQuestions too. */
   plannerQuestion?: boolean;
@@ -245,6 +375,13 @@ const emptyRun: RunView = {
 
 type WireEvent = { ts?: number; event: string; data: any };
 let seq = 0;
+
+/** Why a required reviewer did not clear the run, in words the reader owes nothing to. */
+const REVIEW_BLOCKER: Record<string, string> = {
+  missing: 'never reviewed this run',
+  fail: 'reviewed and did not pass',
+  stale: 'passed an earlier diff; the work changed after',
+};
 
 function entriesFromSdkMessage(agent: string, msg: any, ts: number): Entry[] {
   const out: Entry[] = [];
@@ -386,6 +523,40 @@ function applyWire(s: RunView, e: WireEvent): RunView {
           body: [d.text, '', ...(d.unmet ?? []).map((u: string) => `▢ ${u}`)].join('\n'),
         }],
       };
+    case 'mission_unreviewed':
+      // The exact sibling of mission_incomplete, and rendered as one: the run
+      // says interrupted although the director signed off, and the reason is
+      // that a required reviewer never passed on the diff that was left.
+      return {
+        ...s,
+        entries: [...s.entries, {
+          id: ++seq, ts, agent: 'system', kind: 'error',
+          title: 'not reviewed',
+          body: [d.text, '', ...(d.blockers ?? []).map(
+            (b: { name?: string; presetId?: string; reason?: string }) =>
+              `▢ ${b.name ?? b.presetId ?? 'reviewer'} — ${REVIEW_BLOCKER[String(b.reason)] ?? String(b.reason ?? '')}`,
+          )].join('\n'),
+        }],
+      };
+    case 'review_verdict':
+      // Its own kind, not prose: a verdict is the thing a human scrolls the
+      // transcript to find, and "PASS" buried in a paragraph is not findable.
+      return {
+        ...s,
+        entries: [...s.entries, {
+          id: ++seq, ts, agent: String(d.workerId ?? 'reviewer'), kind: 'review',
+          title: `review · ${String(d.name ?? '')}`,
+          body: String(d.findings ?? ''),
+          review: {
+            presetId: String(d.presetId ?? ''), name: String(d.name ?? 'reviewer'),
+            pass: Boolean(d.pass), findings: String(d.findings ?? ''),
+            diffHash: String(d.diffHash ?? ''), workerId: String(d.workerId ?? ''),
+            model: d.model ? String(d.model) : undefined,
+            costUsd: typeof d.costUsd === 'number' ? d.costUsd : undefined,
+            at: ts,
+          },
+        }],
+      };
     case 'run_error':
       return { ...s, entries: [...s.entries, { id: ++seq, ts, agent: 'system', kind: 'error', title: 'error', body: d.error }] };
     case 'worker_stalled':
@@ -505,7 +676,14 @@ function applyWire(s: RunView, e: WireEvent): RunView {
       return {
         ...s,
         entries: [...s.entries, {
-          id: ++seq, ts, agent: 'system', kind: (e.event === 'git_committed' && d.error) || e.event === 'git_note' ? 'error' : 'system',
+          // `git_note` used to mean only "git would not do what was asked", so
+          // every one of them was painted as an error. Since worktrees it also
+          // carries plain reports — a worktree removed, a worktree kept for a
+          // resume — and those read as four failures at the end of a mission
+          // that had none. The emitter says which it is; only a note that
+          // actually failed is an error.
+          id: ++seq, ts, agent: 'system',
+          kind: ((e.event === 'git_committed' || e.event === 'git_note') && d.error) ? 'error' : 'system',
           title: e.event === 'git_branch' ? `branch · ${String(d.branch ?? '')}` : e.event === 'git_committed' ? 'branch closed' : e.event === 'run_note' ? 'note' : 'git',
           body: String(d.text ?? ''),
         }],
@@ -526,7 +704,12 @@ function applyWire(s: RunView, e: WireEvent): RunView {
       const prev = s.agents.find((x) => x.id === d.id);
       return {
         ...s,
-        agents: [...rest, { id: d.id, status: 'running', task: d.task ?? prev?.task }],
+        agents: [...rest, {
+          id: d.id, status: 'running', task: d.task ?? prev?.task,
+          // A reviewer is a worker with a name: kept on the agent so the crew
+          // strip and the transcript can say which one it is.
+          crewName: d.crewName ?? prev?.crewName, crewModel: d.model ?? prev?.crewModel,
+        }],
         entries: [...s.entries, {
           id: ++seq, ts, agent: d.id, kind: 'system',
           title: d.resumed ? 'resumed' : 'spawned', body: d.task ?? '',
@@ -757,7 +940,7 @@ function activityLine(event: string, d: any): string | null {
     }
     return null;
   }
-  if (event === 'worker_started') return `${d.id} ${d.resumed ? 'resumed' : 'spawned'}`;
+  if (event === 'worker_started') return `${d.crewName ? `${d.crewName} (${d.id})` : d.id} ${d.resumed ? 'resumed' : 'spawned'}`;
   if (event === 'worker_finished') return `${d.id} ${d.status}`;
   if (event === 'worker_progress') return `${d.id}: ${d.blocked ? `BLOCKED — ${d.blocked}` : d.status}`;
   if (event === 'steer') return `you → ${d.to}: ${d.text}`;
@@ -910,6 +1093,8 @@ export type MissionProposal = {
   workerProviderId?: string;
   /** The planner's one line on why those two, shown beside the pickers. */
   modelRationale?: string;
+  /** Crew preset ids the planner suggests; the card's toggles start there. */
+  crew?: (string | CrewChoice)[];
   createdAt: number;
 };
 
@@ -1359,6 +1544,12 @@ export const api = {
     /** Where each role runs, from the picked model. Absent = the project's provider. */
     directorProviderId?: string; workerProviderId?: string;
     browserTools?: boolean;
+    /**
+     * The crew the human toggled on, as `{ id, required }` — or bare ids from
+     * a client that predates the per-mission required flag. The server reads
+     * both (frozenCrewFor in src/run-crew.ts).
+     */
+    crew?: (string | CrewChoice)[];
     /** Start even though the checkout has uncommitted changes (see the dirty-checkout refusal). */
     allowDirty?: boolean;
   } = {}) =>
@@ -1369,6 +1560,7 @@ export const api = {
       directorProviderId: opts.directorProviderId || undefined,
       workerProviderId: opts.workerProviderId || undefined,
       browserTools: opts.browserTools || undefined,
+      crew: opts.crew?.length ? opts.crew : undefined,
       allowDirty: opts.allowDirty || undefined,
     }),
   /** Resume; `on` names models for this resume ("Resume on…"), ahead of Settings. */
@@ -1415,6 +1607,14 @@ export const api = {
     }),
   clearProviderKey: (providerId: string) =>
     fetch(`/providers/${encodeURIComponent(providerId)}/key`, { method: 'DELETE' }),
+  /**
+   * Removes the worktree a mission ran in. The server refuses (409) while the
+   * run is still going, and refuses a branch holding commits its base does not
+   * have until `force` says the human read the warning — see the run page's
+   * "Remove anyway".
+   */
+  removeWorktree: (runId: string, force = false) =>
+    post(`/runs/${encodeURIComponent(runId)}/worktree/remove`, { force }),
   /** A project's standing instructions, with the month's scheduled spend against its ceiling. */
   schedules: (projectId: string) => fetch(`/projects/${encodeURIComponent(projectId)}/schedules`),
   createSchedule: (projectId: string, input: ScheduleInput) =>

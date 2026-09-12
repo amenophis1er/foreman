@@ -6,10 +6,16 @@
  * so replaying a log reproduces exactly what a live client observed.
  */
 import type { Cadence } from './schedule.js';
+import type { CrewPreset, ReviewVerdict } from './crew.js';
 
 /** Re-exported so callers can name a schedule's cadence without reaching past
  *  this module for it; the rules that interpret one live in schedule.ts. */
 export type { Cadence };
+
+/** Re-exported on the same principle: a record can be described without
+ *  reaching past this module, while crew.ts stays the definition site and
+ *  keeps the rules that read them. */
+export type { CrewPreset, ReviewVerdict };
 
 export type RunStatus = 'running' | 'done' | 'error' | 'interrupted';
 
@@ -249,6 +255,14 @@ export interface WorkerMeta {
   status: WorkerStatus;
   costUsd: number;
   sessionId?: string;
+  /**
+   * The crew preset this worker IS, when it is a reviewer rather than an
+   * ordinary worker. Persisted — unlike the launch overrides, which hold a
+   * live credential — so a resumed run can rebuild the read-only policy, the
+   * model and the provider from the frozen crew instead of resuming a
+   * reviewer as a worker that may write.
+   */
+  crewPresetId?: string;
   /** First 500 chars of the task brief, for run-history display. */
   task: string;
   /**
@@ -353,6 +367,19 @@ export interface RunMeta {
   provider?: ProviderRef;
   /** @deprecated Pre-provider pin, still read for runs recorded before providers. */
   claudeInstance?: ClaudeInstanceRef;
+  /**
+   * Crew presets frozen onto the run at dispatch: a later edit of a preset
+   * must not change a running or past run. Absent means the run was dispatched
+   * with no crew chosen — which is every run recorded before presets existed,
+   * and the reason the gate reads an absent field as "nothing required".
+   */
+  crew?: CrewPreset[];
+  /**
+   * Review verdicts this run collected, appended in order. Kept whole rather
+   * than reduced to a pass/fail: the gate needs the diff each verdict was
+   * about, and the human reading the record afterwards needs the findings.
+   */
+  reviews?: ReviewVerdict[];
   /** Number of times this run was resumed after an interruption. */
   resumes?: number;
   /**
@@ -361,6 +388,21 @@ export interface RunMeta {
    * `base` at start and commits on it at the end; it never merges or pushes.
    */
   git?: { branch: string; base: string; baseHead: string | null; commits?: number; commit?: string; /** The pull request the human opened from this run, once they did. */ pr?: string; /** Its fate, once known to be final (merged or closed); open is re-asked. */ prState?: 'merged' | 'closed' };
+  /**
+   * The worktree this run was given, when its project runs missions in
+   * isolation. `folder` is this path for such a run; `repo` is the project's
+   * own checkout, which the mission never touches.
+   */
+  worktree?: {
+    path: string; repo: string; base: string;
+    /**
+     * When Foreman removed this worktree, if it has. Recorded rather than
+     * inferred from the directory being absent: the run page and the removal
+     * endpoint both need to tell "Foreman cleaned this up" apart from "the
+     * checkout vanished and a resume must refuse" — see resumeWorktree().
+     */
+    removedAt?: number;
+  };
   /** Tools the human granted "always allow" for this run (survives resume). */
   allowedTools?: string[];
   /**
@@ -526,6 +568,8 @@ export interface MissionProposal {
   directorProviderId?: string;
   workerProviderId?: string;
   modelRationale?: string;
+  /** Preset ids the planner may suggest; the human's toggles decide. */
+  crew?: string[];
   createdAt: number;
 }
 

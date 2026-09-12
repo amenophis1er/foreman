@@ -161,6 +161,24 @@ a human's judgement is required *and* being wrong is expensive.
   parent is not opened at all, because a grant is a subtree and would carry
   them along. A parent another mission is working in stays closed too.
   Turn it off per project with **Worktree parent** in Settings.
+- **A worktree per mission, when you want more than one at a time.** By
+  default a project runs one mission at a time, in the project folder itself —
+  the right rule for a shared checkout, where two crews on two branches would
+  overwrite each other's work. Set **Isolation** to *a worktree per mission*
+  (Settings → Projects; only a git repository can, and the server refuses it
+  otherwise) and each mission instead gets a git worktree of its own at
+  `~/.foreman/worktrees/<project>/<run>`, on a branch made from the
+  repository's default branch. Your own checkout is never moved and never
+  commits anyone else's work. Such a project may run two missions at once by
+  default, five at most; a mission past the limit is refused and told the
+  limit. A fresh worktree has no `node_modules` and none of your untracked
+  local files, deliberately: there is no prepare-command to configure and get
+  wrong — the crew is told it is in a fresh worktree, where the primary
+  checkout is, and installs what the work needs. One live run at a time holds
+  the repository through the parent grant; the others are told who has it. A
+  mission that ends with nothing committed takes its worktree with it; one
+  that committed keeps it, and the run page says where it is and offers to
+  remove it.
 - **Every ask has a deadline and a default.** An approval nobody answers is
   denied with a message that says where to go instead; a question nobody
   answers is handed back to the director with "decide and record". You set
@@ -170,6 +188,37 @@ a human's judgement is required *and* being wrong is expensive.
 - **Notify → wait → default.** Link the Telegram bot and the ask reaches your
   phone with buttons. The default is what happens when you truly cannot
   answer, not what happens because you never knew.
+
+## Crew, and the reviewer gate
+
+A mission's verification is normally the director's own word. A **crew preset**
+is a named role you can put on a mission instead — a worker with a fixed brief,
+a model of its own, and, for a reviewer, a read-only tool policy: it may read,
+grep and search, and it may not write, edit or run a command. Two ship with
+Foreman, a **Reviewer** and a **Security review**, and you edit them in
+Settings → Crew, globally or per project.
+
+You opt a mission in at compose time, with toggles under the model pickers.
+The presets you pick are frozen onto the run, so editing a preset afterwards
+cannot change a mission that already used it.
+
+A reviewer marked **required for done** is a gate Foreman enforces, not a
+request the director may skip:
+
+- The director calls `request_review`, which hands the reviewer the mission
+  brief, the DONE WHEN criteria and the run's diff, and takes back a verdict —
+  `PASS` or `FAIL` — with findings.
+- The verdict is pinned to a hash of the diff it actually read.
+- At the end of the run, Foreman recomputes that hash. A run may be recorded
+  **done** only if every required reviewer's latest verdict is a PASS on the
+  diff the run *ends with*. Missing, FAIL, or a PASS that went stale because
+  the code moved afterwards: the run is `interrupted`, and says which reviewer
+  and why. A run stopped at its budget cap obeys the same rule.
+
+So the reviewer goes last. It costs what a worker costs and comes out of the
+same budget. Its verdicts show up in the transcript, on the run, in the run
+report on your phone and over `foreman mcp`, and in the body of the pull
+request Foreman drafts.
 
 ## Schedules
 
@@ -268,7 +317,7 @@ result.
 ```sh
 npm ci && npm run setup      # dependencies, then the dashboard build
 npm start                    # serves http://localhost:4177
-npm test                     # 424 tests, node:test
+npm test                     # 519 tests, node:test
 npm run typecheck            # server and dashboard
 npm run dev                  # API + Vite together
 scripts/dev-restart.sh       # restarts the server only when nothing would be lost

@@ -7,7 +7,7 @@
  * user's history. Files, not blobs in a database: the deck lists them as
  * artifacts, and the human can find them with a file manager.
  */
-import { mkdir, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 export const ATTACHMENTS_DIR = path.join('.foreman', 'attachments');
@@ -57,4 +57,53 @@ export async function saveAttachments(folder: string, files: IncomingAttachment[
 export function attachmentLines(saved: SavedAttachment[]): string {
   if (!saved.length) return '';
   return '\n\nAttached files (in the project folder — read them):\n' + saved.map((s) => `- ${s.path}`).join('\n');
+}
+
+/**
+ * The attachment paths a brief actually names, as `saveAttachments` spelled
+ * them: `.foreman/attachments/<file>`, project-relative.
+ *
+ * Needed because a mission in a worktree works somewhere the attachments are
+ * not. They are saved into the PROJECT folder — that is where the planner and
+ * a shared-checkout crew both reach them — and the brief tells the director to
+ * read them at that relative path. In a worktree that path resolves to a fresh
+ * checkout which has no `.foreman` at all, so the director was told to read
+ * files that were not there. Reading them across from the project folder is not
+ * an option either: one live mission per repository holds the parent, so the
+ * second concurrent mission cannot see it.
+ *
+ * Only names `safeName` could have produced are returned. The text is a human's
+ * mission brief, so it is not trusted to name a path: `..`, a separator or an
+ * absolute path would otherwise aim the copy below wherever the writer liked.
+ */
+export function attachmentPathsIn(text: string): string[] {
+  const out = new Set<string>();
+  for (const m of String(text ?? '').matchAll(/\.foreman\/attachments\/([\w.\-]+)/g)) {
+    const name = m[1];
+    if (name && name !== '.' && name !== '..') out.add(path.posix.join('.foreman', 'attachments', name));
+  }
+  return [...out];
+}
+
+/**
+ * Copies the named attachments from one folder to another, for a mission whose
+ * workspace is not where its files were saved. Never throws: an attachment that
+ * cannot be copied is reported, because the honest thing is to tell the crew
+ * which of its files did not make it rather than to fail the dispatch.
+ */
+export async function copyAttachments(
+  from: string, to: string, rels: readonly string[],
+): Promise<{ copied: string[]; missing: string[] }> {
+  const copied: string[] = [];
+  const missing: string[] = [];
+  if (rels.length) await mkdir(path.join(to, ATTACHMENTS_DIR), { recursive: true }).catch(() => {});
+  for (const rel of rels) {
+    try {
+      await copyFile(path.join(from, rel), path.join(to, rel));
+      copied.push(rel);
+    } catch {
+      missing.push(rel);
+    }
+  }
+  return { copied, missing };
 }
