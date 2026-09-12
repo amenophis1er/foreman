@@ -2123,11 +2123,18 @@ async function driveRun(
         // end. So the gate is asked once more, against the tree as it now
         // stands.
         //
-        // Only where a commit actually happened, and only for a run with a
-        // required reviewer: the fingerprint is anchored to the mission's base
-        // (see changeFingerprint), so a commit that preserved the content
-        // hashes identically and this costs one git call and changes nothing.
-        if (closed.committed && !closed.error && (meta.crew ?? []).some((p) => p.requiredForDone)) {
+        // Asked after EVERY closing attempt, not only a successful one. A
+        // formatter hook that rewrites files and then exits nonzero — the
+        // common shape of one — leaves `committed: false` and an error, and the
+        // files already changed: skipping the check there left the run marked
+        // done, wearing a PASS for content nobody read, and not even resumable
+        // because its status still said done.
+        //
+        // Cheap to ask unconditionally: the fingerprint is anchored to the
+        // mission's base (see changeFingerprint), so a close that preserved the
+        // content hashes identically and this costs one git call and changes
+        // nothing. Only a run with a required reviewer has a gate to re-ask.
+        if ((meta.crew ?? []).some((p) => p.requiredForDone)) {
           const after = await changeFingerprint(meta.folder, meta.git.baseHead ?? null);
           // Null is "cannot verify", which is not grounds to undo a status the
           // gate already granted on a hash it could read: the gate itself
@@ -2139,8 +2146,8 @@ async function driveRun(
             await store.writeMeta(meta).catch(() => {});
             emit('mission_unreviewed', {
               blockers,
-              text: 'The closing commit changed the mission\'s files — a pre-commit hook rewrote or staged '
-                + `something — so ${blockers.map((b) => b.name).join(', ')} no longer `
+              text: 'The closing commit changed the mission\'s files — a hook rewrote or staged '
+                + `something, whether or not the commit itself succeeded — so ${blockers.map((b) => b.name).join(', ')} no longer `
                 + `${blockers.length === 1 ? 'has' : 'have'} a PASS on the code this run actually ends with. `
                 + 'This run is not done. Resume to continue it.',
             });

@@ -1491,7 +1491,13 @@ export function ProjectView({
             opens with its brief, mission doc and final report already read,
             and drafts a separate mission from there. Not a "continue" — a run
             is one mission, and done stays done. */}
-        {!viewingLive && selectedRunId && selectedRun && selectedRun.status !== 'running' && (
+        {/* Only when the PROJECT is idle, not merely the run on screen. The
+            server refuses a fork while anything is running here — proposing the
+            next step beside a mission still in flight is how two overlapping
+            briefs get started — and before a project could run several, those
+            two conditions were the same one. Offering a button that always
+            409s is worse than not offering it. */}
+        {!viewingLive && liveRuns.length === 0 && selectedRunId && selectedRun && selectedRun.status !== 'running' && (
           <Button variant="good" icon="write" disabled={forking}
             title="Start a new planning conversation that builds on what this mission did"
             onClick={() => void forkPlan(selectedRunId)}>
