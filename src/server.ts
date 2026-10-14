@@ -108,7 +108,7 @@ import { defaultInstance, discoverInstances, effectiveConfigDir } from './instan
 import {
   chooseConnection, connectionOf, ConnectionRefusedError, createAdded, findConnection, fleetPlannerChoice,
   InvalidConnectionError, listConnections, parseProvider, plannerLevel, projectConnection, providerIdOf, removeAdded,
-  resumeRefusal, roleChoiceOf, roleLevel, settleRoles, updateAdded, type OwnProvider, type SettledRoles,
+  resumeRefusal, roleChoiceOf, roleLevel, runsHolding, settleRoles, updateAdded, type OwnProvider, type SettledRoles,
 } from './connections.js';
 import {
   cachedHealth, endpointModels, forgetHealth, refreshHealth, startHealthLoop, stopHealthLoop,
@@ -4064,9 +4064,16 @@ const server = http.createServer(async (req, res) => {
         }
 
       } else if (!sub && req.method === 'DELETE') {
-        // Refusing while a live run holds the connection is stage 5
-        // (docs/connections.md §9); until runs pin connection ids there is
-        // nothing to check against.
+        // A connection a live run is holding stays: deleting it would turn
+        // the run's next resolution into a refusal mid-mission. The person
+        // can stop the run first, and the sentence names it.
+        const holding = runsHolding(found.id, await store.listRuns().catch(() => []));
+        if (holding.length) {
+          return json(res, 409, {
+            error: `${holding.length === 1 ? 'a running mission holds' : `${holding.length} running missions hold`} this connection — stop ${holding.length === 1 ? 'it' : 'them'} first`,
+            runIds: holding,
+          });
+        }
         await removeAdded(store.root, found.id);
         forgetHealth(found.id);
         // A key filed under the connection's own id belongs to nobody else.

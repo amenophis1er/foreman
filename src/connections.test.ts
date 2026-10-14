@@ -15,7 +15,7 @@ import {
   assembleDevices, chooseConnection, connectionForRole, connectionIdForRef, connectionOf, ConnectionRefusedError,
   createAdded, defaultCodexId, deviceConnections, findConnection, fleetPlannerChoice, getAdded, InvalidConnectionError,
   legacyRoleId, listAdded, OLLAMA_LOCAL_ID, parseProvider, pinOf, plannerLevel, projectConnection, removeAdded,
-  resumeRefusal, roleChoiceOf, roleLevel, settleRoles, updateAdded, type DeviceFacts, type PinnedRun,
+  resumeRefusal, roleChoiceOf, roleLevel, runsHolding, settleRoles, updateAdded, type DeviceFacts, type PinnedRun,
 } from './connections.js';
 import { providerOf } from './provider.js';
 import { ollamaProvider } from './ollama.js';
@@ -621,4 +621,21 @@ test('settings: a connection key wins at its level, and a project overlay still 
     { plannerConnectionId: 'ollama:local' });
   assert.deepEqual(fleetPlannerChoice({ fleetPlannerModel: 'x', fleetPlannerConnectionId: 'cn-2', plannerConnectionId: 'cn-1' }), { connectionId: 'cn-2' });
   assert.deepEqual(fleetPlannerChoice({ plannerConnectionId: 'cn-1' }), { connectionId: 'cn-1' });
+});
+
+test('runsHolding: only running, pinned runs hold a connection, through any role', () => {
+  const pin = (id: string) => ({ id, revision: 1 });
+  const runs = [
+    { id: 'r1', status: 'running', pinsConnections: true, directorConnection: pin('cn-a') },
+    { id: 'r2', status: 'running', pinsConnections: true, workerConnection: pin('cn-a') },
+    { id: 'r3', status: 'running', pinsConnections: true, ownConnection: pin('cn-a') },
+    { id: 'r4', status: 'running', pinsConnections: true, crew: [{ connection: pin('cn-a') }] },
+    // Not holders: finished, interrupted, unpinned, or pinned elsewhere.
+    { id: 'r5', status: 'done', pinsConnections: true, directorConnection: pin('cn-a') },
+    { id: 'r6', status: 'interrupted', pinsConnections: true, directorConnection: pin('cn-a') },
+    { id: 'r7', status: 'running', directorConnection: pin('cn-a') },
+    { id: 'r8', status: 'running', pinsConnections: true, directorConnection: pin('cn-b') },
+  ];
+  assert.deepEqual(runsHolding('cn-a', runs), ['r1', 'r2', 'r3', 'r4']);
+  assert.deepEqual(runsHolding('cn-c', runs), []);
 });

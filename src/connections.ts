@@ -827,3 +827,26 @@ export function fleetPlannerChoice(g: Record<string, unknown>): { connectionId?:
   if (connectionId) return { connectionId };
   return { providerId: str(own ? g.fleetPlannerProviderId : g.plannerProviderId) };
 }
+
+/**
+ * The live runs whose pins name this connection — the reason a DELETE is
+ * refused rather than honoured (docs/connections.md §9, step 5). Only a run
+ * that is still running holds anything: an interrupted run may never resume,
+ * and blocking a delete on its behalf forever would make removal impossible;
+ * if it does resume after the delete, the resume refuses with the sentence
+ * that names what is gone, which is the designed outcome.
+ */
+export function runsHolding(
+  connectionId: string,
+  runs: Array<{
+    id: string; status: string; pinsConnections?: boolean;
+    directorConnection?: ConnectionPin; workerConnection?: ConnectionPin; ownConnection?: ConnectionPin;
+    crew?: Array<{ connection?: ConnectionPin }>;
+  }>,
+): string[] {
+  return runs
+    .filter((r) => r.status === 'running' && r.pinsConnections)
+    .filter((r) => [r.directorConnection, r.workerConnection, r.ownConnection, ...(r.crew ?? []).map((c) => c.connection)]
+      .some((pin) => pin?.id === connectionId))
+    .map((r) => r.id);
+}
