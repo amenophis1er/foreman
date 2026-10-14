@@ -156,6 +156,36 @@ export type ProviderRef =
       model?: string;
     };
 
+/**
+ * A named, stored {@link ProviderRef} — the layer above resolution that gives
+ * a provider an identity people can pick from a list and runs can pin. See
+ * src/connections.ts and docs/connections.md. The ref inside is the existing
+ * union, unchanged, so nothing here can express a combination resolution
+ * would refuse.
+ */
+export interface Connection {
+  /**
+   * Stable. `cn-<hex>` for added connections; deterministic for device ones
+   * (`claude:<configDir>`, `codex:<codexHome>`, `ollama:local`) so the same
+   * row is the same id across restarts and in every project.
+   */
+  id: string;
+  /** What the list shows — "Claude Code", "OpenRouter", "Mac Studio Ollama". */
+  name: string;
+  ref: ProviderRef;
+  /**
+   * Bumped whenever an edit changes what the connection resolves to; runs pin
+   * it so a resume cannot quietly continue on an endpoint nobody started it
+   * on. Always 0 for device rows, which are facts about the machine, not
+   * records anyone edits.
+   */
+  revision: number;
+  /** `device`: discovered on this machine, never stored. `added`: a record in connections.json. */
+  family: 'device' | 'added';
+  /** Added only. */
+  createdAt?: number;
+}
+
 export type WorkerStatus = 'running' | 'done' | 'error';
 
 /** Persisted, replayable event envelope. */

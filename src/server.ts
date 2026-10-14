@@ -105,6 +105,7 @@ import {
 } from './isolation.js';
 import { preflight, reportPreflight } from './preflight.js';
 import { defaultInstance, discoverInstances, effectiveConfigDir } from './instance.js';
+import { parseProvider } from './connections.js';
 import {
   normalizeOpenAiBaseUrl, providerEnv, providerOf, providerProblem, resolveProvider, roleCost,
   withRoleModel,
@@ -182,72 +183,6 @@ function fleetOrder(
   b: { pendingPermissions: number; pendingQuestions: number; activeRun: unknown; lastActivityAt: number },
 ): number {
   return fleetTier(a) - fleetTier(b) || b.lastActivityAt - a.lastActivityAt;
-}
-
-/**
- * Parses a provider from a request body.
- *
- * The union is the product's safety property — "subscription login" and
- * "custom base URL" must not be expressible together — so it is validated
- * here, at the boundary, rather than trusted from a client. Anything
- * unrecognised is rejected outright: silently coercing a malformed provider to
- * `claude-code` would run a mission on a credential nobody chose.
- *
- * Returns `null` for "not supplied" and a string for "supplied but wrong".
- */
-function parseProvider(v: unknown): ProviderRef | null | string {
-  if (v === undefined) return null;
-  if (v === null) return null; // an explicit clear; the caller distinguishes
-  if (typeof v !== 'object') return 'provider must be an object';
-  const p = v as Record<string, unknown>;
-  const str = (k: string): string | undefined => {
-    const raw = p[k];
-    return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
-  };
-
-  switch (p.kind) {
-    case 'claude-code':
-      return {
-        kind: 'claude-code',
-        ...(str('configDir') ? { configDir: str('configDir')! } : {}),
-        ...(str('executable') ? { executable: str('executable')! } : {}),
-        ...(p.ownLogin === true ? { ownLogin: true } : {}),
-      };
-    case 'anthropic-api': {
-      const apiKeyEnv = str('apiKeyEnv');
-      if (!apiKeyEnv) return 'anthropic-api needs apiKeyEnv';
-      return { kind: 'anthropic-api', id: str('id') ?? newProviderId(), apiKeyEnv, model: str('model') };
-    }
-    case 'codex':
-      return {
-        kind: 'codex', id: str('id') ?? newProviderId(),
-        codexHome: str('codexHome'), upstreamUrl: str('upstreamUrl'), model: str('model'),
-      };
-    case 'openai-compatible': {
-      const baseUrl = str('baseUrl');
-      if (!baseUrl) return 'openai-compatible needs baseUrl';
-      // Reject a URL the gateway would choke on before it reaches a run,
-      // rather than after the agent's first call fails.
-      try {
-        new URL(normalizeOpenAiBaseUrl(baseUrl));
-      } catch {
-        return `not a usable base URL: ${baseUrl}`;
-      }
-      return {
-        kind: 'openai-compatible', id: str('id') ?? newProviderId(),
-        baseUrl: normalizeOpenAiBaseUrl(baseUrl),
-        apiKeyEnv: str('apiKeyEnv'), label: str('label'), model: str('model'),
-        ...(p.needsKey === true ? { needsKey: true } : {}),
-      };
-    }
-    default:
-      return `unknown provider kind: ${String(p.kind)}`;
-  }
-}
-
-/** Names a provider's Foreman-owned config dir; stable for its lifetime. */
-function newProviderId(): string {
-  return `pr-${crypto.randomBytes(4).toString('hex')}`;
 }
 
 /** A basis and the deprecated boolean that shadows it, so they cannot drift. */
