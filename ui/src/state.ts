@@ -138,7 +138,39 @@ export type ProviderRef =
   | { kind: 'claude-code'; configDir?: string; executable?: string; ownLogin?: boolean }
   | { kind: 'anthropic-api'; id?: string; apiKeyEnv: string; model?: string }
   | { kind: 'codex'; id?: string; codexHome?: string; upstreamUrl?: string; model?: string }
-  | { kind: 'openai-compatible'; id?: string; baseUrl: string; apiKeyEnv?: string; label?: string; model?: string };
+  | { kind: 'openai-compatible'; id?: string; baseUrl: string; apiKeyEnv?: string; label?: string; model?: string; needsKey?: boolean };
+
+/**
+ * Whether a connection can run a mission right now, as the server last saw it.
+ * Mirrors `ConnectionHealth` in src/types.ts.
+ */
+export type ConnectionHealth = {
+  state: 'ok' | 'stale-login' | 'unreachable' | 'no-key' | 'broken-gateway';
+  /** One line, safe to show. */
+  detail: string;
+  models?: number;
+  checkedAt: number;
+};
+
+/**
+ * One row of `GET /connections`: a named, stored ProviderRef (docs/connections.md
+ * §2), its last known health (`null` until the background probe has answered),
+ * and — where it takes a stored key — whether one is on file, with its last
+ * four characters. Never the key.
+ */
+export type ConnectionRow = {
+  id: string;
+  name: string;
+  ref: ProviderRef;
+  revision: number;
+  family: 'device' | 'added';
+  createdAt?: number;
+  health: ConnectionHealth | null;
+  keyHint: { hasKey: boolean; last4?: string } | null;
+};
+
+/** `GET /models?connectionId=…` — one connection's models. */
+export type ConnectionModels = { models: unknown[] | null; note?: string };
 
 /** Where this project's agents run, for the "via …" line and the billing source. */
 export function providerHome(p?: ProviderRef): string | undefined {
@@ -278,6 +310,8 @@ export type ScheduleInput = {
 export type ProjectSummary = {
   id: string; name: string; folder: string; createdAt: number;
   provider?: ProviderRef;
+  /** The project's default connection, by id (docs/connections.md §3). Wins over `provider` when set. */
+  connectionId?: string;
   /** What this project will actually bill; can differ from the server's mode. */
   billingMode?: AuthMode;
   /**
@@ -1460,6 +1494,95 @@ export function useNotify(): {
   };
 }
 
+/** What a connection action answers: the server's sentence when it refused. */
+export type ConnectionResult<T = unknown> = { ok: true; value: T } | { ok: false; error: string };
+
+/**
+ * The connections list and every action on it, for Settings. Fetched when
+ * `open` turns true — a `codex login` in another terminal or an Ollama that
+ * just started should show up the next time Settings opens, not after a reload.
+ *
+ * Health is read from the server's cache; a row it has not checked yet comes
+ * back `null` and the server probes it in the background, so the list is
+ * re-read a few times while any row is still unchecked.
+ */
+export function useConnections(open: boolean): {
+  connections: ConnectionRow[] | null;
+  loading: boolean;
+  error: string;
+  refresh: () => Promise<void>;
+  create: (name: string, ref: ProviderRef) => Promise<ConnectionResult<ConnectionRow>>;
+  update: (id: string, patch: { name?: string; ref?: ProviderRef }) => Promise<ConnectionResult<ConnectionRow>>;
+  remove: (id: string) => Promise<ConnectionResult<null>>;
+  test: (id: string) => Promise<ConnectionResult<ConnectionHealth>>;
+  storeKey: (id: string, key: string) => Promise<ConnectionResult<null>>;
+  clearKey: (id: string) => Promise<ConnectionResult<null>>;
+  modelsFor: (id: string) => Promise<ConnectionModels>;
+} {
+  const [connections, setConnections] = useState<ConnectionRow[] | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const recheck = useRef(0);
+
+  const refresh = useCallback(async () => {
+    setLoading(true);
+    try {
+      const r = await api.connections();
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error ?? `HTTP ${r.status}`);
+      const d = await r.json() as { connections: ConnectionRow[] };
+      setConnections(d.connections);
+      setError('');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    recheck.current = 0;
+    void refresh();
+  }, [open, refresh]);
+
+  // Unchecked rows are being probed now; read again shortly, a bounded number
+  // of times, so the badges fill in without anyone pressing Test.
+  useEffect(() => {
+    if (!open || !connections?.some((c) => !c.health) || recheck.current >= 4) return;
+    const t = setTimeout(() => { recheck.current += 1; void refresh(); }, 2500);
+    return () => clearTimeout(t);
+  }, [open, connections, refresh]);
+
+  const call = useCallback(async <T,>(req: () => Promise<Response>, pick: (d: any) => T): Promise<ConnectionResult<T>> => {
+    try {
+      const r = await req();
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) return { ok: false, error: d.error ?? `HTTP ${r.status}` };
+      return { ok: true, value: pick(d) };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    } finally {
+      void refresh();
+    }
+  }, [refresh]);
+
+  return {
+    connections, loading, error, refresh,
+    create: (name, ref) => call(() => api.createConnection(name, ref), (d) => d.connection as ConnectionRow),
+    update: (id, patch) => call(() => api.updateConnection(id, patch), (d) => d.connection as ConnectionRow),
+    remove: (id) => call(() => api.removeConnection(id), () => null),
+    test: (id) => call(() => api.testConnection(id), (d) => d.health as ConnectionHealth),
+    storeKey: (id, key) => call(() => api.setConnectionKey(id, key), () => null),
+    clearKey: (id) => call(() => api.clearConnectionKey(id), () => null),
+    modelsFor: async (id) => {
+      const r = await api.connectionModels(id).catch(() => null);
+      const d = r ? await r.json().catch(() => null) : null;
+      if (!r?.ok || !d) return { models: null, note: d?.error ?? 'Could not load this connection’s models.' };
+      return { models: d.models ?? [], note: d.note };
+    },
+  };
+}
+
 export type RailTab = 'mission' | 'files' | 'runs';
 
 /** Hash router: '#/' → fleet, '#/p/<projectId>' → project view,
@@ -1538,6 +1661,8 @@ export const api = {
     patch: {
       /** A whole provider, or `null` to clear the pin back to the server default. */
       provider?: ProviderRef | null;
+      /** The project's default connection, or `null` to clear it. */
+      connectionId?: string | null;
       defaultBudgetUsd?: number; name?: string;
     },
   ) =>
@@ -1607,6 +1732,28 @@ export const api = {
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
       return r.json() as Promise<{ changes: string[] }>;
     }),
+  /** The one list of connections — device rows first, then added ones. */
+  connections: () => fetch('/connections'),
+  createConnection: (name: string, ref: ProviderRef) => post('/connections', { name, ref }),
+  /** Device ids carry a path, so every `:id` segment is encoded. */
+  updateConnection: (id: string, patch: { name?: string; ref?: ProviderRef }) =>
+    fetch(`/connections/${encodeURIComponent(id)}`, {
+      method: 'PATCH', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+  removeConnection: (id: string) => fetch(`/connections/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  /** Probe now; answers `{health}`. */
+  testConnection: (id: string) => post(`/connections/${encodeURIComponent(id)}/test`, {}),
+  /** Write-only, like every key route: answers whether one is stored, never what. */
+  setConnectionKey: (id: string, key: string) =>
+    fetch(`/connections/${encodeURIComponent(id)}/key`, {
+      method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key }),
+    }),
+  clearConnectionKey: (id: string) =>
+    fetch(`/connections/${encodeURIComponent(id)}/key`, { method: 'DELETE' }),
+  /** The models one connection serves, same shape as `GET /models`. */
+  connectionModels: (id: string) => fetch(`/models?connectionId=${encodeURIComponent(id)}`),
   /** Stores a provider's key. There is no read counterpart, by design. */
   setProviderKey: (providerId: string, key: string) =>
     fetch(`/providers/${encodeURIComponent(providerId)}/key`, {

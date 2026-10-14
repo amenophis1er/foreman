@@ -1,7 +1,7 @@
 import type { CSSProperties } from 'react';
 import type { NotifyPanelProps } from './NotifyPanel';
 import type { ModelInfo } from '../forms/ModelSelect';
-import type { ProviderRef, DiscoveredInstance, OllamaInfo } from './ProviderPicker';
+import type { ProviderRef, ConnectionRow, ConnectionsPanelProps } from './ConnectionsPanel';
 
 export type SettingsScope = 'global' | 'project';
 export type SettingsSectionId = 'provider' | 'models' | 'crew' | 'budget' | 'approvals' | 'appearance' | 'notifications' | 'projects';
@@ -17,7 +17,9 @@ export interface CrewPreset {
   name: string;
   kind: 'reviewer' | 'specialist';
   model?: string;
-  /** Provider serving the model, from the picked model's row. */
+  /** The connection this preset runs on; absent is the project's default. */
+  connectionId?: string;
+  /** Provider serving the model, from the picked model's row — the connection id when one is picked. */
   providerId?: string;
   brief: string;
   toolPolicy?: 'read-only' | 'default';
@@ -30,8 +32,16 @@ export interface Settings {
   /** The planning conversation's model. Sonnet by default. */
   plannerModel?: string;
   fleetPlannerModel?: string;
-  /** Provider serving each role, from the picked model's row. */
+  /** Provider serving each role, from the picked model's row (legacy; used while a role's connection is Default). */
   directorProviderId?: string; workerProviderId?: string;
+  plannerProviderId?: string; fleetPlannerProviderId?: string;
+  /**
+   * The connection each role runs on (docs/connections.md §3). Wins over the
+   * `*ProviderId` beside it. `''` in a project overlay is an explicit "this
+   * project's own connection", overriding a global choice.
+   */
+  directorConnectionId?: string; workerConnectionId?: string;
+  plannerConnectionId?: string; fleetPlannerConnectionId?: string;
   budgetCap?: number; budgetWarnAt?: number; budgetHardStop?: boolean;
   scheduledMonthlyCapUsd?: number;
   /**
@@ -104,22 +114,29 @@ export interface SettingsModalProps {
   models?: ModelInfo[] | null;
   modelsLoading?: boolean;
   modelsNote?: string;
-  /** The open project's current provider pin. `null`/absent means the server
-   *  default. Projects section, project scope only — see `ProviderPicker`. */
+  /** The open project's default connection id, if it has one. Provider section, project scope. */
+  projectConnectionId?: string;
+  /**
+   * The open project's legacy provider blob, from before connections. Only
+   * read when `projectConnectionId` is absent: the dropdown then shows
+   * `Legacy provider: <kind>` until someone picks a replacement.
+   */
   provider?: ProviderRef | null;
-  /** Discovered Claude Code installs, passed through to `ProviderPicker`. */
-  providerInstances?: DiscoveredInstance[];
-  /** A running local Ollama daemon, passed through to `ProviderPicker`. */
-  providerOllama?: OllamaInfo | null;
-  /** A Codex install, for the global-scope "what this machine offers" panel. */
-  providerCodex?: { home: string; signedIn: boolean } | null;
-  /** Whether a key is on file for the project's provider. Never the key. */
-  providerHasKey?: boolean;
-  providerKeyBusy?: boolean;
-  providerKeyError?: string;
-  /** Stores/clears the key immediately — its own endpoint, not part of Save. */
-  onStoreProviderKey?: (providerId: string, key: string) => void;
-  onClearProviderKey?: (providerId: string) => void;
+  /** `GET /connections`, from `useConnections()`. `null` while loading. */
+  connections?: ConnectionRow[] | null;
+  connectionsLoading?: boolean;
+  connectionsError?: string;
+  /** The Global → Connections actions, passed through to `ConnectionsPanel`. */
+  connectionActions?: {
+    create?: ConnectionsPanelProps['onCreate']; update?: ConnectionsPanelProps['onUpdate'];
+    remove?: ConnectionsPanelProps['onRemove']; test?: ConnectionsPanelProps['onTest'];
+    storeKey?: ConnectionsPanelProps['onStoreKey']; clearKey?: ConnectionsPanelProps['onClearKey'];
+  };
+  /**
+   * One connection's models (`GET /models?connectionId=…`), for a role row or
+   * crew preset pointed at it. Called once per connection while the modal is open.
+   */
+  connectionModels?: (connectionId: string) => Promise<{ models: unknown[] | null; note?: string }>;
   scope?: SettingsScope;
   /** Pass with `scope` to control it; without it `scope` is the initial value. */
   onScope?: (s: SettingsScope) => void;
@@ -128,12 +145,12 @@ export interface SettingsModalProps {
   onSection?: (s: SettingsSectionId) => void;
   /**
    * Fires on Save with the full global object, the sparse project overlay,
-   * and `provider` — `undefined` when the pin wasn't touched this session,
-   * `null` to clear it back to the server default, or a `ProviderRef` to set
-   * it. Provider changes ride through `PATCH /projects/:id`, a different
-   * endpoint than the rest of Settings, so the caller must route it there.
+   * and `connectionId` — `undefined` when the project's default connection
+   * wasn't touched, `null` for Server default, or the id picked. It rides
+   * through `PATCH /projects/:id`, a different endpoint than the rest of
+   * Settings, so the caller must route it there. Never a provider blob.
    */
-  onSave?: (v: { global: Settings; project: Settings; provider?: ProviderRef | null }) => void;
+  onSave?: (v: { global: Settings; project: Settings; connectionId?: string | null }) => void;
   onClose?: () => void;
   /** Projects section, project scope only. */
   onUnlink?: () => void;

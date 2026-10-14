@@ -159,6 +159,13 @@ test('normalizePresets: junk entries are dropped, not repaired', () => {
   assert.deepEqual(got?.map((p) => p.id), ['ok']);
 });
 
+test('normalizePresets: a connectionId outranks the providerId beside it', () => {
+  const [p] = normalizePresets([{ id: 'a', name: 'A', connectionId: 'cn-1234', providerId: 'ollama-local' }])!;
+  assert.equal(p.providerId, 'cn-1234');
+  const [q] = normalizePresets([{ id: 'b', name: 'B', connectionId: '', providerId: 'ollama-local' }])!;
+  assert.equal(q.providerId, 'ollama-local');
+});
+
 test('normalizePresets: defaults filled, optionals only when they are real', () => {
   const [p] = normalizePresets([{ id: 'a', name: 'A' }])!;
   assert.deepEqual(p, { id: 'a', name: 'A', kind: 'reviewer', brief: '', requiredForDone: false });

@@ -159,7 +159,10 @@ export function normalizePresets(raw: unknown): CrewPreset[] | null {
     };
     const model = nonEmptyString(e.model);
     if (model) preset.model = model;
-    const providerId = nonEmptyString(e.providerId);
+    // A preset pointed at a connection (Settings writes `connectionId`) runs
+    // on it: the id goes where a run reads a preset's provider, and connection
+    // ids resolve there exactly as a role's do (findConnection).
+    const providerId = nonEmptyString(e.connectionId) ?? nonEmptyString(e.providerId);
     if (providerId) preset.providerId = providerId;
     if (e.toolPolicy === 'read-only' || e.toolPolicy === 'default') preset.toolPolicy = e.toolPolicy;
     out.push(preset);

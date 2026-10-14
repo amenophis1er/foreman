@@ -1601,7 +1601,7 @@ export function ProjectView({
         <Banner tone="caution">
           This project has nothing to run on: Claude Code is not signed in on this machine. Sign in and restart Foreman,
           or give the project a provider of its own.
-          <Button variant="ghost" size="sm" icon="provider" style={{ marginLeft: 'var(--sp-2)' }} onClick={() => onSettings('provider')}>Settings → Provider</Button>
+          <Button variant="ghost" size="sm" icon="provider" style={{ marginLeft: 'var(--sp-2)' }} onClick={() => onSettings('provider')}>Settings → Connections</Button>
         </Banner>
       )}
       {/* Stopped at a cap: the one thing the reader wants is to raise it and

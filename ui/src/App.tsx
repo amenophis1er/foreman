@@ -1,14 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, useFleet, useRoute, useNotify, useRunSearch } from './state';
+import { api, useConnections, useFleet, useRoute, useNotify, useRunSearch } from './state';
 import { SearchBox } from './ds/shell/SearchBox';
 import { StatusBar } from './ds/shell/StatusBar';
 import { FleetView } from './views/FleetView';
 import { SetupView } from './views/SetupView';
 import { ProjectView } from './views/ProjectView';
 import { SettingsModal, type Settings, type SettingsSectionId } from './ds/settings/SettingsModal';
-import type {
-  DiscoveredInstance, OllamaInfo, ProviderRef,
-} from './ds/settings/ProviderPicker';
 import type { ModelInfo } from './ds/forms/ModelSelect';
 
 type Theme = 'dark' | 'light';
@@ -111,39 +108,6 @@ function useModels(projectId: string | null): ModelList {
 
 type SettingsFile = { global: Settings; projects: Record<string, Settings> };
 
-/**
- * What Settings needs to offer providers as choices rather than free text: the
- * Claude Code installs on this machine and a running Ollama, if there is one.
- *
- * Fetched when the modal opens rather than at boot — an install can appear
- * (`claude login` in another terminal) or a daemon can start while Foreman is
- * running, and a stale list would quietly hide the thing the operator just
- * created.
- */
-function useProviderChoices(open: boolean) {
-  const [choices, setChoices] = useState<{
-    instances: DiscoveredInstance[];
-    ollama: OllamaInfo | null;
-    codex: { home: string; signedIn: boolean } | null;
-  }>({ instances: [], ollama: null, codex: null });
-
-  useEffect(() => {
-    if (!open) return;
-    let live = true;
-    void fetch('/instances')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        if (live && d) {
-          setChoices({ instances: d.instances ?? [], ollama: d.ollama ?? null, codex: d.codex ?? null });
-        }
-      })
-      .catch(() => {});
-    return () => { live = false; };
-  }, [open]);
-
-  return choices;
-}
-
 export default function App() {
   const { projects, connected, auth, refresh, activity, update, version, firstRun } = useFleet();
   const { setup: setupRoute, projectId, runId, tab, go, goRun } = useRoute();
@@ -159,7 +123,9 @@ export default function App() {
   // the modal is dismissed — it is the only report of a save that did not happen.
   const [settingsError, setSettingsError] = useState('');
   const openSettings = (section?: SettingsSectionId) => { if (section) setSettingsSection(section); setSettingsError(''); setSettingsOpen(true); };
-  const providerChoices = useProviderChoices(settingsOpen);
+  // The connections list, read when Settings opens: Global → Connections
+  // shows it, and every connection picker in the modal offers it.
+  const connections = useConnections(settingsOpen);
 
   useEffect(() => {
     void fetch('/settings')
@@ -169,26 +135,6 @@ export default function App() {
   }, []);
 
   const project = projectId ? projects.find((p) => p.id === projectId) : null;
-
-  const [keyBusy, setKeyBusy] = useState(false);
-  const [keyError, setKeyError] = useState('');
-
-  /**
-   * A provider's key is written the moment it is submitted, to its own
-   * endpoint — not folded into Settings' Save. It is a different resource with
-   * different rules (write-only, 0600 on disk), and a credential that is
-   * half-saved because someone hit Cancel is worse than one saved plainly.
-   */
-  const writeKey = async (providerId: string, key: string | null) => {
-    setKeyError('');
-    setKeyBusy(true);
-    const r = await (key === null
-      ? api.clearProviderKey(providerId)
-      : api.setProviderKey(providerId, key)).finally(() => setKeyBusy(false));
-    if (!r.ok) setKeyError((await r.json().catch(() => ({}))).error ?? 'could not save the key');
-    else refresh(); // providerHasKey rides on the fleet poll
-  };
-
 
   /**
    * Settings save. Optimistic, but only until the server answers: PUT
@@ -200,7 +146,7 @@ export default function App() {
    * in its footer.
    */
   const saveSettings = async (v: {
-    global: Settings; project: Settings; provider?: ProviderRef | null;
+    global: Settings; project: Settings; connectionId?: string | null;
   }) => {
     const prev = settings;
     const next: SettingsFile = {
@@ -234,14 +180,22 @@ export default function App() {
       setSettingsOpen(true);
       return;
     }
-    // A provider is a property of the project, not of the settings overlay, so
-    // it goes to its own endpoint. `undefined` means the pin was not touched;
-    // `null` clears it back to the server default.
-    if (project && v.provider !== undefined) {
-      try {
-        await api.updateProject(project.id, { provider: v.provider });
-      } catch (err) {
-        setSettingsError(`Model settings were saved, but the provider change failed: ${err instanceof Error ? err.message : String(err)}`);
+    // The default connection is a property of the project, not of the
+    // settings overlay, so it goes to its own endpoint. `undefined` means it
+    // was not touched; `null` is "Server default". A project still carrying a
+    // legacy provider blob is cleared of that too when the person picks
+    // Server default — otherwise clearing the connection would put the blob
+    // back in charge, which is not what the dropdown said. Picking a
+    // connection leaves the blob where it is (the connection wins); nothing is
+    // converted on anyone's behalf.
+    if (project && v.connectionId !== undefined) {
+      const r = await api.updateProject(project.id, {
+        connectionId: v.connectionId,
+        ...(v.connectionId === null && project.provider ? { provider: null } : {}),
+      }).catch(() => null);
+      if (!r || !r.ok) {
+        const said = r ? ((await r.json().catch(() => ({}))) as { error?: string }).error : undefined;
+        setSettingsError(`Other settings were saved, but the connection change failed: ${said || (r ? `HTTP ${r.status}` : 'could not reach the server')}`);
         setSettingsOpen(true);
         return;
       }
@@ -324,14 +278,13 @@ export default function App() {
           projectGitRoot={project?.git?.root} projectFolder={project?.folder}
           saveError={settingsError}
           models={models.models} modelsLoading={models.loading} modelsNote={models.note}
+          projectConnectionId={project?.connectionId}
           provider={project?.provider ?? null}
-          providerInstances={providerChoices.instances}
-          providerOllama={providerChoices.ollama}
-          providerCodex={providerChoices.codex}
-          providerHasKey={project?.providerHasKey}
-          providerKeyBusy={keyBusy} providerKeyError={keyError}
-          onStoreProviderKey={(id, k) => void writeKey(id, k)}
-          onClearProviderKey={(id) => void writeKey(id, null)}
+          connections={connections.connections}
+          connectionsLoading={connections.loading}
+          connectionsError={connections.error}
+          connectionActions={connections}
+          connectionModels={connections.modelsFor}
           notify={notify}
           onSave={(v) => void saveSettings(v)}
           onClose={() => { setSettingsError(''); setSettingsOpen(false); }} />

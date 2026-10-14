@@ -126,7 +126,7 @@ import { TelegramBot, getMe, linkCode, telegramStartLink, telegramTransport, set
 import QRCode from 'qrcode';
 import { ANTHROPIC_MODELS } from './anthropic-models.js';
 import { codexHome, codexModels, readCodexAuth } from './codex.js';
-import { costRank, describeModel } from './models.js';
+import { costRank, describeModel, type EndpointModel } from './models.js';
 import { isOpenAiHost, openaiPrice, openaiPriceNote } from './openai-prices.js';
 import type { ResolvedProvider } from './provider.js';
 import type { ModelPrice } from './prices.js';
@@ -278,22 +278,7 @@ async function availableModels(project: Project | null): Promise<{
     const found = await endpointModels(pinned, resolved);
     const onOpenAi = isOpenAiHost(resolved.upstreamUrl);
     for (const raw of found ?? []) {
-      // Direct OpenAI publishes no rates; the dated list in openai-prices.ts
-      // stands in, and says so in the note. A published rate still wins.
-      const listed = onOpenAi && !raw.price ? openaiPrice(raw.id) : null;
-      const m = listed ? { ...raw, price: listed } : raw;
-      out.push({
-        id: m.id, label: m.id, model: m.id,
-        providerId: pinned.id, providerLabel: pinned.label ?? 'Custom endpoint',
-        cost: costRank(m), note: listed ? (openaiPriceNote(m.id) ?? describeModel(m)) : describeModel(m),
-        // Three-way, in the order the facts outrank each other. A published
-        // rate settles it. Otherwise the endpoint sets the floor and the model
-        // can raise it: a daemon on this machine is free, but a `:cloud` model
-        // it merely proxies runs on somebody's paid servers, and calling that
-        // free is the error that costs money.
-        ...basisOf(m.price ? 'priced'
-          : m.remote || !isLoopback(resolved.upstreamUrl) ? 'unpriced' : 'free'),
-      });
+      out.push(endpointOption(raw, resolved, onOpenAi, pinned.id, pinned.label ?? 'Custom endpoint'));
     }
   }
 
@@ -339,6 +324,83 @@ async function availableModels(project: Project | null): Promise<{
     }));
 
   return { models: out.map(withRecord), groups, reachable: true };
+}
+
+/** One model an OpenAI-compatible endpoint listed, as a picker option. */
+function endpointOption(
+  raw: EndpointModel,
+  resolved: ResolvedProvider, onOpenAi: boolean, providerId: string, providerLabel: string,
+): ModelOption {
+  // Direct OpenAI publishes no rates; the dated list in openai-prices.ts
+  // stands in, and says so in the note. A published rate still wins.
+  const listed = onOpenAi && !raw.price ? openaiPrice(raw.id) : null;
+  const m = listed ? { ...raw, price: listed } : raw;
+  return {
+    id: m.id, label: m.id, model: m.id,
+    providerId, providerLabel,
+    cost: costRank(m), note: listed ? (openaiPriceNote(m.id) ?? describeModel(m)) : describeModel(m),
+    // Three-way, in the order the facts outrank each other. A published
+    // rate settles it. Otherwise the endpoint sets the floor and the model
+    // can raise it: a daemon on this machine is free, but a `:cloud` model
+    // it merely proxies runs on somebody's paid servers, and calling that
+    // free is the error that costs money.
+    ...basisOf(m.price ? 'priced'
+      : m.remote || !isLoopback(resolved.upstreamUrl) ? 'unpriced' : 'free'),
+  };
+}
+
+/**
+ * The models ONE connection serves (GET /models?connectionId=…), for a role
+ * row that has been pointed at it. Same shape as availableModels, every option
+ * carrying the connection's id as its providerId, so a pick made from this
+ * list names the connection it came from. An endpoint's list is read through
+ * the health module's model cache, as the project-scoped list is.
+ */
+async function connectionModels(c: Connection): Promise<{
+  models: ModelOption[];
+  groups: Array<{ providerId?: string; label: string; count: number }>;
+  reachable: boolean;
+  provider: ProviderRef['kind'];
+  endpoint?: string;
+  note?: string;
+}> {
+  const records = modelRecords(await store.listRuns().catch(() => []));
+  const withRecord = (m: ModelOption): ModelOption => {
+    const line = recordLine(records.get(m.id) ?? records.get(m.model) ?? records.get(m.label));
+    return line ? { ...m, record: line } : m;
+  };
+  const out: ModelOption[] = [];
+  const ref = c.ref;
+  let reachable = true;
+  let endpoint: string | undefined;
+  let note: string | undefined;
+  if (ref.kind === 'claude-code' || ref.kind === 'anthropic-api') {
+    for (const m of MODELS) out.push({ ...m, providerId: c.id, providerLabel: c.name, costBasis: 'priced', metered: true });
+  } else if (ref.kind === 'codex') {
+    const home = ref.codexHome ?? codexHome();
+    const signedIn = await readCodexAuth(home).catch(() => null);
+    for (const id of signedIn ? await codexModels(home).catch(() => []) : []) {
+      out.push({
+        id, label: id, model: id, providerId: c.id, providerLabel: c.name,
+        cost: 2, note: 'Runs on your ChatGPT subscription.', ...basisOf('unpriced'),
+      });
+    }
+    if (!signedIn) note = 'Codex is not signed in — run `codex login`.';
+  } else {
+    const resolved = await resolveProvider(ref, store.root);
+    endpoint = resolved.upstreamUrl ?? normalizeOpenAiBaseUrl(ref.baseUrl);
+    const found = await endpointModels(ref, resolved);
+    reachable = found !== null;
+    const onOpenAi = isOpenAiHost(resolved.upstreamUrl);
+    for (const raw of found ?? []) out.push(endpointOption(raw, resolved, onOpenAi, c.id, c.name));
+    if (!reachable) note = `Cannot reach ${endpoint}${ref.needsKey || ref.apiKeyEnv ? ', or it refused the key' : ''}.`;
+  }
+  if (reachable && !note && !out.length) note = `${c.name} lists no models.`;
+  const groups = out.length ? [{ providerId: c.id, label: c.name, count: out.length }] : [];
+  return {
+    models: out.map(withRecord), groups, reachable, provider: ref.kind,
+    ...(endpoint ? { endpoint } : {}), ...(note ? { note } : {}),
+  };
 }
 
 /**
@@ -3496,6 +3558,14 @@ const server = http.createServer(async (req, res) => {
       // two providers in one run, and a caged picker could only offer one.
       // A model now carries the provider that serves it, so choosing a model
       // chooses a provider — which is how people actually think about it.
+      // With `connectionId`, the list for that one connection instead — what a
+      // role row offers once it is pointed at a connection (docs/connections.md §7).
+      const forConnection = url.searchParams.get('connectionId');
+      if (forConnection) {
+        const c = findConnection(forConnection, await listConnections(store.root));
+        if (!c) return json(res, 404, { error: `no connection ${forConnection} — it is not in the connections list` });
+        return json(res, 200, await connectionModels(c));
+      }
       const forProject = url.searchParams.get('projectId');
       const project = forProject ? await store.getProject(forProject) : null;
       json(res, 200, await availableModels(project));
