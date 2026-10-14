@@ -265,6 +265,56 @@ test('refreshCodexAuth never calls the real network (no fetch arg reaches auth.o
   }
 });
 
+test('refreshCodexAuth: concurrent refreshes of one home spend the single-use token once', async () => {
+  const home = await tmpHome();
+  try {
+    await writeFile(path.join(home, 'auth.json'), JSON.stringify(fixtureAuth()));
+    const auth = await readCodexAuth(home);
+    const sent: string[] = [];
+    const stubFetch = (async (_url: string, init: any) => {
+      sent.push(JSON.parse(init.body).refresh_token);
+      // Long enough that an unserialized second call would be in flight too.
+      await new Promise((r) => setTimeout(r, 30));
+      return {
+        ok: true,
+        json: async () => ({ access_token: `access-${sent.length}`, refresh_token: `refresh-${sent.length}` }),
+      };
+    }) as any;
+
+    // Two resolutions, both holding the same stale copy.
+    const [a, b] = await Promise.all([
+      refreshCodexAuth(home, auth!, stubFetch),
+      refreshCodexAuth(home, auth!, stubFetch),
+    ]);
+
+    assert.deepEqual(sent, ['refresh-token-value'], 'the old refresh token went out exactly once');
+    assert.equal(a?.tokens?.access_token, 'access-1');
+    assert.equal(b?.tokens?.access_token, 'access-1', 'the second caller gets what the first wrote');
+    const onDisk = JSON.parse(await readFile(path.join(home, 'auth.json'), 'utf8'));
+    assert.equal(onDisk.tokens.refresh_token, 'refresh-1');
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('refreshCodexAuth: a later refresh holding the current token still refreshes', async () => {
+  const home = await tmpHome();
+  try {
+    await writeFile(path.join(home, 'auth.json'), JSON.stringify(fixtureAuth()));
+    let calls = 0;
+    const stubFetch = (async () => {
+      calls++;
+      return { ok: true, json: async () => ({ access_token: `access-${calls}`, refresh_token: `refresh-${calls}` }) };
+    }) as any;
+    await refreshCodexAuth(home, (await readCodexAuth(home))!, stubFetch);
+    const second = await refreshCodexAuth(home, (await readCodexAuth(home))!, stubFetch);
+    assert.equal(calls, 2);
+    assert.equal(second?.tokens?.refresh_token, 'refresh-2');
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // codexModels
 // ---------------------------------------------------------------------------

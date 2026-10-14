@@ -257,8 +257,12 @@ export function removeAdded(root: string, id: string): Promise<boolean> {
   });
 }
 
-/** The id a connection's key and owned config dir are filed under. */
-function providerIdOf(c: Connection): string {
+/**
+ * The id a connection's key and owned config dir are filed under: the ref's
+ * provider id where it has one — a migrated `pr-` ref keeps filing under
+ * `pr-`, a new connection under its own `cn-` — else the connection's.
+ */
+export function providerIdOf(c: Connection): string {
   return 'id' in c.ref ? c.ref.id : c.id;
 }
 
@@ -341,6 +345,18 @@ export function assembleDevices(facts: DeviceFacts): Connection[] {
     rows.push(device(OLLAMA_LOCAL_ID, 'Ollama', ollamaProvider(undefined, facts.ollamaHost)));
   }
   return rows;
+}
+
+/**
+ * The one list: this machine's device rows, then added connections oldest
+ * first — the order every screen shows them in.
+ */
+export async function listConnections(
+  root: string,
+  gather: () => Promise<DeviceFacts> = machineFacts,
+): Promise<Connection[]> {
+  const [devices, added] = await Promise.all([deviceConnections(gather), listAdded(root)]);
+  return [...devices, ...added];
 }
 
 /**

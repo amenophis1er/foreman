@@ -105,21 +105,27 @@ import {
 } from './isolation.js';
 import { preflight, reportPreflight } from './preflight.js';
 import { defaultInstance, discoverInstances, effectiveConfigDir } from './instance.js';
-import { parseProvider } from './connections.js';
+import {
+  createAdded, findConnection, InvalidConnectionError, listConnections, parseProvider, providerIdOf,
+  removeAdded, updateAdded,
+} from './connections.js';
+import {
+  cachedHealth, endpointModels, forgetHealth, refreshHealth, startHealthLoop, stopHealthLoop,
+} from './connection-health.js';
 import {
   normalizeOpenAiBaseUrl, providerEnv, providerOf, providerProblem, resolveProvider, roleCost,
   withRoleModel,
 } from './provider.js';
 import { ensureGateway, gatewayStatus, gatewayUsage, releaseGateways, stopGateways } from './gateway.js';
 import { discoverOllama, ollamaHost, ollamaProvider } from './ollama.js';
-import { deleteSecret, getSecret, hasSecret, putSecret } from './secrets.js';
+import { deleteSecret, getSecret, hasSecret, putSecret, secretHint } from './secrets.js';
 import { NotifyHub } from './notify.js';
 import { handleDeckRoute } from './deck.js';
 import { TelegramBot, getMe, linkCode, telegramStartLink, telegramTransport, setBotCommands } from './notify/telegram.js';
 import QRCode from 'qrcode';
 import { ANTHROPIC_MODELS } from './anthropic-models.js';
 import { codexHome, codexModels, readCodexAuth } from './codex.js';
-import { costRank, describeModel, discoverModels } from './models.js';
+import { costRank, describeModel } from './models.js';
 import { isOpenAiHost, openaiPrice, openaiPriceNote } from './openai-prices.js';
 import type { ResolvedProvider } from './provider.js';
 import type { ModelPrice } from './prices.js';
@@ -132,7 +138,7 @@ import {
   DEFAULT_SCHEDULED_MONTHLY_CAP_USD, afterRunOutcome, decideTicks, monthlyScheduledSpend,
 } from './schedule-guards.js';
 import type {
-  ChatMeta, CostBasis, ForemanEvent, MissionProposal, ModelChoice, Project, ProviderRef, RunMeta, Schedule, ToolPolicy,
+  ChatMeta, Connection, CostBasis, ForemanEvent, MissionProposal, ModelChoice, Project, ProviderRef, RunMeta, Schedule, ToolPolicy,
 } from './types.js';
 
 /**
@@ -244,12 +250,15 @@ async function availableModels(project: Project | null): Promise<{
   // The project's own provider, when it is an endpoint of its own. Asked
   // first-hand, because a project pointed at another machine must be offered
   // that machine's models rather than this one's.
+  //
+  // Read from the health module's model cache, which the background loop and
+  // earlier reads keep warm: a picker used to race a live probe against the
+  // modal opening, and a slow endpoint made the list flap. Only a cold or
+  // stale cache waits on the endpoint (connection-health.ts).
   const pinned = project ? providerOf(project) : null;
   if (pinned?.kind === 'openai-compatible') {
     const resolved = await resolveProvider(pinned, store.root);
-    const found = await discoverModels(resolved.upstreamUrl ?? pinned.baseUrl, {
-      apiKey: resolved.apiKey,
-    });
+    const found = await endpointModels(pinned, resolved);
     const onOpenAi = isOpenAiHost(resolved.upstreamUrl);
     for (const raw of found ?? []) {
       // Direct OpenAI publishes no rates; the dated list in openai-prices.ts
@@ -275,7 +284,8 @@ async function availableModels(project: Project | null): Promise<{
   const localOllama = pinned?.kind === 'openai-compatible'
     && normalizeOpenAiBaseUrl(pinned.baseUrl) === normalizeOpenAiBaseUrl(ollamaHost());
   if (!localOllama) {
-    const models = await discoverOllama();
+    const local = ollamaProvider();
+    const models = await endpointModels(local, await resolveProvider(local, store.root));
     for (const m of models ?? []) {
       out.push({
         id: m.id, label: m.id, model: m.id,
@@ -364,6 +374,11 @@ async function signedInProblem(resolved: ResolvedProvider): Promise<string | nul
   return 'Claude Code is not signed in on this machine, so nothing can run on it yet. ' +
     'Sign in — run `claude` in a terminal, then `/login` — and restart Foreman; ' +
     'or give this project a provider of its own (an Anthropic API key, Codex, or an OpenAI-compatible endpoint) in Settings → Provider.';
+}
+
+/** Kinds whose credential is a key Foreman stores, rather than a login a CLI keeps. */
+function takesStoredKey(c: Connection): boolean {
+  return c.ref.kind === 'anthropic-api' || c.ref.kind === 'openai-compatible';
 }
 
 /** Whether a project's provider has a key on file. Never the key itself. */
@@ -3113,6 +3128,9 @@ const server = http.createServer(async (req, res) => {
   const worktreeRemoveMatch = url.pathname.match(/^\/runs\/([^/]+)\/worktree\/remove$/);
   const projectMatch = url.pathname.match(/^\/projects\/([^/]+)$/);
   const providerKeyMatch = url.pathname.match(/^\/providers\/([A-Za-z0-9_-]{1,64})\/key$/);
+  // Device ids carry a path (`claude:/Users/x/.claude`), so clients encode
+  // them; the segment is decoded before lookup.
+  const connectionMatch = url.pathname.match(/^\/connections\/([^/]+)(?:\/(test|key))?$/);
   const projectSchedulesMatch = url.pathname.match(/^\/projects\/([^/]+)\/schedules$/);
   const scheduleMatch = url.pathname.match(/^\/schedules\/([^/]+)$/);
   const scheduleActionMatch = url.pathname.match(/^\/schedules\/([^/]+)\/(pause|resume|run-now)$/);
@@ -3608,6 +3626,97 @@ const server = http.createServer(async (req, res) => {
       if (v && !/^https?:\/\/[^\s/]+/.test(v)) return json(res, 400, { error: 'publicUrl must be an http(s) URL' });
       await patchGlobalSettings({ publicUrl: v || undefined });
       json(res, 200, { ok: true, publicUrl: v || `http://localhost:${PORT}` });
+
+    } else if (req.method === 'GET' && url.pathname === '/connections') {
+      // The one list — device rows, then added ones oldest first — each with
+      // its last known health and, where it takes a key, whether one is on
+      // file. Health comes from the cache, never a probe here: a row nobody
+      // has checked yet says so (null) and is checked in the background.
+      const connections = await listConnections(store.root);
+      json(res, 200, {
+        connections: await Promise.all(connections.map(async (c) => {
+          const health = cachedHealth(c.id, c.revision);
+          if (!health) void refreshHealth(c, store.root);
+          return {
+            ...c,
+            health,
+            keyHint: takesStoredKey(c) ? await secretHint(store.root, providerIdOf(c)) : null,
+          };
+        })),
+      });
+
+    } else if (req.method === 'POST' && url.pathname === '/connections') {
+      const { name, ref } = await readBody(req);
+      try {
+        const connection = await createAdded(store.root, { name: name as string, ref });
+        void refreshHealth(connection, store.root);
+        json(res, 200, { connection });
+      } catch (err) {
+        if (err instanceof InvalidConnectionError) return json(res, 400, { error: err.message });
+        throw err;
+      }
+
+    } else if (connectionMatch) {
+      const id = decodeURIComponent(connectionMatch[1]);
+      const sub = connectionMatch[2];
+      const found = findConnection(id, await listConnections(store.root));
+      if (!found) return json(res, 404, { error: 'unknown connection' });
+
+      if (!sub && (req.method === 'PATCH' || req.method === 'DELETE') && found.family === 'device') {
+        return json(res, 400, { error: 'device connections are facts about the machine, not records' });
+      }
+
+      if (!sub && req.method === 'PATCH') {
+        const { name, ref } = await readBody(req);
+        try {
+          const updated = await updateAdded(store.root, found.id, {
+            ...(name !== undefined ? { name: name as string } : {}),
+            ...(ref !== undefined ? { ref } : {}),
+          });
+          if (!updated) return json(res, 404, { error: 'unknown connection' });
+          // A revision change already hides the old verdict (cachedHealth
+          // compares revisions); this replaces it with one about the new ref.
+          void refreshHealth(updated, store.root);
+          json(res, 200, { connection: updated });
+        } catch (err) {
+          if (err instanceof InvalidConnectionError) return json(res, 400, { error: err.message });
+          throw err;
+        }
+
+      } else if (!sub && req.method === 'DELETE') {
+        // Refusing while a live run holds the connection is stage 5
+        // (docs/connections.md §9); until runs pin connection ids there is
+        // nothing to check against.
+        await removeAdded(store.root, found.id);
+        forgetHealth(found.id);
+        // A key filed under the connection's own id belongs to nobody else.
+        // One filed under a migrated `pr-` id may still serve the project the
+        // ref came from, so it stays.
+        if (providerIdOf(found) === found.id) await deleteSecret(store.root, found.id);
+        json(res, 200, { ok: true });
+
+      } else if (sub === 'test' && req.method === 'POST') {
+        json(res, 200, { health: await refreshHealth(found, store.root, { active: true }) });
+
+      } else if (sub === 'key' && (req.method === 'PUT' || req.method === 'DELETE')) {
+        // Same write-only semantics as /providers/:id/key, filed under the
+        // ref's provider id — where resolution reads it.
+        if (!takesStoredKey(found)) return json(res, 400, { error: 'this connection takes no stored key' });
+        const keyId = providerIdOf(found);
+        if (req.method === 'PUT') {
+          const { key } = await readBody(req);
+          const value = typeof key === 'string' ? key.trim() : '';
+          if (!value) return json(res, 400, { error: 'key is required' });
+          await putSecret(store.root, keyId, value);
+        } else {
+          await deleteSecret(store.root, keyId);
+        }
+        void refreshHealth(found, store.root);
+        json(res, 200, { ok: true, ...(await secretHint(store.root, keyId)) });
+
+      } else {
+        json(res, 405, { error: 'method not allowed' });
+      }
 
     } else if (providerKeyMatch) {
       // Write-only by design: there is no GET. The API can say whether a key
@@ -4570,6 +4679,11 @@ void store.listRuns().then((runs) => {
   for (const r of runs) for (const s of (r as { services?: Array<{ port: number; label: string; pid?: number }> }).services ?? []) services.register(r.id, s.port, s.label, s.pid);
 }).catch(() => {});
 
+// Connection health, kept warm in the background so the connections list and
+// the model pickers read a cache instead of probing on a page load. Its timer
+// is unref'd and it never throws; see connection-health.ts.
+startHealthLoop(store.root);
+
 if (BIND === 'all') {
   server.listen(PORT, () => console.log(`Foreman listening on http://0.0.0.0:${PORT} (FOREMAN_BIND=all) · services on http://0.0.0.0:${SERVICES_PORT}`));
   servicesServer.listen(SERVICES_PORT);
@@ -4598,6 +4712,7 @@ if (BIND === 'all') {
 // loopback ports. Both signals a terminal or a supervisor sends are handled.
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
+    stopHealthLoop();
     stopGateways();
     process.exit(0);
   });

@@ -186,6 +186,20 @@ export interface Connection {
   createdAt?: number;
 }
 
+/**
+ * Whether a connection can run a mission right now, as last observed. Cached
+ * per connection and refreshed in the background (src/connection-health.ts),
+ * so a picker or a footer reads it instead of probing on a page load.
+ */
+export interface ConnectionHealth {
+  state: 'ok' | 'stale-login' | 'unreachable' | 'no-key' | 'broken-gateway';
+  /** One line, safe to show: "run `codex login`", "cannot reach 127.0.0.1:11434". Never a secret. */
+  detail: string;
+  /** Models the endpoint listed in the same probe, where the probe lists any. */
+  models?: number;
+  checkedAt: number;
+}
+
 export type WorkerStatus = 'running' | 'done' | 'error';
 
 /** Persisted, replayable event envelope. */

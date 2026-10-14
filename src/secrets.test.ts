@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { deleteSecret, getSecret, hasSecret, putSecret } from './secrets.js';
+import { deleteSecret, getSecret, hasSecret, putSecret, secretHint } from './secrets.js';
 import { ownedConfigDir, resolveProvider } from './provider.js';
 
 async function tmpRoot(): Promise<string> {
@@ -140,4 +140,19 @@ test('a keyless endpoint still needs no key at all', async (t) => {
     { kind: 'openai-compatible', id: 'ollama', baseUrl: 'http://127.0.0.1:11434' }, root);
   assert.equal(p.problem, undefined);
   assert.ok(p.apiKey);
+});
+
+test('the key hint names the last four characters and never the key', async (t) => {
+  const root = await tmpRoot();
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  assert.deepEqual(await secretHint(root, 'p1'), { hasKey: false });
+  await putSecret(root, 'p1', 'sk-or-v1-0123456789abcdef-a1b2');
+  const hint = await secretHint(root, 'p1');
+  assert.deepEqual(hint, { hasKey: true, last4: 'a1b2' });
+  assert.ok(!JSON.stringify(hint).includes('sk-or'), 'nothing beyond the tail');
+
+  // Four characters of a short key is most of it: presence only.
+  await putSecret(root, 'p2', 'short-key');
+  assert.deepEqual(await secretHint(root, 'p2'), { hasKey: true });
 });
