@@ -453,14 +453,51 @@ async function planningRoute(
   // Claude Code beside a project whose own provider is something else, as it
   // always did.
   const projectOwn = () => projectConnection(project ?? {}, connections);
-  const own = choice.connectionId
-    ? chooseConnection(who, { connectionId: choice.connectionId }, { ref: providerOf({}) }, connections).ref
+  const chosen = choice.connectionId
+    ? chooseConnection(who, { connectionId: choice.connectionId }, { ref: providerOf({}) }, connections)
     : role === 'anthropic'
-      ? projectOwn().ref
-      : chooseConnection(who, { providerId: role }, projectOwn(), connections).ref;
+      ? projectOwn()
+      : chooseConnection(who, { providerId: role }, projectOwn(), connections);
+  const own = chosen.ref;
   const picked = planningChoice(own, requested, role === 'anthropic' ? role : undefined, models, fallback);
   const resolved = withRoleModel(await resolveProvider(picked.provider, store.root), picked.model);
-  return { ...picked, resolved, models };
+  // The connection answering, with its cached health, for the chat footer —
+  // only when the planner really runs on it (planningChoice can swap in
+  // Claude Code), and only when it is a connection at all: a project on a
+  // legacy blob or the server default shows exactly what it always did.
+  const pin = picked.provider === own ? chosen.pin : undefined;
+  const connection = pin
+    ? { id: pin.id, name: pin.name ?? pin.id, health: cachedHealth(pin.id, pin.revision) }
+    : undefined;
+  return { ...picked, resolved, models, connection };
+}
+
+/**
+ * A project's default connection as the fleet card shows it: name, kind and
+ * cached health — or `missing`, when the id names nothing in the list.
+ */
+function connectionCard(id: string, connections: Connection[]) {
+  const c = findConnection(id, connections);
+  if (!c) return { id, missing: true as const, health: null };
+  return { id: c.id, name: c.name, kind: c.ref.kind, health: cachedHealth(c.id, c.revision) };
+}
+
+/** The chat footer's `who`: model, provider label, basis, and the connection when there is one. */
+function whoOf(route: Awaited<ReturnType<typeof planningRoute>>) {
+  return {
+    model: route.model,
+    provider: route.resolved.label,
+    costBasis: route.resolved.costBasis,
+    ...(route.connection ? { connection: route.connection } : {}),
+  };
+}
+
+/**
+ * Why the planner cannot be routed at all, for GET /chat — the refusal
+ * sentence the first turn would otherwise only say as a chat_error.
+ */
+function routeRefusal(err: unknown): string | null {
+  return err instanceof ConnectionRefusedError ? err.message : null;
 }
 
 /**
@@ -1577,8 +1614,9 @@ async function driveFleetTurn(text: string, via: 'telegram' | 'http'): Promise<{
   emit('chat_message', { text, via });
   const stopBusy = via === 'telegram' ? notifyHub.busy() : () => {};
   try {
-    const { resolved, model, models, provider } = await planningRoute(null, requestedModel, fleetPlannerChoice(g), DEFAULT_FLEET_MODEL, 'fleet planner');
-    emit('chat_turn', { state: 'thinking', model, provider: resolved.label, costBasis: resolved.costBasis });
+    const route = await planningRoute(null, requestedModel, fleetPlannerChoice(g), DEFAULT_FLEET_MODEL, 'fleet planner');
+    const { resolved, model, models, provider } = route;
+    emit('chat_turn', { state: 'thinking', ...whoOf(route) });
     const problem = providerProblem(resolved) ?? await signedInProblem(resolved);
     if (problem) {
       emit('chat_error', { error: `provider unavailable — ${problem}` });
@@ -1850,20 +1888,16 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
   const stopBusy = via === 'telegram' ? notifyHub.busy() : () => {};
   try {
     const settings = await effectiveSettings(project.id);
-    const { resolved, model, models, provider } = await planningRoute(project, settings.plannerModel, {
+    const route = await planningRoute(project, settings.plannerModel, {
       connectionId: settings.plannerConnectionId, providerId: settings.plannerProviderId,
     });
+    const { resolved, model, models, provider } = route;
     // Who is answering, said on every turn. A planning conversation had no
     // visible model or provider at all — the human was talking to "foreman"
     // and could not tell whether that meant Sonnet on their subscription or a
     // local model through a gateway, which decides both the quality of the
     // advice and who is paying for it.
-    emit('chat_turn', {
-      state: 'thinking',
-      model,
-      provider: resolved.label,
-      costBasis: resolved.costBasis,
-    });
+    emit('chat_turn', { state: 'thinking', ...whoOf(route) });
     const problem = providerProblem(resolved) ?? await signedInProblem(resolved);
     if (problem) {
       emit('chat_error', { error: `provider unavailable — ${problem}` });
@@ -3579,6 +3613,12 @@ const server = http.createServer(async (req, res) => {
       // yet seen. An install upgraded from before the pages existed has
       // projects, so it never sees them uninvited.
       const firstRun = !projects.length && !allRuns.length && !(settingsFile.global as Record<string, unknown>).setupDoneAt;
+      // Read only when some project names a default connection: the list is
+      // memoized a few seconds and health is a cache read, so the card's badge
+      // costs no probe in this request (docs/connections.md §5, rule 2).
+      const connections = projects.some((p) => p.connectionId)
+        ? await listConnections(store.root).catch(() => null)
+        : null;
       const cards = await Promise.all(projects.map(async (p) => {
         // Every live mission in this project, newest first. A worktree project
         // can have several, and `run` is the newest of them — what a surface
@@ -3603,6 +3643,10 @@ const server = http.createServer(async (req, res) => {
           // What THIS project will actually bill, which can differ from the
           // server's mode when the pin opts out of the inherited key.
           billingMode: await projectBilling(p, auth.mode),
+          // The default connection's name and cached health, for the card's
+          // badge and the status bar. Absent for a project on the server
+          // default or a legacy blob, which render as they always did.
+          ...(p.connectionId && connections ? { connection: connectionCard(p.connectionId, connections) } : {}),
           // Whether a key is on file, never the key. Settings renders
           // "stored / not stored" from this and nothing more.
           providerHasKey: await providerHasKeyOf(p),
@@ -4091,22 +4135,23 @@ const server = http.createServer(async (req, res) => {
         // whether a reply is in flight.
         if (projectId === FLEET_CHAT_ID) {
           const g = (await store.readSettings().catch(() => ({ global: {}, projects: {} }))).global as Record<string, unknown>;
-          const fleetRoute = await planningRoute(null, modelChoice(g.fleetPlannerModel ?? g.plannerModel), fleetPlannerChoice(g), DEFAULT_FLEET_MODEL, 'fleet planner').catch(() => null);
-          const resolvedFleet = fleetRoute?.resolved;
+          // A refusal (the planner pointed at a connection that is gone) is
+          // said here too, so the bar can show it before anything is typed.
+          let refused: string | null = null;
+          const fleetRoute = await planningRoute(null, modelChoice(g.fleetPlannerModel ?? g.plannerModel), fleetPlannerChoice(g), DEFAULT_FLEET_MODEL, 'fleet planner')
+            .catch((err) => { refused = routeRefusal(err); return null; });
           return json(res, 200, {
             events, costUsd: meta.costUsd, proposal: null, thinking: Boolean(fleetAbort), question: null,
-            who: resolvedFleet ? {
-              model: fleetRoute?.model,
-              provider: resolvedFleet.label, costBasis: resolvedFleet.costBasis,
-            } : null,
+            who: fleetRoute ? whoOf(fleetRoute) : null,
+            ...(refused ? { refused } : {}),
           });
         }
         const project = await store.getProject(projectId);
         const settings = await effectiveSettings(projectId).catch(() => null);
+        let refused: string | null = null;
         const route = project ? await planningRoute(project, settings?.plannerModel, {
           connectionId: settings?.plannerConnectionId, providerId: settings?.plannerProviderId,
-        }).catch(() => null) : null;
-        const resolved = route?.resolved;
+        }).catch((err) => { refused = routeRefusal(err); return null; }) : null;
         json(res, 200, {
           events,
           costUsd: meta.costUsd,
@@ -4117,11 +4162,8 @@ const server = http.createServer(async (req, res) => {
           // Likewise a question the planner is parked on — it lives in the
           // turn, not the log, and a reload must put the picker back.
           question: pendingChatQuestion(projectId),
-          who: resolved ? {
-            model: route?.model,
-            provider: resolved.label,
-            costBasis: resolved.costBasis,
-          } : null,
+          who: route ? whoOf(route) : null,
+          ...(refused ? { refused } : {}),
         });
 
       } else if (req.method === 'DELETE') {

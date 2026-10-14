@@ -1,4 +1,5 @@
 import type { CSSProperties } from 'react';
+import type { ConnectionHealth } from '../settings/ConnectionsPanel';
 
 /**
  * The input for a project's planning conversation — the talk that happens before a mission exists.
@@ -35,7 +36,19 @@ export interface ChatBarProps {
    * unable to tell Sonnet on their subscription from a local model through a
    * gateway — which decides both the quality of the advice and who pays.
    */
-  who?: { model: string; provider: string; costBasis: 'priced' | 'free' | 'unpriced' } | null;
+  who?: {
+    model: string; provider: string; costBasis: 'priced' | 'free' | 'unpriced';
+    /**
+     * The connection the planner answers on, server-reported with its cached
+     * health. When present the footer names it (with its HealthDot) in place
+     * of the provider label, and an unhealthy one puts a caution banner above
+     * the input — before anything is typed. Absent for a legacy provider or
+     * the server default, which render as before.
+     */
+    connection?: { id: string; name: string; health: ConnectionHealth | null };
+  } | null;
+  /** The server's sentence for why the planner cannot be routed at all (GET /chat `refused`). Shown as an error banner above the input. */
+  refused?: string | null;
   /** When given, the model name in the footer is a link that opens where it can be changed. */
   onChangeModel?: () => void;
   style?: CSSProperties;

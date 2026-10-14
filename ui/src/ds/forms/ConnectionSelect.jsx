@@ -21,6 +21,18 @@ function metaOf(health) {
   return health ? HEALTH_META[health.state] ?? UNCHECKED : UNCHECKED;
 }
 
+/**
+ * One sentence for a connection that is not ok — "Codex (stale login): the
+ * login could not be refreshed — run `codex login`" — or null when there is
+ * nothing to warn about. The detail is the server's own words; only the name
+ * and the state's word are added.
+ */
+export function healthSentence(name, health) {
+  if (!health || health.state === 'ok') return null;
+  const m = HEALTH_META[health.state] ?? UNCHECKED;
+  return `${name} (${m.label}): ${health.detail}`;
+}
+
 /** Dot, and the word unless `bare` — then the word is the tooltip's first line. */
 export function HealthDot({ health, bare, missing, style }) {
   const m = missing ? MISSING : metaOf(health);

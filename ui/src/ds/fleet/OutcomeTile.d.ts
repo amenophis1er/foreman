@@ -1,4 +1,16 @@
 import type { CSSProperties } from 'react';
+import type { ConnectionHealth } from '../settings/ConnectionsPanel';
+
+/**
+ * The project's default connection as the fleet poll carries it
+ * (`ProjectSummary.connection`). The card shows a `HealthDot` with its word
+ * and the connection's name ONLY when it is unhealthy or missing; fine,
+ * unchecked or absent renders nothing.
+ */
+export type CardConnection =
+  | { id: string; name: string; kind?: string; health: ConnectionHealth | null; missing?: undefined }
+  | { id: string; missing: true; health: null; name?: undefined };
+
 
 /** A project with nothing running, in the board's "Recent" grid: name, last outcome, unlink on hover. */
 export interface OutcomeTileProps {
@@ -26,6 +38,8 @@ export interface OutcomeTileProps {
      */
     reviewedBy?: string[];
   } | null;
+  /** The default connection; badge on a line above the bottom row when it is in trouble. */
+  connection?: CardConnection | null;
   onOpen?: () => void;
   /** Should open a ConfirmDialog — unlinking is not a one-click action. */
   onUnlink?: () => void;
@@ -33,3 +47,6 @@ export interface OutcomeTileProps {
 }
 
 export declare function OutcomeTile(props: OutcomeTileProps): JSX.Element;
+
+/** The card badge alone: HealthDot + word + name, or nothing when the connection is fine. Shared with FleetRunRow. */
+export declare function ConnectionAlert(props: { connection?: CardConnection | null; style?: CSSProperties }): JSX.Element | null;

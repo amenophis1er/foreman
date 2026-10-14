@@ -16,3 +16,5 @@ A project with nothing running: its last outcome on one compact tile in the boar
 - A project with no runs says `No missions yet — open to compose one.` in muted ink; no badge, no date.
 - Unlink is revealed under the cursor in a row that is always laid out, so nothing shifts. It stops propagation and should open a `ConfirmDialog`.
 - The whole tile is the click target and is keyboard-reachable (Enter / Space open).
+
+**Connection badge.** Pass `connection={p.connection}` from the fleet poll. When the project's default connection is unhealthy (or no longer in the list), a line above the bottom row shows `ConnectionAlert` (the bottom row's left edge is the fleet's schedule clock): a `HealthDot` with its word (`stale login`, `unreachable`, `missing`…) and the connection's name in mono, the server's detail in the tooltip. Fine, unchecked, or a project on the server default or a legacy provider: nothing. `ConnectionAlert` is exported for `FleetRunRow`, which shows the same badge under the run's age.

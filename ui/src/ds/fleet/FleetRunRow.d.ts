@@ -1,4 +1,5 @@
 import type { CSSProperties } from 'react';
+import type { CardConnection } from './OutcomeTile';
 
 /**
  * A running mission on the fleet board — one row in the bordered "Running"
@@ -24,6 +25,8 @@ export interface FleetRunRowProps {
   workerModel?: string;
   /** ms epoch of the run's start; the right column shows elapsed time. */
   createdAt?: number;
+  /** The project's default connection; a badge under the age when it is unhealthy — about the next mission, the running one is pinned. */
+  connection?: CardConnection | null;
   onOpen?: () => void;
   style?: CSSProperties;
 }

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '../core/Button';
 import { Icon } from '../core/Icon';
+import { HealthDot } from '../forms/ConnectionSelect';
 
 /**
  * The planner asked something with a small set of sensible answers. This
@@ -200,7 +201,9 @@ export function QuestionPicker({ questions = [], askedAt, who, onAnswer, onFreeT
       </div>
       {who && (
         <div style={{ padding: '0 var(--sp-3) var(--sp-2)', fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', fontFamily: 'var(--font-mono)' }}>
-          {who.model} · {String(who.provider).split(' · ')[0]}
+          {who.model} · {who.connection
+            ? <><HealthDot bare health={who.connection.health} style={{ verticalAlign: 'middle', marginRight: 4 }} />{who.connection.name}</>
+            : String(who.provider).split(' · ')[0]}
         </div>
       )}
     </div>

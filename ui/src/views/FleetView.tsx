@@ -284,7 +284,7 @@ function FleetDesk({ onSettings, open, onToggle }: { onSettings: () => void; ope
         <div ref={endRef} />
       </div>
       <div style={{ flex: '0 0 auto', padding: 'var(--sp-2) var(--sp-3) var(--sp-3)', borderTop: '1px solid var(--line)' }}>
-        <ChatBar busy={chat.thinking} who={chat.who} placeholder="How is everything going?" attach={false}
+        <ChatBar busy={chat.thinking} who={chat.who} refused={chat.refused} placeholder="How is everything going?" attach={false}
           hint="Knows the fleet. Never starts a run or answers for you."
           busyHint="The front desk is looking…"
           onSend={(t: string) => void send(t)} onStop={() => void chat.stop()} onChangeModel={onSettings} />
@@ -633,7 +633,7 @@ export function FleetView({
                       costUsd={r.costUsd} budgetUsd={r.budgetUsd}
                       costBasis={basisOf(r)} usage={r.usage} turns={r.turns}
                       directorModel={r.directorModel} workerModel={r.workerModel}
-                      createdAt={r.createdAt}
+                      createdAt={r.createdAt} connection={p.connection}
                       onOpen={() => onOpen(p.id)}
                       style={live.length > 1 ? undefined : border} />
                   );
@@ -678,7 +678,7 @@ export function FleetView({
                     // a fleet-board fact, not part of a project's last outcome.
                     <div key={p.id} style={{ position: 'relative', display: 'flex', minWidth: 0 }}>
                       <OutcomeTile name={p.name} folder={p.folder}
-                        style={{ flex: 1, minWidth: 0 }}
+                        style={{ flex: 1, minWidth: 0 }} connection={p.connection}
                         lastRun={p.lastRun && p.lastRun.status !== 'idle' && p.lastRun.status !== 'running'
                           ? p.lastRun : null}
                         // A run that ended badly is unfinished business: open it,

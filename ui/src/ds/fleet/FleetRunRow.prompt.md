@@ -20,3 +20,5 @@ One running mission, as a row of the board's "Running" list.
 - Elapsed is since `createdAt`, in the same `3m` / `1h 12m` form the needs strip uses for waiting.
 - Not named `RunRow`: that is the history line in ds/mission.
 - The whole row is the click target; there is no unlink here — you do not unlink a project mid-mission from a list.
+
+`connection` (the project's default connection from the fleet poll) adds `ConnectionAlert` under the age in the right column when it is unhealthy or missing — the running mission is already pinned, so this is about the next one. Nothing otherwise.

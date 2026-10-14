@@ -243,6 +243,13 @@ export default function App() {
   };
 
   const notify = useNotify();
+  // Over a project with a default connection, the chip says that project's
+  // payer: its billing mode and the connection by name. The server's login
+  // account is not this connection's, so it is left out. Everywhere else —
+  // the fleet, or a project on the server default — the server-wide mode.
+  const statusAuth = project?.connection?.name
+    ? { mode: project.billingMode ?? auth.mode, source: project.connection.name }
+    : auth;
   const phone = notify.status ? (notify.status.telegram.chatId ? (notify.status.telegram.chatLabel ?? 'linked') : null) : undefined;
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
@@ -267,7 +274,7 @@ export default function App() {
       )}
       </div>
       <StatusBar connected={connected} localUrl={window.location.origin} publicUrl={notify.status?.publicUrl}
-        phone={phone} auth={auth} version={version} update={update} onOpenSettings={openSettings} />
+        phone={phone} auth={statusAuth} version={version} update={update} onOpenSettings={openSettings} />
       {settingsOpen && (
         <SettingsModal
           scope={project ? 'project' : 'global'}

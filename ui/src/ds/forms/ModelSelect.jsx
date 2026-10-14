@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Icon } from '../core/Icon';
+import { HealthDot } from './ConnectionSelect';
 
 /** Used until `GET /models` answers (or when it fails). Same shape the endpoint returns. */
 export const FALLBACK_MODELS = [
@@ -57,12 +58,18 @@ function groupByProvider(list) {
   const groups = [];
   for (const m of list) {
     const label = providerOf(m);
-    let g = groups.find((x) => x.label === label);
-    if (!g) { g = { label, items: [] }; groups.push(g); }
+    // Keyed by provider id where there is one: two connections may share a
+    // name, and they are still two places a role can run.
+    const key = m.providerId ?? label;
+    let g = groups.find((x) => x.key === key);
+    if (!g) { g = { key, providerId: m.providerId, label, items: [] }; groups.push(g); }
     g.items.push(m);
   }
   return groups;
 }
+
+/** A row's identity: the same model id can be offered by two connections. */
+const rowKey = (m) => `${m.providerId ?? ''}\u0000${m.id}`;
 
 /**
  * Model picker for a role. Trigger shows the label; the menu groups rows by
@@ -70,7 +77,7 @@ function groupByProvider(list) {
  * guidance.
  * `models` normally comes from `GET /models` via `ModelSelect.useModels`; falls back to `FALLBACK_MODELS`.
  */
-export function ModelSelect({ align = 'left', block = false, value = '', onChange, models, loading, note, inheritNote, allowDefault = true, disabled, style }) {
+export function ModelSelect({ align = 'left', block = false, value = '', providerId, onChange, models, loading, note, inheritNote, allowDefault = true, connections, disabled, style }) {
   const [open, setOpen] = useState(false);
   const [hover, setHover] = useState(null);
   const [q, setQ] = useState('');
@@ -82,7 +89,17 @@ export function ModelSelect({ align = 'left', block = false, value = '', onChang
   const inherit = inheritNote ? { ...INHERIT, model: inheritNote } : INHERIT;
   const rows = models || FALLBACK_MODELS;
   const list = [...(allowDefault ? [inherit] : []), ...rows];
-  const current = list.find((m) => m.id === value) || (value ? { id: value, label: value, model: value } : inherit);
+  // With `providerId` the pick is a (model, provider) pair — the same model
+  // id can sit under two connections. Without it, the first row with the id.
+  const exact = value && providerId ? rows.find((m) => m.id === value && m.providerId === providerId) : undefined;
+  // A provider this list does not carry (a connection list still loading):
+  // the model's own row for its label, named by the connection when known.
+  const loose = value && !exact ? rows.find((m) => m.id === value) : undefined;
+  const current = exact
+    || (loose && providerId ? { ...loose, providerId, providerLabel: connections?.find((c) => c.id === providerId)?.name } : loose)
+    || (value ? { id: value, label: value, model: value, ...(providerId ? { providerId } : {}) } : inherit);
+  const currentKey = exact ? rowKey(exact) : loose && !providerId ? rowKey(loose) : value ? null : '';
+  const healthOf = (id) => (id && connections ? connections.find((c) => c.id === id)?.health ?? null : null);
   // Type-to-filter, once the list is long enough to need it. Matches the
   // label, the id, the provider and the note, so "cloud", "codex", "haiku"
   // and "cheap" all narrow the way a person would expect.
@@ -128,6 +145,10 @@ export function ModelSelect({ align = 'left', block = false, value = '', onChang
   // by side in one run. A muted tag names it without competing with the label.
   const currentProvider = providerOf(current);
   const showProviderTag = current.id && currentProvider !== 'Anthropic';
+  // The chosen connection is unhealthy: the tag carries its dot, so the
+  // trouble shows on the closed picker, not only inside the list.
+  const currentHealth = healthOf(current.providerId);
+  const tagDot = currentHealth && currentHealth.state !== 'ok';
 
   return (
     <div ref={root} style={{ position: 'relative', display: block ? 'block' : 'inline-block', ...(block ? { width: '100%' } : {}), ...style }}>
@@ -148,7 +169,8 @@ export function ModelSelect({ align = 'left', block = false, value = '', onChang
             <span style={{
               flex: '0 0 auto', fontSize: 'var(--fs-xs)', lineHeight: 1, padding: '2px 5px', borderRadius: 'var(--r-xs, 3px)',
               background: 'var(--bg-hover)', color: 'var(--ink-2)', border: '1px solid var(--line)',
-            }}>{currentProvider}</span>
+              display: 'inline-flex', alignItems: 'center', gap: 4,
+            }}>{tagDot && <HealthDot bare health={currentHealth} />}{currentProvider}</span>
           )}
         </span>
         <Icon name="chevronDown" size={14} color="var(--ink-2)" />
@@ -193,12 +215,12 @@ export function ModelSelect({ align = 'left', block = false, value = '', onChang
               <div style={{ padding: '10px', fontSize: 'var(--fs-xs)', color: 'var(--ink-2)' }}>No model matches “{q.trim()}”.</div>
             )}
             {allowDefault && !needle && (
-              <ModelRow key={inherit.id} m={inherit} selected={current.id === inherit.id}
-                hover={hover === inherit.id} onHover={setHover}
+              <ModelRow key={inherit.id} m={inherit} selected={currentKey === ''}
+                hover={hover === rowKey(inherit)} onHover={setHover} hoverKey={rowKey(inherit)}
                 onClick={() => { onChange?.(inherit.id, inherit); setOpen(false); }} />
             )}
             {groups.map((g) => (
-              <React.Fragment key={g.label}>
+              <React.Fragment key={g.key}>
                 {showHeadings && (
                   <div style={{
                     padding: '6px 8px 4px', marginTop: 2, fontSize: 'var(--fs-xs)', fontWeight: 'var(--fw-semibold)',
@@ -208,13 +230,18 @@ export function ModelSelect({ align = 'left', block = false, value = '', onChang
                     // doesn't scroll its own heading away mid-read.
                     position: 'sticky', top: 0, background: 'var(--bg-panel)', zIndex: 1,
                   }}>
-                    <span>{g.label}</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                      {connections && g.providerId && connections.some((c) => c.id === g.providerId) && (
+                        <HealthDot bare health={healthOf(g.providerId)} />
+                      )}
+                      {g.label}
+                    </span>
                     <span>{g.items.length}</span>
                   </div>
                 )}
                 {g.items.map((m) => (
-                  <ModelRow key={m.id} m={m} selected={current.id === m.id}
-                    hover={hover === m.id} onHover={setHover}
+                  <ModelRow key={rowKey(m)} m={m} selected={currentKey === rowKey(m)}
+                    hover={hover === rowKey(m)} onHover={setHover} hoverKey={rowKey(m)}
                     onClick={() => { onChange?.(m.id, m); setOpen(false); }} />
                 ))}
               </React.Fragment>
@@ -227,10 +254,10 @@ export function ModelSelect({ align = 'left', block = false, value = '', onChang
 }
 
 /** One listbox row. Split out so the inherit row and grouped rows share exactly one layout. */
-function ModelRow({ m, selected, hover, onHover, onClick }) {
+function ModelRow({ m, selected, hover, onHover, hoverKey, onClick }) {
   return (
     <button type="button" role="option" aria-selected={selected} data-selected={selected || undefined}
-      onMouseEnter={() => onHover(m.id)} onMouseLeave={() => onHover(null)}
+      onMouseEnter={() => onHover(hoverKey ?? m.id)} onMouseLeave={() => onHover(null)}
       onClick={onClick}
       style={{
         display: 'grid', gridTemplateColumns: '14px 1fr auto', columnGap: 10, alignItems: 'start', textAlign: 'left',

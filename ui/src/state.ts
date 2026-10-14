@@ -8,6 +8,7 @@
 //    The same applyWire() path renders replay and live identically.
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { onConnection, onSse, type Envelope } from './sse';
+import type { ModelInfo } from './ds/forms/ModelSelect';
 
 export type Status = 'idle' | 'running' | 'done' | 'error' | 'interrupted';
 
@@ -169,6 +170,11 @@ export type ConnectionRow = {
   keyHint: { hasKey: boolean; last4?: string } | null;
 };
 
+/** A project's default connection on the fleet payload. */
+export type ProjectConnection =
+  | { id: string; name: string; kind: ProviderRef['kind']; health: ConnectionHealth | null; missing?: undefined }
+  | { id: string; missing: true; health: null; name?: undefined; kind?: undefined };
+
 /** `GET /models?connectionId=…` — one connection's models. */
 export type ConnectionModels = { models: unknown[] | null; note?: string };
 
@@ -312,6 +318,12 @@ export type ProjectSummary = {
   provider?: ProviderRef;
   /** The project's default connection, by id (docs/connections.md §3). Wins over `provider` when set. */
   connectionId?: string;
+  /**
+   * That connection as the fleet poll saw it: name, kind and cached health, or
+   * `missing` when the id names nothing in the list. Absent when `connectionId`
+   * is — a project on the server default or a legacy blob.
+   */
+  connection?: ProjectConnection;
   /** What this project will actually bill; can differ from the server's mode. */
   billingMode?: AuthMode;
   /**
@@ -1145,7 +1157,14 @@ export type ChatQuestion = {
 export type ChatAsk = { id: string; questions: ChatQuestion[]; askedAt?: number };
 
 /** Who is answering in this conversation — the thing the chat never showed. */
-export type ChatWho = { model: string; provider: string; costBasis: CostBasis };
+/**
+ * The connection the planner answers on, as the server resolved it, with its
+ * cached health. Absent when the planner runs on a legacy provider blob or the
+ * server default — those footers read exactly as they always did.
+ */
+export type ChatConnection = { id: string; name: string; health: ConnectionHealth | null };
+
+export type ChatWho = { model: string; provider: string; costBasis: CostBasis; connection?: ChatConnection };
 
 export type ChatView = {
   entries: Entry[];
@@ -1163,10 +1182,16 @@ export type ChatView = {
   question: ChatAsk | null;
   /** Model and provider serving the planner, shown in the bar's footer. */
   who: ChatWho | null;
+  /**
+   * Why the planner cannot be routed at all — the server's refusal sentence
+   * (a planner pointed at a connection that is gone), said before anything is
+   * typed. Cleared by the next turn that resolves.
+   */
+  refused: string | null;
 };
 
 const emptyChat: ChatView = {
-  entries: [], costUsd: 0, proposal: null, thinking: false, question: null, who: null,
+  entries: [], costUsd: 0, proposal: null, thinking: false, question: null, who: null, refused: null,
 };
 
 /** "Stack → plain HTML · Imagery → stock photos": what the human chose, for the transcript. */
@@ -1217,8 +1242,12 @@ function applyChatWire(s: ChatView, e: WireEvent): ChatView {
         // Said on every turn so a change of Settings mid-conversation shows
         // up on the next reply, not after a reload.
         who: typeof d.model === 'string' && typeof d.provider === 'string'
-          ? { model: d.model, provider: d.provider, costBasis: basisOf(d) }
+          ? {
+            model: d.model, provider: d.provider, costBasis: basisOf(d),
+            ...(d.connection && typeof d.connection.id === 'string' ? { connection: d.connection as ChatConnection } : {}),
+          }
           : s.who,
+        refused: typeof d.model === 'string' ? null : s.refused,
       };
     case 'chat_question':
       // The planner is parked on this until answered. Nothing is appended to
@@ -1342,7 +1371,7 @@ export function useChat(projectId: string | null): ChatView & {
     if (!r?.ok) return null;
     return await r.json() as {
       events: WireEvent[]; costUsd: number; proposal: MissionProposal | null; thinking: boolean;
-      question: ChatAsk | null; who: ChatWho | null;
+      question: ChatAsk | null; who: ChatWho | null; refused?: string;
     };
   }, []);
 
@@ -1373,7 +1402,10 @@ export function useChat(projectId: string | null): ChatView & {
         // gets a picker.
         // Likewise whether a reply is in flight: the log can end mid-turn (a
         // restart), and only the server knows if anything is still running.
-        view = { ...view, question: data.question ?? null, who: data.who ?? view.who, thinking: data.thinking };
+        view = {
+          ...view, question: data.question ?? null, who: data.who ?? view.who, thinking: data.thinking,
+          refused: data.refused ?? null,
+        };
         dispatch({ t: 'load', view });
       }
       // Live frames that arrived during the fetch are applied after it, so a
@@ -1581,6 +1613,176 @@ export function useConnections(open: boolean): {
       return { models: d.models ?? [], note: d.note };
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Connections, read-only — for the surfaces where a choice is made
+// ---------------------------------------------------------------------------
+
+/**
+ * Kept between mounts, briefly: opening the composer twice in a minute should
+ * not ask twice. A Settings save drops it, since that is where connections
+ * and role choices change.
+ */
+const CONNECTION_LIST_TTL_MS = 30_000;
+let connectionListCache: { at: number; rows: ConnectionRow[] } | null = null;
+const CONNECTION_MODELS_TTL_MS = 60_000;
+const connectionModelsCache = new Map<string, { at: number; revision: number; models: ModelInfo[] }>();
+if (typeof window !== 'undefined') {
+  window.addEventListener('foreman-settings-saved', () => {
+    connectionListCache = null;
+    connectionModelsCache.clear();
+  });
+}
+
+/**
+ * The connections list with each row's cached health, for the composer and
+ * anything else that names a connection without editing it. Read once per
+ * mount (or from a short cache) — no polling. Rows the server has not checked
+ * yet are re-read a bounded few times, so their dots fill in by themselves.
+ */
+export function useConnectionList(enabled = true): ConnectionRow[] | null {
+  const [rows, setRows] = useState<ConnectionRow[] | null>(() => connectionListCache?.rows ?? null);
+  const [rev, setRev] = useState(0);
+  const recheck = useRef(0);
+  useEffect(() => {
+    const on = () => { recheck.current = 0; setRev((n) => n + 1); };
+    window.addEventListener('foreman-settings-saved', on);
+    return () => window.removeEventListener('foreman-settings-saved', on);
+  }, []);
+  useEffect(() => {
+    if (!enabled) return undefined;
+    const cached = connectionListCache;
+    if (cached && Date.now() - cached.at < CONNECTION_LIST_TTL_MS && recheck.current === 0) {
+      setRows(cached.rows);
+      return undefined;
+    }
+    let live = true;
+    void api.connections()
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { connections?: ConnectionRow[] } | null) => {
+        if (!live || !d?.connections) return;
+        connectionListCache = { at: Date.now(), rows: d.connections };
+        setRows(d.connections);
+      })
+      .catch(() => {});
+    return () => { live = false; };
+  }, [enabled, rev]);
+  useEffect(() => {
+    if (!enabled || !rows?.some((c) => !c.health) || recheck.current >= 3) return undefined;
+    const t = setTimeout(() => { recheck.current += 1; setRev((n) => n + 1); }, 2500);
+    return () => clearTimeout(t);
+  }, [enabled, rows]);
+  return rows;
+}
+
+/**
+ * Every connection's models, concatenated in the list's order — each row's
+ * `providerId` is the connection id and its `providerLabel` the connection's
+ * name, which is what `GET /models?connectionId=…` already answers. `null`
+ * until every list has answered, so a picker never shows half a list and then
+ * reshuffles under the cursor. Cached per connection and revision.
+ */
+export function useConnectionModels(rows: ConnectionRow[] | null): ModelInfo[] | null {
+  const key = rows?.map((c) => `${c.id}@${c.revision}`).join('|') ?? '';
+  const [models, setModels] = useState<ModelInfo[] | null>(null);
+  useEffect(() => {
+    if (!rows) { setModels(null); return undefined; }
+    let live = true;
+    const now = Date.now();
+    void Promise.all(rows.map(async (c) => {
+      const hit = connectionModelsCache.get(c.id);
+      if (hit && hit.revision === c.revision && now - hit.at < CONNECTION_MODELS_TTL_MS) return hit.models;
+      const r = await api.connectionModels(c.id).catch(() => null);
+      const d = r?.ok ? await r.json().catch(() => null) : null;
+      const list = (Array.isArray(d?.models) ? d.models : []) as ModelInfo[];
+      // The server already labels each row with the connection; said again
+      // here so a row from an older server cannot slip through unlabelled.
+      const named = list.map((m) => ({ ...m, providerId: c.id, providerLabel: c.name }));
+      if (d) connectionModelsCache.set(c.id, { at: Date.now(), revision: c.revision, models: named });
+      return named;
+    })).then((lists) => { if (live) setModels(lists.flat()); });
+    return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+  return models;
+}
+
+/**
+ * The connection an id names, tolerating ids written before connections
+ * existed — the client's copy of `findConnection` in src/connections.ts:
+ * `ollama-local` is the Ollama device row, and a legacy provider id
+ * (`codex-local`, a `pr-…`) is the row whose ref still carries it.
+ */
+export function findConnectionRow(id: string | undefined, rows: ConnectionRow[] | null): ConnectionRow | undefined {
+  if (!id || !rows) return undefined;
+  const wanted = id === 'ollama-local' ? 'ollama:local' : id;
+  return rows.find((c) => c.id === wanted)
+    ?? rows.find((c) => 'id' in c.ref && c.ref.id === id);
+}
+
+/** Who a role runs on, as far as the client can name it. */
+export type RoleConnection =
+  /** A connection in the list. */
+  | { kind: 'connection'; row: ConnectionRow }
+  /** An id that names nothing in the list — dispatch will refuse it. */
+  | { kind: 'missing'; id: string }
+  /** Not a connection: a legacy provider blob or the server default. */
+  | { kind: 'own' };
+
+const nonEmpty = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+
+/**
+ * The connection a mission role would run on, in the server's order
+ * (startRun + settleRoles/chooseConnection in src/connections.ts):
+ *
+ *  1. the provider id the composer picked with the model, else
+ *  2. the role's Settings choice — the project overlay when it names the
+ *     role's connection or provider, else global (`roleLevel`), the
+ *     `*ConnectionId` key winning over the legacy `*ProviderId` beside it
+ *     (`roleChoiceOf`), else
+ *  3. the project's own provider: its default connection, or — for a project
+ *     on the server default or a legacy blob — `own`.
+ *
+ * A legacy id equal to the project blob's own id is the project's own, as
+ * `chooseConnection` treats it.
+ */
+export function roleConnection(
+  role: 'director' | 'worker',
+  pickedProviderId: string | undefined,
+  settings: { global?: Record<string, unknown>; project?: Record<string, unknown> },
+  project: Pick<ProjectSummary, 'connectionId' | 'provider'>,
+  rows: ConnectionRow[] | null,
+): RoleConnection {
+  const own = (): RoleConnection => {
+    if (!project.connectionId) return { kind: 'own' };
+    const row = findConnectionRow(project.connectionId, rows);
+    return row ? { kind: 'connection', row } : { kind: 'missing', id: project.connectionId };
+  };
+  const resolve = (id: string): RoleConnection => {
+    const row = findConnectionRow(id, rows);
+    return row ? { kind: 'connection', row } : { kind: 'missing', id };
+  };
+  const picked = nonEmpty(pickedProviderId);
+  if (picked) {
+    if (!project.connectionId && project.provider && 'id' in project.provider && project.provider.id === picked) return own();
+    return resolve(picked);
+  }
+  const p = settings.project ?? {};
+  const g = settings.global ?? {};
+  const level = p[`${role}ConnectionId`] != null || p[`${role}ProviderId`] != null ? p : g;
+  const connectionId = nonEmpty(level[`${role}ConnectionId`]);
+  if (connectionId) return resolve(connectionId);
+  const providerId = nonEmpty(level[`${role}ProviderId`]);
+  if (!providerId) return own();
+  const ownRef = project.connectionId ? findConnectionRow(project.connectionId, rows)?.ref : project.provider;
+  if (ownRef && 'id' in ownRef && ownRef.id === providerId) return own();
+  return resolve(providerId);
+}
+
+/** Whether a health verdict is one to warn about. `null` (not checked yet) is not. */
+export function unhealthy(h: ConnectionHealth | null | undefined): boolean {
+  return Boolean(h && h.state !== 'ok');
 }
 
 export type RailTab = 'mission' | 'files' | 'runs';

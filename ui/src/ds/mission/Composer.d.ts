@@ -1,5 +1,6 @@
 import type { CSSProperties } from 'react';
 import type { ModelInfo } from '../forms/ModelSelect';
+import type { ConnectionRow } from '../settings/ConnectionsPanel';
 
 export interface MissionTemplate {
   id: string;
@@ -30,6 +31,8 @@ export interface CrewPreset {
   /** Model id; absent inherits the project's worker model. */
   model?: string;
   providerId?: string;
+  /** The connection this preset runs on, when Settings pointed it at one. The crew row then reads "name · connection · model". */
+  connectionId?: string;
   brief?: string;
   toolPolicy?: 'read-only' | 'default';
   requiredForDone?: boolean;
@@ -53,7 +56,18 @@ export interface CrewTogglesProps {
   /** The new selection, in `presets` order. Always objects: whether a reviewer
    *  must sign off is this mission's answer, and the caller stores it. */
   onChange?: (crew: CrewChoice[]) => void;
+  /** From `GET /connections`, to name a preset's `connectionId` and show its health. */
+  connections?: ConnectionRow[] | null;
   style?: CSSProperties;
+}
+
+/** Where the two roles stand right now — what the caller needs to say where they run. */
+export interface ComposerRoles {
+  directorModel: string;
+  workerModel: string;
+  /** The provider (connection id, or a legacy provider id) the picked model came from. Absent: Settings decides. */
+  directorProviderId?: string;
+  workerProviderId?: string;
 }
 
 /** One action offered beside the error, e.g. "Start anyway" after a refusal the human can override. */
@@ -102,6 +116,18 @@ export interface ComposerProps {
   modelsNote?: string;
   /** What the pickers' Default row inherits from on this provider. */
   modelsInheritNote?: string;
+  /**
+   * From `GET /connections`. The pickers then wear health dots on their
+   * connection group headings and on the chosen provider's tag, and crew
+   * presets pointed at a connection are named by it. Pass `models` as every
+   * connection's list concatenated (providerId = connection id) to group the
+   * pickers by connection.
+   */
+  connections?: ConnectionRow[] | null;
+  /** Every change to either role's model or provider, and once on mount — for a "runs on" line the caller owns. */
+  onRolesChange?: (roles: ComposerRoles) => void;
+  /** Shown above the Start row — e.g. a caution Banner when a chosen connection is unhealthy. Never disables Start. */
+  notice?: import('react').ReactNode;
   /** Crew roles offered as toggles, from Settings. Empty hides the row entirely. */
   crewPresets?: CrewPreset[];
   /** Initial selection — the caller remembers it per project. Bare ids are

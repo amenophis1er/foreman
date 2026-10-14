@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, basisOf, providerHome, reviewedByNames, useChat, useRunHistory, useRunView, useSchedules,
+  api, basisOf, findConnectionRow, providerHome, reviewedByNames, roleConnection, unhealthy,
+  useChat, useConnectionList, useConnectionModels, useRunHistory, useRunView, useSchedules,
+  type ConnectionRow, type RoleConnection,
   type Cadence, type CostBasis, type CrewChoice, type Entry, type ProjectSummary, type RunSummary,
   type RunView as RunViewState, type Schedule, type ScheduleInput, type TokenUsage, withAttachments,
 } from '../state';
@@ -21,7 +23,8 @@ import { TranscriptEntry } from '../ds/mission/TranscriptEntry';
 import { PlanBoard } from '../ds/mission/PlanBoard';
 import { RichText } from '../ds/core/RichText';
 import { onSse } from '../sse';
-import { Composer, type CrewPreset } from '../ds/mission/Composer';
+import { Composer, type ComposerRoles, type CrewPreset } from '../ds/mission/Composer';
+import { HealthDot, healthSentence } from '../ds/forms/ConnectionSelect';
 import { ChatBar } from '../ds/mission/ChatBar';
 import { QuestionPicker } from '../ds/mission/QuestionPicker';
 import { ProposalCard } from '../ds/mission/ProposalCard';
@@ -46,12 +49,82 @@ import { ResumeMenu } from '../ds/mission/ResumeMenu';
  * this line sits wherever money is about to be committed.
  */
 function billingSource(p: ProjectSummary, serverSource: string): string {
+  // A default connection wins over any legacy blob beside it, as at dispatch.
+  if (p.connectionId) return p.connection?.name ?? p.connectionId;
   const home = providerHome(p.provider);
   if (!p.provider || !home) return serverSource;
   if (p.provider.kind === 'claude-code') {
     return p.provider.ownLogin ? `${home} (this project's own login)` : home;
   }
   return `${p.provider.kind} · ${home}`;
+}
+
+/** A role's connection as the footer names it; `own` is what the line said before connections. */
+function roleName(r: RoleConnection, p: ProjectSummary): string {
+  if (r.kind === 'connection') return r.row.name;
+  if (r.kind === 'missing') return r.id;
+  return providerHome(p.provider) ?? 'the server default instance';
+}
+
+/**
+ * "runs on ● Codex" — or "director on ● Claude Code · workers on ● Ollama"
+ * when the two roles differ — with the health detail beside an unhealthy one.
+ * A project whose roles all run on its own legacy provider or the server
+ * default reads exactly as the line did before connections.
+ */
+function RunsOn({ director, worker, p }: { director: RoleConnection; worker: RoleConnection; p: ProjectSummary }) {
+  const mono: React.CSSProperties = { fontFamily: 'var(--font-mono)' };
+  if (director.kind === 'own' && worker.kind === 'own') {
+    return <span style={mono}>runs on {providerHome(p.provider) ?? 'the server default instance'}</span>;
+  }
+  const piece = (r: RoleConnection) => (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+      {r.kind === 'connection' && <HealthDot bare={!unhealthy(r.row.health)} health={r.row.health} />}
+      {r.kind === 'missing' && <HealthDot missing />}
+      <span style={mono}>{roleName(r, p)}</span>
+      {r.kind === 'connection' && unhealthy(r.row.health) && <span>— {r.row.health!.detail}</span>}
+    </span>
+  );
+  const same = (director.kind === 'connection' && worker.kind === 'connection' && director.row.id === worker.row.id)
+    || (director.kind === 'missing' && worker.kind === 'missing' && director.id === worker.id);
+  if (same) return <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>runs on {piece(director)}</span>;
+  return (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+      director on {piece(director)} · workers on {piece(worker)}
+    </span>
+  );
+}
+
+/**
+ * What will happen if a mission starts now on these roles, when that is
+ * worth saying: one line per connection in trouble. Advisory — health is a
+ * cached probe, and dispatch decides with its own sentence (docs §4).
+ */
+function connectionWarnings(roles: Array<[string, RoleConnection]>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const [role, r] of roles) {
+    if (r.kind === 'connection') {
+      const line = healthSentence(r.row.name, r.row.health);
+      if (line && !seen.has(r.row.id)) { seen.add(r.row.id); out.push(`${line}. Starting now will likely be refused.`); }
+    } else if (r.kind === 'missing' && !seen.has(r.id)) {
+      seen.add(r.id);
+      out.push(`The ${role} ${role === 'workers' ? 'are' : 'is'} pointed at ${r.id}, which is not in the connections list. Starting now will be refused.`);
+    }
+  }
+  return out;
+}
+
+/**
+ * The composer's model list grouped by connection: every connection's list,
+ * plus any row of the project-scoped list whose provider is not a connection
+ * at all (a legacy endpoint blob), so nothing choosable today disappears.
+ * Until the connection lists have answered, the project-scoped list as before.
+ */
+function composerModels(byConnection: ModelInfo[] | null, projectScoped: ModelInfo[] | null, rows: ConnectionRow[] | null): ModelInfo[] | null {
+  if (!byConnection || !rows || byConnection.length === 0) return projectScoped;
+  const orphans = (projectScoped ?? []).filter((m) => m.providerId && !findConnectionRow(m.providerId, rows));
+  return [...byConnection, ...orphans];
 }
 
 /** True when the viewport is at least `min` px wide; follows resizes. */
@@ -657,7 +730,7 @@ function PlanPane({
               </button>
             ))}
           </div>
-          <ChatBar key={draftKey} value={draft} onChange={setDraft} busy={chat.thinking} who={chat.who}
+          <ChatBar key={draftKey} value={draft} onChange={setDraft} busy={chat.thinking} who={chat.who} refused={chat.refused}
             onSend={(t, f) => void send(t, f)} onStop={() => void chat.stop()} onChangeModel={onSettings} autoFocus />
           {sendErr && <Banner tone="error" inline>{sendErr}</Banner>}
           <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', textAlign: 'center' }}>
@@ -736,7 +809,7 @@ function PlanPane({
             onAnswer={(answers) => void chat.answer(chat.question!.id, answers)}
             onFreeText={(t) => void send(t)} />
         ) : (
-          <ChatBar busy={chat.thinking} who={chat.who} onSend={(t, f) => void send(t, f)} onStop={() => void chat.stop()} onChangeModel={onSettings} />
+          <ChatBar busy={chat.thinking} who={chat.who} refused={chat.refused} onSend={(t, f) => void send(t, f)} onStop={() => void chat.stop()} onChangeModel={onSettings} />
         )}
         {sendErr && <Banner tone="error" inline style={{ marginTop: 4 }}>{sendErr}</Banner>}
         {/* The conversation's own line, under the input where its actions are:
@@ -999,6 +1072,21 @@ export function ProjectView({
   const [crew, setCrew] = useState<CrewChoice[]>(() => readCrew(p.id, crewPresets));
   useEffect(() => { setCrew(readCrew(p.id, crewPresets)); }, [p.id, crewPresets]);
   const rememberCrew = (next: CrewChoice[]) => { setCrew(next); writeCrew(p.id, next); };
+  // The connections, read once per visit (cached briefly across visits), and
+  // every connection's models — so the composer's pickers read
+  // "connection · model" and the footer can say where each role runs.
+  const connections = useConnectionList();
+  const byConnection = useConnectionModels(connections);
+  const pickerModels = useMemo(() => composerModels(byConnection, models, connections), [byConnection, models, connections]);
+  const [composerRoles, setComposerRoles] = useState<ComposerRoles | null>(null);
+  const roleSettings = { global: settings.global as Record<string, unknown>, project: settings.project as Record<string, unknown> | undefined };
+  // Until the list answers nothing can be named, and an id not yet looked up
+  // is not a missing one: the line reads as it did before connections.
+  const directorOn: RoleConnection = connections
+    ? roleConnection('director', composerRoles?.directorProviderId, roleSettings, p, connections) : { kind: 'own' };
+  const workerOn: RoleConnection = connections
+    ? roleConnection('worker', composerRoles?.workerProviderId, roleSettings, p, connections) : { kind: 'own' };
+  const composerWarnings = connectionWarnings([['director', directorOn], ['workers', workerOn]]);
   // What a mission here will run on, in one line. The rail's settings block
   // said the same in eight rows; the gear is the way to change it.
   const runsOnLine = (
@@ -1683,9 +1771,15 @@ export function ProjectView({
                 <Composer folder={p.folder} defaultBudgetUsd={p.defaultBudgetUsd}
                   error={composerErr}
                   errorAction={dirtyRetry ? { label: 'Start anyway', onClick: () => void startMission(dirtyRetry.v, true) } : undefined}
-                  busy={starting} models={models}
+                  busy={starting} models={pickerModels}
                   modelsLoading={modelsLoading} modelsNote={modelsNote}
                   modelsInheritNote={modelsInheritNote}
+                  connections={connections} onRolesChange={setComposerRoles}
+                  notice={composerWarnings.length > 0 && (
+                    <Banner tone="caution" inline>
+                      {composerWarnings.map((w) => <div key={w}>{w}</div>)}
+                    </Banner>
+                  )}
                   crewPresets={crewPresets} crew={crew} onCrewChange={rememberCrew}
                   onStart={(v) => void startMission(v)}
                   style={{
@@ -1704,9 +1798,7 @@ export function ProjectView({
                 }}>
                   <BillingBadge mode={p.billingMode ?? auth.mode} compact account={auth.account}
                     source={billingSource(p, auth.source)} />
-                  <span style={{ fontFamily: 'var(--font-mono)' }}>
-                    runs on {providerHome(p.provider) ?? 'the server default instance'}
-                  </span>
+                  <RunsOn director={directorOn} worker={workerOn} p={p} />
                   {p.git?.repo && (
                     <span title={branchPerMission ? 'Foreman creates the branch from what is checked out, commits the mission\'s work on it at the end, and never merges or pushes. Settings → Projects turns this off.' : 'The mission edits the current branch. Settings → Projects can give each mission a branch of its own.'}>
                       · {branchPerMission ? <>on its own branch from <span style={{ fontFamily: 'var(--font-mono)' }}>{p.git.branch}</span></> : <>on <span style={{ fontFamily: 'var(--font-mono)' }}>{p.git.branch}</span> directly</>}

@@ -9,6 +9,7 @@ import { ModelSelect } from '../forms/ModelSelect';
 import { Switch } from '../forms/Switch';
 import { AttachmentChip } from '../forms/AttachmentChip';
 import { Banner } from '../status/Banner';
+import { HealthDot } from '../forms/ConnectionSelect';
 
 const PLACEHOLDER = 'Describe the mission…\n\nSay what "done" looks like, name constraints, and flag any decision the director should ask you about before implementing.';
 
@@ -68,7 +69,7 @@ function ToolbarButton({ icon, label, active, onClick }) {
  * for. Renders nothing when no presets are configured rather than an empty
  * row, so a project that never set one up never sees the concept.
  */
-export function CrewToggles({ presets = [], value = [], onChange, style }) {
+export function CrewToggles({ presets = [], value = [], onChange, connections, style }) {
   if (!presets.length) return null;
   // `value` is a list of ids or of { id, required }. Read as objects here, so
   // a selection stored before this existed still loads.
@@ -97,7 +98,9 @@ export function CrewToggles({ presets = [], value = [], onChange, style }) {
             <Switch size="sm" checked={Boolean(chosen(p.id))} onChange={() => toggle(p.id)} label={p.name} />
             <span onClick={() => toggle(p.id)} style={{ fontSize: 'var(--fs-sm)', color: 'var(--ink-1)', cursor: 'pointer' }}>
               {p.name}
-              {p.model && <span style={{ color: 'var(--ink-2)', fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-xs)' }}> · {p.model}</span>}
+              {p.connectionId
+                ? <CrewConnection id={p.connectionId} model={p.model} connections={connections} />
+                : p.model && <span style={{ color: 'var(--ink-2)', fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-xs)' }}> · {p.model}</span>}
             </span>
             {chosen(p.id) && p.kind === 'reviewer' && (
               <button type="button" onClick={() => setRequired(p.id, !requiredOf(p))}
@@ -122,6 +125,23 @@ export function CrewToggles({ presets = [], value = [], onChange, style }) {
   );
 }
 
+/**
+ * "· Codex · gpt-5-codex" for a preset pointed at a connection of its own —
+ * the two facts the role pickers show, with the dot when it is unhealthy.
+ */
+function CrewConnection({ id, model, connections }) {
+  const row = connections?.find((c) => c.id === id);
+  const bad = row?.health && row.health.state !== 'ok';
+  return (
+    <span style={{ color: 'var(--ink-2)', fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-xs)' }}>
+      {' · '}
+      {(bad || (connections && !row)) && <HealthDot bare health={row?.health} missing={Boolean(connections) && !row} style={{ marginRight: 4, verticalAlign: 'middle' }} />}
+      {row ? row.name : id}
+      {model && ` · ${model}`}
+    </span>
+  );
+}
+
 function ModeTab({ icon, label, active, onClick }) {
   return (
     <button type="button" onClick={onClick} aria-selected={active} role="tab" style={{
@@ -136,7 +156,7 @@ function ModeTab({ icon, label, active, onClick }) {
  * The mission composer: templates, an editor frame (Write / Preview, formatting, attachments), a parameter tray, one primary action.
  * Drafts persist per folder (text and settings; attachments are not persisted).
  */
-export function Composer({ folder, defaultBudgetUsd = 5, error, errorAction, busy, templates = MISSION_TEMPLATES, models, modelsLoading, modelsNote, modelsInheritNote, crewPresets = [], crew: initialCrew, onCrewChange, onStart, style }) {
+export function Composer({ folder, defaultBudgetUsd = 5, error, errorAction, busy, templates = MISSION_TEMPLATES, models, modelsLoading, modelsNote, modelsInheritNote, connections, crewPresets = [], crew: initialCrew, onCrewChange, onRolesChange, notice, onStart, style }) {
   const stored = useMemo(() => {
     try { return JSON.parse(localStorage.getItem(draftKey(folder)) || 'null'); } catch { return null; }
   }, [folder]);
@@ -165,16 +185,27 @@ export function Composer({ folder, defaultBudgetUsd = 5, error, errorAction, bus
     const id = setTimeout(() => {
       try {
         if (mission.trim() || stored) {
-          localStorage.setItem(draftKey(folder), JSON.stringify({ mission, budget, directorModel, workerModel, browserTools }));
+          localStorage.setItem(draftKey(folder), JSON.stringify({ mission, budget, directorModel, workerModel, directorProviderId, workerProviderId, browserTools }));
           if (mission.trim()) setSavedAt('saved');
         }
       } catch { /* storage unavailable */ }
     }, 400);
     return () => clearTimeout(id);
-  }, [mission, budget, directorModel, workerModel, browserTools, folder]);
+  }, [mission, budget, directorModel, workerModel, directorProviderId, workerProviderId, browserTools, folder]);
+
+  // Where each role will run, for the caller's "runs on" line and warning —
+  // which reflect project state the composer does not hold.
+  const rolesCb = useRef(onRolesChange);
+  rolesCb.current = onRolesChange;
+  useEffect(() => {
+    rolesCb.current?.({ directorModel, workerModel, directorProviderId, workerProviderId });
+  }, [directorModel, workerModel, directorProviderId, workerProviderId]);
 
   const applyTemplate = (t) => {
-    setMission(t.brief); setBudget(t.budget); setDirectorModel(t.director); setWorkerModel(t.worker); setMode('write');
+    // A template names models, not where they run: the provider a previous
+    // pick carried must not ride along onto a model it never served.
+    setMission(t.brief); setBudget(t.budget); setDirectorModel(t.director); setWorkerModel(t.worker);
+    setDirectorProviderId(undefined); setWorkerProviderId(undefined); setMode('write');
   };
   const clearDraft = () => {
     setMission(''); setFiles([]); setSavedAt(null);
@@ -277,13 +308,13 @@ export function Composer({ folder, defaultBudgetUsd = 5, error, errorAction, bus
           <TextInput type="number" min={1} step={1} width={96} prefix="$" value={budget} onChange={setBudget} />
         </Field>
         <Field layout="stacked" label="Director" hint="Plans, delegates, verifies.">
-          <ModelSelect value={directorModel} models={models} loading={modelsLoading}
-            note={modelsNote} inheritNote={modelsInheritNote}
+          <ModelSelect value={directorModel} providerId={directorProviderId} models={models} loading={modelsLoading}
+            note={modelsNote} inheritNote={modelsInheritNote} connections={connections}
             onChange={(id, m) => { setDirectorModel(id); setDirectorProviderId(m?.providerId); }} />
         </Field>
         <Field layout="stacked" label="Workers" hint="Implement. Cheaper models cut cost.">
-          <ModelSelect value={workerModel} models={models} loading={modelsLoading}
-            note={modelsNote} inheritNote={modelsInheritNote}
+          <ModelSelect value={workerModel} providerId={workerProviderId} models={models} loading={modelsLoading}
+            note={modelsNote} inheritNote={modelsInheritNote} connections={connections}
             onChange={(id, m) => { setWorkerModel(id); setWorkerProviderId(m?.providerId); }} />
         </Field>
         <Field label="Browser" hint="Headless Playwright for the agents — navigate, click, screenshot. Non-local URLs still ask you.">
@@ -291,8 +322,10 @@ export function Composer({ folder, defaultBudgetUsd = 5, error, errorAction, bus
         </Field>
       </div>
 
-      <CrewToggles presets={crewPresets} value={crew}
+      <CrewToggles presets={crewPresets} value={crew} connections={connections}
         onChange={(ids) => { setCrew(ids); onCrewChange?.(ids); }} />
+
+      {notice}
 
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 'var(--sp-3)', flexWrap: 'wrap' }}>
         {error && (

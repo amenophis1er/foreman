@@ -40,3 +40,6 @@ export declare function HealthDot(props: { health?: ConnectionHealth | null; bar
 
 /** Colour token and word per health state: ok is good; stale login / no key are warning; unreachable / gateway down are critical. */
 export declare const HEALTH_META: Record<ConnectionHealth['state'], { color: string; label: string }>;
+
+/** "Codex (stale login): <the server's detail>" for a connection that is not ok; null when ok or not checked yet. */
+export declare function healthSentence(name: string, health?: ConnectionHealth | null): string | null;
