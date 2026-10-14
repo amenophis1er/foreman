@@ -83,6 +83,7 @@ import { cloneRepo, looksLikeRepoUrl, parseRepoUrl } from './clone.js';
 import { readMemory } from './memory.js';
 import { budgetAnchor, modelRecords, projectRecord, recordLine } from './track-record.js';
 import { reconcileRole } from './role-provider.js';
+import { planningChoice, planningError, planningHistory } from './planning-provider.js';
 import { detectBrowser, installChromium } from './browser.js';
 import { frozenDeck, frozenMissionDoc, parkMissionDoc, restoreMissionDoc, snapshotRun } from './snapshot.js';
 import { addMissionWorktree, changeFingerprint, closeMissionBranch, compareUrl, createPullRequest, dirtyPaths, ensureMissionBranch, ghReady, gitInfo, removeMissionWorktree, resolvePrBase, uncommittedState, worktreeBranchMerged, worktreeGrant, worktreeParent, missionBranchName, prDraft, pullRequestState, pushBranch, renameMissionBranch, startMissionBranch, type GitInfo } from './gitwork.js';
@@ -396,6 +397,20 @@ function providerForRole(meta: RunMeta, roleProviderId?: string): ProviderRef {
   return own;
 }
 
+
+const str = (v: unknown): string | undefined => typeof v === 'string' && v.trim() ? v.trim() : undefined;
+
+/** Resolve once for both the chat footer and dispatch, so they cannot disagree. */
+async function planningRoute(project: Project | null, requested?: string, role?: string, fallback = DEFAULT_PLANNER_MODEL) {
+  const { models } = await availableModels(project);
+  // Older settings saved only the model. Recover its provider unless the
+  // project explicitly chose a default connection that should take priority.
+  role ??= !project?.provider ? models.find(m => m.id === requested)?.providerId : undefined;
+  const own = role === 'ollama-local' ? ollamaProvider() : providerOf(project ?? {});
+  const choice = planningChoice(own, requested, role, models, fallback);
+  const resolved = withRoleModel(await resolveProvider(choice.provider, store.root), choice.model);
+  return { ...choice, resolved, models };
+}
 
 /**
  * The one provider problem `resolveProvider` cannot see: a Claude Code
@@ -1474,13 +1489,13 @@ async function driveFleetTurn(text: string, via: 'telegram' | 'http'): Promise<{
   const emit = makeChatEmitter(FLEET_CHAT_ID);
   const meta = await chatMetaOf(FLEET_CHAT_ID);
   const g = (await store.readSettings().catch(() => ({ global: {}, projects: {} }))).global as Record<string, unknown>;
-  const model = modelChoice(g.fleetPlannerModel ?? g.plannerModel) || DEFAULT_FLEET_MODEL;
+  const requestedModel = modelChoice(g.fleetPlannerModel ?? g.plannerModel);
   const abort = new AbortController();
   fleetAbort = abort;
   emit('chat_message', { text, via });
   const stopBusy = via === 'telegram' ? notifyHub.busy() : () => {};
   try {
-    const resolved = await resolveProvider(providerOf({}), store.root);
+    const { resolved, model, models, provider } = await planningRoute(null, requestedModel, str(g.fleetPlannerModel ? g.fleetPlannerProviderId : g.plannerProviderId), DEFAULT_FLEET_MODEL);
     emit('chat_turn', { state: 'thinking', model, provider: resolved.label, costBasis: resolved.costBasis });
     const problem = providerProblem(resolved) ?? await signedInProblem(resolved);
     if (problem) {
@@ -1489,22 +1504,22 @@ async function driveFleetTurn(text: string, via: 'telegram' | 'http'): Promise<{
     }
     const cwd = projectsRoot(g.projectsRoot);
     await mkdir(cwd, { recursive: true }).catch(() => {});
-    const { models } = await availableModels(null).catch(() => ({ models: [] }));
     // The first turn ever looks back two hours; every later one looks back
     // to the end of the previous turn.
     const since = meta.sessionId ? meta.updatedAt : Date.now() - 2 * 3_600_000;
+    const session = await planningSession(meta, resolved);
     const result = await runFleetTurn({
-      sessionId: meta.sessionId, text, model, cwd, host: fleetHost, via,
+      sessionId: session.sessionId, text: session.history + text, model, cwd, host: fleetHost, via,
       news: fleetNews(since), sinceMs: Date.now() - since,
       models: models.map((m) => ({ id: m.id, label: m.label, providerId: m.providerId, providerLabel: m.providerLabel, costBasis: m.costBasis, note: m.note, record: m.record })),
       agentEnv: await agentEnvFor(resolved, `chat:${FLEET_CHAT_ID}`),
       emit, abort,
     });
-    const next: ChatMeta = { ...meta, sessionId: result.sessionId ?? meta.sessionId, costUsd: meta.costUsd + result.costUsd, updatedAt: Date.now() };
+    const next: ChatMeta = { ...meta, providerKey: session.providerKey, sessionId: result.sessionId ?? session.sessionId, costUsd: meta.costUsd + result.costUsd, updatedAt: Date.now() };
     await store.writeChatMeta(next);
     emit('chat_cost', { costUsd: next.costUsd, turnUsd: result.costUsd });
     if (result.stopped) emit('chat_error', { error: 'Stopped — the rest of this reply was discarded.' });
-    else if (result.error) emit('chat_error', { error: result.error });
+    else if (result.error) emit('chat_error', { error: planningError(result.error, provider) });
     if (via === 'telegram') {
       if (result.error) void notifyHub.say(`The fleet planner hit an error: ${escTg(result.error)}`);
       else if (result.said) void notifyHub.say(escTg(result.said.slice(0, 3500)));
@@ -1712,6 +1727,13 @@ async function chatMetaOf(projectId: string): Promise<ChatMeta> {
     ?? { projectId, costUsd: 0, createdAt: now, updatedAt: now };
 }
 
+async function planningSession(meta: ChatMeta, resolved: ResolvedProvider) {
+  const providerKey = JSON.stringify([resolved.kind, resolved.configDir, resolved.useDefaultConfig, resolved.upstreamUrl, resolved.executable]);
+  if (!meta.sessionId || meta.providerKey === providerKey) return { sessionId: meta.sessionId, providerKey, history: '' };
+  const history = planningHistory(await store.readChatEvents(meta.projectId));
+  return { sessionId: undefined, providerKey, history: history ? `Previous planning conversation (context only):\n${history}\n\nCurrent request:\n` : '' };
+}
+
 /**
  * `shown` is what the transcript records as the human's message when it
  * differs from what the planner is sent (a fork's seed). `via: 'telegram'`
@@ -1739,7 +1761,7 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
   const stopBusy = via === 'telegram' ? notifyHub.busy() : () => {};
   try {
     const settings = await effectiveSettings(project.id);
-    const resolved = await resolveProvider(providerOf(project), store.root);
+    const { resolved, model, models, provider } = await planningRoute(project, settings.plannerModel, settings.plannerProviderId);
     // Who is answering, said on every turn. A planning conversation had no
     // visible model or provider at all — the human was talking to "foreman"
     // and could not tell whether that meant Sonnet on their subscription or a
@@ -1747,7 +1769,7 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
     // advice and who is paying for it.
     emit('chat_turn', {
       state: 'thinking',
-      model: settings.plannerModel || DEFAULT_PLANNER_MODEL,
+      model,
       provider: resolved.label,
       costBasis: resolved.costBasis,
     });
@@ -1759,7 +1781,7 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
     // What the machine can run, so a recommendation is a real id. Fetched
     // per turn because it is per turn: a provider that came up or went away
     // since the last message changes the answer.
-    const { models } = await availableModels(project).catch(() => ({ models: [] }));
+    const session = await planningSession(meta, resolved);
     const abort = new AbortController();
     chatAborts.set(project.id, abort);
     const result = await runPlanningTurn({
@@ -1769,17 +1791,18 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
         providerLabel: m.providerLabel, costBasis: m.costBasis, note: m.note, record: m.record,
       })),
       anchor: await budgetAnchorFor(project).catch(() => ''),
-      sessionId: meta.sessionId,
+      sessionId: session.sessionId,
       folder: project.folder,
-      text,
-      model: settings.plannerModel,
+      text: session.history + text,
+      model,
       agentEnv: await agentEnvFor(resolved, `chat:${project.id}`),
       emit,
       abort,
     });
     const next: ChatMeta = {
       ...meta,
-      sessionId: result.sessionId ?? meta.sessionId,
+      sessionId: result.sessionId ?? session.sessionId,
+      providerKey: session.providerKey,
       costUsd: meta.costUsd + result.costUsd,
       updatedAt: Date.now(),
       // A fresh proposal replaces an older unused one: the conversation moved
@@ -1790,7 +1813,7 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
     await store.writeChatMeta(next);
     emit('chat_cost', { costUsd: next.costUsd, turnUsd: result.costUsd });
     if (result.stopped) emit('chat_error', { error: 'Stopped — the rest of this reply was discarded.' });
-    else if (result.error) emit('chat_error', { error: result.error });
+    else if (result.error) emit('chat_error', { error: planningError(result.error, provider) });
     // The phone hears the planner's last words unless a card (question or
     // proposal) already said them; a bare "done" would be noise.
     if (via === 'telegram') {
@@ -1944,6 +1967,8 @@ async function driveRun(
     const project = await store.getProject(projectId).catch(() => null);
     const { models } = await availableModels(project).catch(() => ({ models: [] as ModelOption[] }));
     const known = models.map((m) => ({ id: m.id, providerId: m.providerId }));
+    if (!meta.directorModel) meta.directorModel = planningChoice(providerOf(meta), undefined, undefined, known, 'opus').model;
+    if (!meta.workerModel) meta.workerModel = planningChoice(providerOf(meta), undefined, undefined, known, 'sonnet').model;
     const director = reconcileRole('director', meta.directorModel, meta.directorProviderId, known);
     const worker = reconcileRole('workers', meta.workerModel, meta.workerProviderId, known);
     const notes = [director.note, worker.note].filter((n): n is string => Boolean(n));
@@ -2236,7 +2261,7 @@ async function effectiveSettings(projectId: string): Promise<{
   toolPolicy: ToolPolicy; autoAllowReadOnly: boolean;
   directorModel: ModelChoice; workerModel: ModelChoice; plannerModel: ModelChoice;
   /** Provider serving each role, when Settings pinned one with the model. */
-  directorProviderId?: string; workerProviderId?: string;
+  directorProviderId?: string; workerProviderId?: string; plannerProviderId?: string;
   /** In a repository, each mission runs on a branch of its own (default on). */
   gitBranchPerMission: boolean;
   /** A mission in a worktree may use its parent repository without asking (default on). */
@@ -2260,8 +2285,7 @@ async function effectiveSettings(projectId: string): Promise<{
     .catch(() => ({ global: {}, projects: {} as Record<string, object> }));
   const g = s.global as Record<string, unknown>;
   const p = (s.projects as Record<string, unknown>)[projectId] as Record<string, unknown> ?? {};
-  const str = (v: unknown): string | undefined =>
-    typeof v === 'string' && v.trim() ? v.trim() : undefined;
+
   return {
     toolPolicy: {
       ...DEFAULT_TOOL_POLICY,
@@ -2273,6 +2297,7 @@ async function effectiveSettings(projectId: string): Promise<{
     directorModel: modelChoice(p.directorModel ?? g.directorModel),
     workerModel: modelChoice(p.workerModel ?? g.workerModel),
     plannerModel: modelChoice(p.plannerModel ?? g.plannerModel),
+    plannerProviderId: str('plannerModel' in p ? p.plannerProviderId : g.plannerProviderId),
     directorProviderId: str(p.directorProviderId ?? g.directorProviderId),
     workerProviderId: str(p.workerProviderId ?? g.workerProviderId),
     gitBranchPerMission: (p.gitBranchPerMission ?? g.gitBranchPerMission) !== false,
@@ -3686,19 +3711,20 @@ const server = http.createServer(async (req, res) => {
         // whether a reply is in flight.
         if (projectId === FLEET_CHAT_ID) {
           const g = (await store.readSettings().catch(() => ({ global: {}, projects: {} }))).global as Record<string, unknown>;
-          const resolvedFleet = await resolveProvider(providerOf({}), store.root).catch(() => null);
+          const fleetRoute = await planningRoute(null, modelChoice(g.fleetPlannerModel ?? g.plannerModel), str(g.fleetPlannerModel ? g.fleetPlannerProviderId : g.plannerProviderId), DEFAULT_FLEET_MODEL).catch(() => null);
+          const resolvedFleet = fleetRoute?.resolved;
           return json(res, 200, {
             events, costUsd: meta.costUsd, proposal: null, thinking: Boolean(fleetAbort), question: null,
             who: resolvedFleet ? {
-              model: modelChoice(g.fleetPlannerModel ?? g.plannerModel) || DEFAULT_FLEET_MODEL,
+              model: fleetRoute?.model,
               provider: resolvedFleet.label, costBasis: resolvedFleet.costBasis,
             } : null,
           });
         }
         const project = await store.getProject(projectId);
         const settings = await effectiveSettings(projectId).catch(() => null);
-        const resolved = project
-          ? await resolveProvider(providerOf(project), store.root).catch(() => null) : null;
+        const route = project ? await planningRoute(project, settings?.plannerModel, settings?.plannerProviderId).catch(() => null) : null;
+        const resolved = route?.resolved;
         json(res, 200, {
           events,
           costUsd: meta.costUsd,
@@ -3710,7 +3736,7 @@ const server = http.createServer(async (req, res) => {
           // turn, not the log, and a reload must put the picker back.
           question: pendingChatQuestion(projectId),
           who: resolved ? {
-            model: settings?.plannerModel || DEFAULT_PLANNER_MODEL,
+            model: route?.model,
             provider: resolved.label,
             costBasis: resolved.costBasis,
           } : null,

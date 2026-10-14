@@ -103,7 +103,7 @@ function ServerProviders({ instances = [], ollama, codex }) {
       icon: 'orchestration',
       name: 'Claude Code',
       detail: i.configDir,
-      note: i.hasStoredLogin ? 'signed in' : 'no stored login',
+      note: i.hasStoredLogin ? 'login file found' : 'login not verified',
     })),
     ...(ollama ? [{
       icon: 'model', name: 'Ollama', detail: ollama.host,
@@ -118,8 +118,8 @@ function ServerProviders({ instances = [], ollama, codex }) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--sp-3)' }}>
       <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--ink-1)', lineHeight: 'var(--lh-prose)' }}>
-        A provider is chosen per project — open one and its tab appears beside
-        <b style={{ color: 'var(--ink-0)' }}> Global</b> above. These are what this machine can offer.
+        Detected on this machine (read-only). Choose a default provider inside a project, or select a provider and model for each role under Models. Open a project to see its tab beside
+        <b style={{ color: 'var(--ink-0)' }}> Global</b> above. These entries are discovered from local installations; removing a project override does not delete an installation or sign you out.
       </div>
       {found.length === 0 && (
         <Empty>Nothing detected. An Anthropic API key or any OpenAI-compatible endpoint still works.</Empty>
@@ -163,7 +163,7 @@ export function SettingsModal({ global, project, projectName, projectIsRepo, pro
   const get = (k) => (isProject && k in p ? p[k] : g[k]);
   const set = (k, v) => (isProject ? setP((s) => ({ ...s, [k]: v })) : setG((s) => ({ ...s, [k]: v })));
   const overridden = (k) => isProject && k in p;
-  const reset = (k) => setP((s) => { const n = { ...s }; delete n[k]; return n; });
+  const reset = (k) => setP((s) => { const n = { ...s }; delete n[k]; if (k.endsWith('Model')) delete n[k.replace(/Model$/, 'ProviderId')]; return n; });
   // Unknown means the caller has not said (the fleet's global scope, where
   // there is no folder to judge): allow the choice, and let the server refuse.
   const isRepo = projectIsRepo !== false;
@@ -185,10 +185,10 @@ export function SettingsModal({ global, project, projectName, projectIsRepo, pro
 
   const body = {
     models: <>
-      {row('directorModel', 'Director', 'Plans, delegates, verifies. Opus by default; Fable for long-horizon work.', <ModelSelect align="right" allowDefault={false} models={models} loading={modelsLoading} note={modelsNote} value={get('directorModel')} onChange={(v, m) => { set('directorModel', v); set('directorProviderId', m?.providerId); }} />)}
-      {row('workerModel', 'Workers', 'Implement scoped tasks. Cheaper models cut cost sharply.', <ModelSelect align="right" allowDefault={false} models={models} loading={modelsLoading} note={modelsNote} value={get('workerModel')} onChange={(v, m) => { set('workerModel', v); set('workerProviderId', m?.providerId); }} />)}
-      {row('plannerModel', 'Planner', 'Talks the next mission through with you and reads the project. Conversation, not deep reasoning; Sonnet by default.', <ModelSelect align="right" allowDefault={false} models={models} loading={modelsLoading} note={modelsNote} value={get('plannerModel')} onChange={(v) => set('plannerModel', v)} />)}
-      {!isProject && row('fleetPlannerModel', 'Fleet planner', 'The front desk on your phone: knows every project, opens planning, proposes, steers. Fast tool calls matter more than depth; follows the planner when unset.', <ModelSelect align="right" allowDefault={false} models={models} loading={modelsLoading} note={modelsNote} value={get('fleetPlannerModel') || get('plannerModel')} onChange={(v) => set('fleetPlannerModel', v)} />)}
+      {row('directorModel', 'Director', 'Plans, delegates, verifies. Opus by default; Fable for long-horizon work.', <ModelSelect align="right" allowDefault={true} inheritNote="Uses the project provider; global roles use Claude Code" models={models} loading={modelsLoading} note={modelsNote} value={get('directorModel')} onChange={(v, m) => { set('directorModel', v); set('directorProviderId', m?.providerId); }} />)}
+      {row('workerModel', 'Workers', 'Implement scoped tasks. Cheaper models cut cost sharply.', <ModelSelect align="right" allowDefault={true} inheritNote="Uses the project provider; global roles use Claude Code" models={models} loading={modelsLoading} note={modelsNote} value={get('workerModel')} onChange={(v, m) => { set('workerModel', v); set('workerProviderId', m?.providerId); }} />)}
+      {row('plannerModel', 'Planner', 'Talks the next mission through with you and reads the project. Conversation, not deep reasoning; Sonnet by default.', <ModelSelect align="right" allowDefault={true} inheritNote="Uses the project provider; global roles use Claude Code" models={models} loading={modelsLoading} note={modelsNote} value={get('plannerModel')} onChange={(v, m) => { set('plannerModel', v); set('plannerProviderId', v ? m?.providerId || 'anthropic' : ''); }} />)}
+      {!isProject && row('fleetPlannerModel', 'Fleet planner', 'The front desk on your phone: knows every project, opens planning, proposes, steers. Fast tool calls matter more than depth; follows the planner when unset.', <ModelSelect align="right" allowDefault={true} inheritNote="Uses the project provider; global roles use Claude Code" models={models} loading={modelsLoading} note={modelsNote} value={get('fleetPlannerModel') || get('plannerModel')} onChange={(v, m) => { set('fleetPlannerModel', v); set('fleetPlannerProviderId', v ? m?.providerId || 'anthropic' : ''); }} />)}
     </>,
     crew: <>
       <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--ink-1)', lineHeight: 'var(--lh-prose)', paddingBottom: 'var(--sp-2)' }}>
@@ -241,10 +241,20 @@ export function SettingsModal({ global, project, projectName, projectIsRepo, pro
     </>,
     provider: isProject ? (
       <Row label="Provider"
-        hint="Which engine runs this project's agents, who pays, and where requests go. Clearing it returns to the server default."
+        hint="Default connection for this project. Role selections in Models can override it. Changing connection resets role selections to use this provider; clearing it restores global settings."
         stacked>
         <ProviderPicker
-          value={prov} onChange={setProv}
+          value={prov} onChange={(next) => {
+            setProv(next);
+            if (next?.kind !== prov?.kind) setP(s => {
+              const copy = { ...s };
+              for (const role of ['director', 'worker', 'planner']) {
+                if (next) { copy[`${role}Model`] = ''; copy[`${role}ProviderId`] = ''; }
+                else { delete copy[`${role}Model`]; delete copy[`${role}ProviderId`]; }
+              }
+              return copy;
+            });
+          }}
           instances={providerInstances} ollama={providerOllama}
           hasKey={providerHasKey} keyBusy={providerKeyBusy} keyError={providerKeyError}
           onStoreKey={onStoreProviderKey} onClearKey={onClearProviderKey} />
@@ -332,7 +342,7 @@ export function SettingsModal({ global, project, projectName, projectIsRepo, pro
 }
 
 const SECTION_KEYS = {
-  models: ['directorModel', 'workerModel', 'plannerModel', 'fleetPlannerModel', 'directorProviderId', 'workerProviderId'], budget: ['budgetCap', 'budgetWarnAt', 'budgetHardStop', 'scheduledMonthlyCapUsd'],
+  models: ['directorModel', 'workerModel', 'plannerModel', 'fleetPlannerModel', 'directorProviderId', 'workerProviderId', 'plannerProviderId', 'fleetPlannerProviderId'], budget: ['budgetCap', 'budgetWarnAt', 'budgetHardStop', 'scheduledMonthlyCapUsd'],
   crew: ['crewPresets'],
   approvals: ['autoAllowReadOnly', 'alwaysSurvivesResume', 'toolPolicy'], appearance: ['theme', 'density', 'showTimestamps'],
   notifications: ['notifyNeedsYou', 'notifyDone', 'notifyBudget', 'sound'],
@@ -419,7 +429,7 @@ function CrewPresets({ value, onChange, models, modelsLoading, modelsNote }) {
                         : x)))} />
                   </Field>
                   <Field label="Model" layout="stacked">
-                    <ModelSelect allowDefault={false} models={models} loading={modelsLoading} note={modelsNote}
+                    <ModelSelect allowDefault={true} inheritNote="Uses the project provider; global roles use Claude Code" models={models} loading={modelsLoading} note={modelsNote}
                       value={c.model || ''} onChange={(v, m) => onChange(value.map((x, j) => (j === i ? { ...x, model: v, providerId: m?.providerId } : x)))} />
                   </Field>
                 </div>

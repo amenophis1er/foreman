@@ -87,6 +87,9 @@ export interface ResolvedProvider {
   wire: Wire;
   /** CLAUDE_CONFIG_DIR for the agent. */
   configDir: string;
+  /** Leave CLAUDE_CONFIG_DIR unset when the user selected no profile. On
+   * macOS, explicitly setting even ~/.claude can select another Keychain item. */
+  useDefaultConfig?: boolean;
   /** Claude Code executable; the SDK's bundled one when absent. */
   executable?: string;
   /** Upstream the gateway forwards to. Absent on the native wire. */
@@ -195,15 +198,15 @@ export async function resolveProvider(ref: ProviderRef, root: string): Promise<R
       // Project override wins field by field over the server default, so a
       // project can pin a config dir while inheriting the executable.
       const base = defaultInstance();
-      const configDir =
-        clean(ref.configDir) ?? base.configDir ?? clean(process.env.CLAUDE_CONFIG_DIR)
-        ?? path.join(os.homedir(), '.claude');
+      const configuredDir = clean(ref.configDir) ?? base.configDir ?? clean(process.env.CLAUDE_CONFIG_DIR);
+      const configDir = configuredDir ?? path.join(os.homedir(), '.claude');
       return {
         kind: ref.kind,
         wire: 'anthropic-native',
         ...basis('priced'),
         label: `Claude Code · ${configDir}${ref.ownLogin ? ' (its own login pays)' : ''}`,
         configDir,
+        useDefaultConfig: configuredDir === undefined,
         executable: clean(ref.executable) ?? base.executable,
         ownLogin: ref.ownLogin,
       };
@@ -443,7 +446,8 @@ const SERVER_ONLY_VARS = [
 export function providerEnv(p: ResolvedProvider, gatewayUrl?: string): AgentEnv {
   const env: Record<string, string | undefined> = { ...process.env };
   for (const v of SERVER_ONLY_VARS) delete env[v];
-  env.CLAUDE_CONFIG_DIR = p.configDir;
+  if (p.kind === 'claude-code' && p.useDefaultConfig) delete env.CLAUDE_CONFIG_DIR;
+  else env.CLAUDE_CONFIG_DIR = p.configDir;
 
   if (p.wire === 'anthropic-native') {
     if (p.kind === 'claude-code') {

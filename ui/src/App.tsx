@@ -234,18 +234,24 @@ export default function App() {
       setSettingsOpen(true);
       return;
     }
-    setSettingsOpen(false);
-
     // A provider is a property of the project, not of the settings overlay, so
     // it goes to its own endpoint. `undefined` means the pin was not touched;
     // `null` clears it back to the server default.
     if (project && v.provider !== undefined) {
-      await api.updateProject(project.id, { provider: v.provider }).catch(() => {});
+      try {
+        await api.updateProject(project.id, { provider: v.provider });
+      } catch (err) {
+        setSettingsError(`Model settings were saved, but the provider change failed: ${err instanceof Error ? err.message : String(err)}`);
+        setSettingsOpen(true);
+        return;
+      }
       // The fleet poll carries billingMode and the provider itself, and both
       // just changed — refresh rather than wait up to three seconds to stop
       // showing the old payer.
       refresh();
     }
+    window.dispatchEvent(new Event('foreman-settings-saved'));
+    setSettingsOpen(false);
   };
 
   // The finder. One query, owned here so the box is the same on both screens

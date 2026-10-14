@@ -542,6 +542,8 @@ export interface ChatMeta {
   projectId: string;
   /** Claude Code session to resume; absent until the first turn completes. */
   sessionId?: string;
+  /** Session ownership: sessions cannot be resumed from another config profile. */
+  providerKey?: string;
   /** Everything this conversation has cost, for the whole of its life. */
   costUsd: number;
   createdAt: number;

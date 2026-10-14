@@ -135,6 +135,30 @@ test('a gateway wire with no gateway running refuses to build an env', async () 
 // The native wire keeps its existing behaviour
 // ---------------------------------------------------------------------------
 
+test('the default Claude login does not acquire an explicit config profile', async () => {
+  await withEnv({ FOREMAN_CLAUDE_CONFIG_DIR: undefined, CLAUDE_CONFIG_DIR: undefined }, async () => {
+    for (const ownLogin of [false, true]) {
+      const p = await resolveProvider({ kind: 'claude-code', ownLogin }, ROOT);
+      assert.equal(p.configDir, path.join(os.homedir(), '.claude'));
+      assert.equal(Object.hasOwn(providerEnv(p).env!, 'CLAUDE_CONFIG_DIR'), false,
+        'setting even the default directory can change the macOS Keychain lookup');
+    }
+  });
+});
+
+test('explicit Claude profiles survive resolution, including an explicit default directory', async () => {
+  const dir = path.join(os.homedir(), '.claude');
+  for (const source of ['project', 'server', 'environment']) {
+    await withEnv({
+      FOREMAN_CLAUDE_CONFIG_DIR: source === 'server' ? dir : undefined,
+      CLAUDE_CONFIG_DIR: source === 'environment' ? dir : undefined,
+    }, async () => {
+      const p = await resolveProvider({ kind: 'claude-code', configDir: source === 'project' ? dir : undefined }, ROOT);
+      assert.equal(providerEnv(p).env?.CLAUDE_CONFIG_DIR, dir, source);
+    });
+  }
+});
+
 test('claude-code inherits ambient credentials, and never sees a gateway', async () => {
   const p = await resolveProvider({ kind: 'claude-code', configDir: '/tmp/cc' }, ROOT);
   await withEnv(AMBIENT, async () => {

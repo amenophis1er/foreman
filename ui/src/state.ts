@@ -1295,6 +1295,12 @@ export function useChat(projectId: string | null): ChatView & {
   dismissProposal: () => void;
 } {
   const [state, dispatch] = useReducer(chatReducer, emptyChat);
+  const [settingsRevision, setSettingsRevision] = useState(0);
+  useEffect(() => {
+    const refresh = () => setSettingsRevision(n => n + 1);
+    window.addEventListener('foreman-settings-saved', refresh);
+    return () => window.removeEventListener('foreman-settings-saved', refresh);
+  }, []);
   const buffer = useRef<WireEvent[] | null>(null);
 
   const load = useCallback(async (id: string) => {
@@ -1343,7 +1349,7 @@ export function useChat(projectId: string | null): ChatView & {
     })();
 
     return () => { cancelled = true; unsub(); };
-  }, [projectId, load]);
+  }, [projectId, load, settingsRevision]);
 
   const send = useCallback(async (text: string): Promise<string | null> => {
     if (!projectId) return 'no project';

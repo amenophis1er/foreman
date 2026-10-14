@@ -124,6 +124,15 @@ The director and the workers can run on different providers; a mission on
 Sonnet with workers on a local model is one click in the composer, and the
 planner recommends pairings with a reason.
 
+Settings → Provider chooses the project's default connection. Settings →
+Models can override that connection for a role; the model and its provider
+are saved together, including for the planner and fleet planner. Changing
+provider kind resets the project's role selections to use the new provider.
+The chat footer shows the model and provider that will actually answer.
+Switching profiles preserves conversation text while starting a session in
+the selected profile. The Global provider panel is a read-only inventory of
+detected installations, not a list of connections to remove or sign out of.
+
 **Cost is never invented.** A run is `priced` only when the endpoint that
 sends the bill also published the rate, or when Anthropic reported the cost
 itself. A local model is `free`. A cloud model with no published price is
