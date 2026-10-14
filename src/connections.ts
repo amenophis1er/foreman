@@ -24,6 +24,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { defaultInstance, discoverInstances } from './instance.js';
+import { ANTHROPIC_MODELS } from './anthropic-models.js';
 import { codexHome } from './codex.js';
 import { discoverOllama, ollamaHost, ollamaProvider } from './ollama.js';
 import { dirHasCredentials } from './preflight.js';
@@ -849,4 +850,28 @@ export function runsHolding(
     .filter((r) => [r.directorConnection, r.workerConnection, r.ownConnection, ...(r.crew ?? []).map((c) => c.connection)]
       .some((pin) => pin?.id === connectionId))
     .map((r) => r.id);
+}
+
+/**
+ * Why this model cannot run on this wire: an id from Foreman's own Anthropic
+ * catalogue — an alias like `fable`, or the claude-* id behind it — chosen
+ * for a role that runs through a gateway. The SDK resolves the alias to a
+ * claude-* id and the upstream has never heard of it, so the mission dies on
+ * the endpoint's own 400 two turns in ("The 'claude-fable-5-1' model is not
+ * supported when using Codex with a ChatGPT account"). Asked at dispatch
+ * instead, with a sentence that says what to pick.
+ *
+ * Only catalogue ids are refused. A bare model the operator typed is passed
+ * through: an OpenAI-compatible endpoint may serve anything, including
+ * models with claude in the name, and guessing otherwise would refuse a
+ * working configuration.
+ */
+export function foreignModelProblem(
+  role: ConnectionRole, model: string | undefined, wire: string, servedBy: string,
+): string | null {
+  if (!model || wire === 'anthropic-native') return null;
+  const anthropic = ANTHROPIC_MODELS.some((m) => m.id === model || m.model === model);
+  if (!anthropic) return null;
+  return `${subject(role)} given '${model}', an Anthropic model, but the role runs on ${servedBy}, `
+    + 'which cannot serve it — pick one of its models in Settings → Models or the composer';
 }

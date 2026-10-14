@@ -108,7 +108,7 @@ import { defaultInstance, discoverInstances, effectiveConfigDir } from './instan
 import {
   chooseConnection, connectionOf, ConnectionRefusedError, createAdded, findConnection, fleetPlannerChoice,
   InvalidConnectionError, listConnections, parseProvider, plannerLevel, projectConnection, providerIdOf, removeAdded,
-  resumeRefusal, roleChoiceOf, roleLevel, runsHolding, settleRoles, updateAdded, type OwnProvider, type SettledRoles,
+  foreignModelProblem, resumeRefusal, roleChoiceOf, roleLevel, runsHolding, settleRoles, updateAdded, type OwnProvider, type SettledRoles,
 } from './connections.js';
 import {
   cachedHealth, endpointModels, forgetHealth, refreshHealth, startHealthLoop, stopHealthLoop,
@@ -461,6 +461,10 @@ async function planningRoute(
   const own = chosen.ref;
   const picked = planningChoice(own, requested, role === 'anthropic' ? role : undefined, models, fallback);
   const resolved = withRoleModel(await resolveProvider(picked.provider, store.root), picked.model);
+  // The same catalogue-model-on-a-gateway refusal dispatch makes, said in the
+  // chat footer before a turn is spent on the upstream's 400.
+  const foreign = foreignModelProblem(who, picked.model, resolved.wire, resolved.label);
+  if (foreign) throw new ConnectionRefusedError(foreign);
   // The connection answering, with its cached health, for the chat footer —
   // only when the planner really runs on it (planningChoice can swap in
   // Claude Code), and only when it is a connection at all: a project on a
@@ -1048,6 +1052,10 @@ async function crewEnvsFor(
       const withModel = withRoleModel(bases.get(key)!, preset.model ?? meta.workerModel);
       const problem = providerProblem(withModel);
       if (problem) throw new Error(`the ${preset.name} reviewer cannot run — ${problem}`);
+      const foreign = foreignModelProblem(
+        { crew: preset.name }, preset.model ?? meta.workerModel, withModel.wire, withModel.label,
+      );
+      if (foreign) throw new ConnectionRefusedError(foreign);
       out[preset.id] = await agentEnvFor(withModel, meta.id, ledgerKey);
       continue;
     }
@@ -2173,6 +2181,15 @@ async function driveRun(
     for (const p of new Set([directorProvider, workerProvider])) {
       const roleProblem = providerProblem(p);
       if (roleProblem) throw new Error(roleProblem);
+    }
+    // An Anthropic catalogue model on a gateway role dies as the upstream's
+    // own 400 two turns in; refused here instead, with what to pick.
+    for (const [role, p, model] of [
+      ['director', directorProvider, meta.directorModel],
+      ['workers', workerProvider, meta.workerModel],
+    ] as const) {
+      const foreign = foreignModelProblem(role, model, p.wire, p.label);
+      if (foreign) throw new ConnectionRefusedError(foreign);
     }
     const key = ledgerKeyFor(meta);
     agentEnv = {
