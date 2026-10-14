@@ -14,7 +14,7 @@
  * finished has to be provable by a test rather than observed in a log.
  */
 import { createHash } from 'node:crypto';
-import type { ModelChoice, ToolPolicy } from './types.js';
+import type { ConnectionPin, ModelChoice, ToolPolicy } from './types.js';
 
 export type CrewKind = 'reviewer' | 'specialist';
 
@@ -24,6 +24,13 @@ export interface CrewPreset {
   kind: CrewKind;
   model?: ModelChoice;
   providerId?: string;
+  /**
+   * The connection `providerId` named, at the revision it had when the run
+   * was dispatched. Only ever on a preset frozen onto a run (RunMeta.crew),
+   * never on one in Settings: a resume refuses when it no longer resolves
+   * (docs/connections.md §5) rather than running the reviewer elsewhere.
+   */
+  connection?: ConnectionPin;
   brief: string;
   toolPolicy?: 'read-only' | 'default';
   requiredForDone: boolean;

@@ -12,10 +12,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import {
-  assembleDevices, connectionIdForRef, connectionOf, createAdded, defaultCodexId, deviceConnections,
-  findConnection, getAdded, InvalidConnectionError, legacyRoleId, listAdded, OLLAMA_LOCAL_ID,
-  parseProvider, removeAdded, updateAdded, type DeviceFacts,
+  assembleDevices, chooseConnection, connectionForRole, connectionIdForRef, connectionOf, ConnectionRefusedError,
+  createAdded, defaultCodexId, deviceConnections, findConnection, fleetPlannerChoice, getAdded, InvalidConnectionError,
+  legacyRoleId, listAdded, OLLAMA_LOCAL_ID, parseProvider, pinOf, plannerLevel, projectConnection, removeAdded,
+  resumeRefusal, roleChoiceOf, roleLevel, settleRoles, updateAdded, type DeviceFacts, type PinnedRun,
 } from './connections.js';
+import { providerOf } from './provider.js';
 import { ollamaProvider } from './ollama.js';
 import type { Connection, ProviderRef } from './types.js';
 
@@ -365,4 +367,258 @@ test('connectionOf: a connection id that no longer resolves is null, never a fal
   assert.equal(connectionOf({ connectionId: 'cn-gone', provider: blob }, []), null, 'not the stale blob');
   // Ollama stopped: the row is absent, so the project cannot quietly run elsewhere.
   assert.equal(connectionOf({ connectionId: OLLAMA_LOCAL_ID }, assembleDevices({ ...FACTS, ollamaHost: null })), null);
+});
+
+// ---------------------------------------------------------------------------
+// Pinning — docs/connections.md §5 rule 1: refuse, never fall back
+// ---------------------------------------------------------------------------
+
+/** Asserts `fn` throws a ConnectionRefusedError with exactly `message`. */
+function refuses(fn: () => unknown, message: string): void {
+  assert.throws(fn, (err: unknown) => {
+    assert.ok(err instanceof ConnectionRefusedError, `expected a ConnectionRefusedError, got ${String(err)}`);
+    assert.equal((err as Error).message, message);
+    return true;
+  });
+}
+
+const OPENROUTER: ProviderRef = { kind: 'openai-compatible', id: 'cn-77777777', baseUrl: 'https://openrouter.ai/api/v1', needsKey: true };
+
+function named(id: string, name: string, ref: ProviderRef, revision = 1): Connection {
+  return { id, name, ref, revision, family: 'added', createdAt: 1 };
+}
+
+test('connectionForRole: a pin that still matches resolves to the live connection', () => {
+  const c = named('cn-77777777', 'OpenRouter', OPENROUTER, 3);
+  const got = connectionForRole('workers', { id: 'cn-77777777', revision: 3, name: 'OpenRouter' }, [c]);
+  assert.deepEqual(got.ref, OPENROUTER);
+  assert.equal(got.connection, c);
+});
+
+test('connectionForRole: an unknown id refuses, naming what the role was pointed at', () => {
+  refuses(
+    () => connectionForRole('workers', { id: 'cn-77777777', revision: 3, name: 'Mac Studio Ollama' }, []),
+    'workers were pointed at Mac Studio Ollama (cn-77777777), which no longer exists',
+  );
+  // A pin recorded without a name still says which id.
+  refuses(
+    () => connectionForRole('director', { id: 'cn-77777777', revision: 3 }, []),
+    'the director was pointed at cn-77777777, which no longer exists',
+  );
+  refuses(
+    () => connectionForRole({ crew: 'Security' }, { id: 'cn-1', revision: 1, name: 'Groq' }, []),
+    'the Security reviewer was pointed at Groq (cn-1), which no longer exists',
+  );
+});
+
+test('connectionForRole: a revision that moved refuses with both numbers and what to do', () => {
+  const c = named('cn-77777777', 'OpenRouter', OPENROUTER, 4);
+  refuses(
+    () => connectionForRole('workers', { id: 'cn-77777777', revision: 3, name: 'OpenRouter' }, [c]),
+    'workers were pointed at OpenRouter (cn-77777777), which was edited since this run started '
+      + '(revision 3, now 4) — start a new mission or point the role back',
+  );
+});
+
+test('connectionForRole: a device row that disappeared refuses with the health-style reason', async () => {
+  await withEnv({ OLLAMA_HOST: undefined }, () => {
+    const none = assembleDevices({ ...FACTS, ollamaHost: null, codexHome: null });
+    refuses(
+      () => connectionForRole('workers', { id: OLLAMA_LOCAL_ID, revision: 0, name: 'Ollama' }, none),
+      'workers were pointed at Ollama (ollama:local), which is not on this machine right now: '
+        + 'Ollama is not running at 127.0.0.1:11434',
+    );
+    refuses(
+      () => connectionForRole('director', { id: 'codex:/Users/x/.codex', revision: 0, name: 'Codex' }, none),
+      'the director was pointed at Codex (codex:/Users/x/.codex), which is not on this machine right now: '
+        + 'there is no Codex login in /Users/x/.codex — run `codex login`',
+    );
+  });
+});
+
+test('connectionForRole: device rows are revision 0 and a present one always matches', () => {
+  const devices = assembleDevices(FACTS);
+  for (const d of devices) {
+    assert.equal(d.revision, 0);
+    assert.deepEqual(connectionForRole('workers', pinOf(d), devices).ref, d.ref);
+  }
+});
+
+test('connectionForRole: an added row edited in the store refuses a resume; a rename does not', async () => {
+  await withRoot(async (root) => {
+    const c = await createAdded(root, { name: 'Box', ref: { kind: 'openai-compatible', baseUrl: 'http://10.0.0.5:11434' } });
+    const pin = pinOf(c);
+    await updateAdded(root, c.id, { name: 'Mac Studio' });
+    assert.ok(connectionForRole('workers', pin, await listAdded(root)), 'a rename changes nothing a run depends on');
+    await updateAdded(root, c.id, { ref: { kind: 'openai-compatible', baseUrl: 'http://10.0.0.6:11434' } });
+    const after = await listAdded(root);
+    refuses(
+      () => connectionForRole('workers', pin, after),
+      `workers were pointed at Box (${c.id}), which was edited since this run started (revision 1, now 2) — start a new mission or point the role back`,
+    );
+    await removeAdded(root, c.id);
+    assert.throws(() => connectionForRole('workers', pin, []), ConnectionRefusedError);
+  });
+});
+
+test('projectConnection: a project with no connection id reads its record exactly as providerOf', () => {
+  const blob: ProviderRef = { kind: 'openai-compatible', id: 'pr-1', baseUrl: 'https://x.ai' };
+  assert.deepEqual(projectConnection({ provider: blob }, []), { ref: blob });
+  assert.deepEqual(projectConnection({}, []), { ref: providerOf({}) });
+});
+
+test('projectConnection: a named connection is pinned; a gone one refuses, never the blob beside it', () => {
+  const c = named('cn-77777777', 'OpenRouter', OPENROUTER, 2);
+  const blob: ProviderRef = { kind: 'openai-compatible', id: 'pr-1', baseUrl: 'https://x.ai' };
+  assert.deepEqual(
+    projectConnection({ connectionId: 'cn-77777777', provider: blob }, [c]),
+    { ref: OPENROUTER, pin: { id: 'cn-77777777', revision: 2, name: 'OpenRouter' } },
+  );
+  refuses(
+    () => projectConnection({ connectionId: 'cn-77777777', provider: blob }, []),
+    'this project was pointed at cn-77777777, which no longer exists',
+  );
+});
+
+test('chooseConnection: an explicit id must resolve; a legacy id equal to the own provider is the own provider', () => {
+  const c = named('cn-77777777', 'OpenRouter', OPENROUTER, 2);
+  const blob: ProviderRef = { kind: 'openai-compatible', id: 'pr-1', baseUrl: 'https://x.ai' };
+  const own = { ref: blob };
+  assert.deepEqual(chooseConnection('director', { connectionId: 'cn-77777777' }, own, [c]).pin, pinOf(c));
+  refuses(() => chooseConnection('director', { connectionId: 'cn-gone' }, own, [c]),
+    'the director was pointed at cn-gone, which no longer exists');
+  // The project's own endpoint, picked by its provider id: as it always was.
+  assert.equal(chooseConnection('workers', { providerId: 'pr-1' }, own, []), own);
+  // No role choice at all: the run's own provider.
+  assert.equal(chooseConnection('workers', {}, own, []), own);
+});
+
+test('chooseConnection: magic legacy ids pin the device row they always meant, or refuse when it is gone', async () => {
+  await withEnv({ CODEX_HOME: '/Users/x/.codex', OLLAMA_HOST: undefined }, () => {
+    const own = { ref: providerOf({}) };
+    const devices = assembleDevices(FACTS);
+    const ollama = chooseConnection('workers', { providerId: 'ollama-local' }, own, devices);
+    assert.deepEqual(ollama.pin, { id: OLLAMA_LOCAL_ID, revision: 0, name: 'Ollama' });
+    assert.deepEqual(ollama.ref, ollamaProvider(undefined, FACTS.ollamaHost!));
+    const codex = chooseConnection('director', { providerId: 'codex-local' }, own, devices);
+    assert.deepEqual(codex.pin, { id: 'codex:/Users/x/.codex', revision: 0, name: 'Codex' });
+    refuses(
+      () => chooseConnection('workers', { providerId: 'ollama-local' }, own, assembleDevices({ ...FACTS, ollamaHost: null })),
+      'workers were pointed at Ollama (ollama:local), which is not on this machine right now: Ollama is not running at 127.0.0.1:11434',
+    );
+  });
+});
+
+test('chooseConnection: a stale pr- id refuses — it no longer degrades to the run\'s own provider', () => {
+  const own = { ref: providerOf({}) };
+  refuses(() => chooseConnection('workers', { providerId: 'pr-deadbeef' }, own, assembleDevices(FACTS)),
+    'workers were pointed at pr-deadbeef, which no longer exists');
+});
+
+function pinnedRun(over: Partial<PinnedRun> = {}): PinnedRun {
+  return { pinsConnections: true, provider: providerOf({}), ...over };
+}
+
+test('settleRoles: a new dispatch pins each role; a legacy-blob role stays on the frozen provider, unpinned', async () => {
+  await withEnv({ OLLAMA_HOST: undefined }, () => {
+    const blob: ProviderRef = { kind: 'openai-compatible', id: 'pr-1', baseUrl: 'https://x.ai' };
+    const meta = pinnedRun({ provider: blob, workerProviderId: 'ollama-local' });
+    const roles = settleRoles(meta, assembleDevices(FACTS));
+    assert.deepEqual(roles.director, blob);
+    assert.equal(meta.directorConnection, undefined);
+    assert.deepEqual(meta.workerConnection, { id: OLLAMA_LOCAL_ID, revision: 0, name: 'Ollama' });
+    assert.deepEqual(roles.worker, ollamaProvider(undefined, FACTS.ollamaHost!));
+  });
+});
+
+test('settleRoles: roles inheriting a project connection pin it; a resume after an edit refuses', () => {
+  const c = named('cn-77777777', 'OpenRouter', OPENROUTER, 1);
+  const meta = pinnedRun({ provider: OPENROUTER, ownConnection: pinOf(c) });
+  settleRoles(meta, [c]);
+  assert.deepEqual(meta.directorConnection, pinOf(c));
+  assert.deepEqual(meta.workerConnection, pinOf(c));
+  const edited = { ...c, ref: { ...OPENROUTER, baseUrl: 'https://elsewhere.ai/v1' }, revision: 2 };
+  refuses(() => settleRoles(meta, [edited]),
+    'the director was pointed at OpenRouter (cn-77777777), which was edited since this run started (revision 1, now 2) — start a new mission or point the role back');
+  // The record is not touched by a refusal.
+  assert.deepEqual(meta.directorConnection, pinOf(c));
+});
+
+test('settleRoles: crew presets that name a provider are pinned and checked like roles', () => {
+  const c = named('cn-77777777', 'OpenRouter', OPENROUTER, 1);
+  const meta = pinnedRun({
+    crew: [
+      { id: 'rev', name: 'Reviewer', providerId: 'cn-77777777' },
+      { id: 'plain', name: 'Plain' },
+    ],
+  });
+  const roles = settleRoles(meta, [c]);
+  assert.deepEqual(meta.crew?.[0].connection, pinOf(c));
+  assert.deepEqual(roles.crew.get('rev'), OPENROUTER);
+  assert.equal(roles.crew.has('plain'), false, 'a preset with no provider runs on the worker env, as before');
+  refuses(() => settleRoles(meta, []), 'the Reviewer reviewer was pointed at OpenRouter (cn-77777777), which no longer exists');
+});
+
+test('resumeRefusal: a run recorded before pinning is never refused — old runs resume as they did', () => {
+  // Every id here would refuse a pinned run; an old record has none of them pinned.
+  const old = { directorProviderId: 'pr-gone', workerProviderId: 'ollama-local', provider: OPENROUTER } as PinnedRun;
+  assert.equal(resumeRefusal(old, []), null);
+  // Even pins written by hand do not retrofit pinning onto a record without the marker.
+  assert.equal(resumeRefusal({ ...old, workerConnection: { id: 'cn-gone', revision: 1 } }, []), null);
+});
+
+test('resumeRefusal: a pinned run refuses on the first role that moved, and skips a role being re-chosen', async () => {
+  await withEnv({ OLLAMA_HOST: undefined }, () => {
+    const c = named('cn-77777777', 'OpenRouter', OPENROUTER, 2);
+    const meta = pinnedRun({
+      directorConnection: { id: 'cn-77777777', revision: 1, name: 'OpenRouter' },
+      workerConnection: { id: OLLAMA_LOCAL_ID, revision: 0, name: 'Ollama' },
+    });
+    const down = [c, ...assembleDevices({ ...FACTS, ollamaHost: null })];
+    assert.equal(resumeRefusal(meta, down),
+      'the director was pointed at OpenRouter (cn-77777777), which was edited since this run started (revision 1, now 2) — start a new mission or point the role back');
+    assert.equal(resumeRefusal(meta, down, { director: true }),
+      'workers were pointed at Ollama (ollama:local), which is not on this machine right now: Ollama is not running at 127.0.0.1:11434');
+    assert.equal(resumeRefusal(meta, down, { director: true, worker: true }), null);
+    assert.equal(resumeRefusal({ ...meta, directorConnection: pinOf(c) }, [c, ...assembleDevices(FACTS)]), null);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Settings — stored legacy keys read exactly as before
+// ---------------------------------------------------------------------------
+
+test('settings: with only legacy keys stored, role choices are exactly what the old reads produced', () => {
+  const cases: Array<[Record<string, unknown>, Record<string, unknown>]> = [
+    [{}, {}],
+    [{ directorProviderId: 'codex-local' }, { directorProviderId: 'ollama-local' }],
+    [{}, { directorProviderId: 'ollama-local', workerProviderId: ' pr-1 ' }],
+    [{ directorProviderId: '' }, { directorProviderId: 'ollama-local' }],
+    [{ workerProviderId: null }, { workerProviderId: 'codex-local' }],
+  ];
+  const s = (v: unknown) => typeof v === 'string' && v.trim() ? v.trim() : undefined;
+  for (const [p, g] of cases) {
+    for (const role of ['director', 'worker'] as const) {
+      const old = s(p[`${role}ProviderId`] ?? g[`${role}ProviderId`]);
+      assert.deepEqual(roleChoiceOf(role, roleLevel(role, p, g)), { [`${role}ProviderId`]: old }, JSON.stringify([role, p, g]));
+    }
+    const oldPlanner = s('plannerModel' in p ? p.plannerProviderId : g.plannerProviderId);
+    assert.deepEqual(roleChoiceOf('planner', plannerLevel(p, g)), { plannerProviderId: oldPlanner });
+  }
+  for (const g of [{}, { plannerProviderId: 'codex-local' }, { fleetPlannerModel: 'x', fleetPlannerProviderId: 'ollama-local', plannerProviderId: 'codex-local' }]) {
+    const old = s((g as Record<string, unknown>).fleetPlannerModel ? (g as Record<string, unknown>).fleetPlannerProviderId : (g as Record<string, unknown>).plannerProviderId);
+    assert.deepEqual(fleetPlannerChoice(g), { providerId: old });
+  }
+});
+
+test('settings: a connection key wins at its level, and a project overlay still beats the global', () => {
+  assert.deepEqual(roleChoiceOf('director', roleLevel('director', {}, { directorConnectionId: 'cn-1', directorProviderId: 'ollama-local' })),
+    { directorConnectionId: 'cn-1' });
+  // The project said something about the role (by the legacy key); the global connection does not reach past it.
+  assert.deepEqual(roleChoiceOf('worker', roleLevel('worker', { workerProviderId: 'codex-local' }, { workerConnectionId: 'cn-1' })),
+    { workerProviderId: 'codex-local' });
+  assert.deepEqual(roleChoiceOf('planner', plannerLevel({ plannerConnectionId: 'ollama:local' }, { plannerProviderId: 'codex-local' })),
+    { plannerConnectionId: 'ollama:local' });
+  assert.deepEqual(fleetPlannerChoice({ fleetPlannerModel: 'x', fleetPlannerConnectionId: 'cn-2', plannerConnectionId: 'cn-1' }), { connectionId: 'cn-2' });
+  assert.deepEqual(fleetPlannerChoice({ plannerConnectionId: 'cn-1' }), { connectionId: 'cn-1' });
 });

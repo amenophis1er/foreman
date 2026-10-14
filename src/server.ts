@@ -82,7 +82,7 @@ import { attachmentPathsIn, copyAttachments, saveAttachments } from './attachmen
 import { cloneRepo, looksLikeRepoUrl, parseRepoUrl } from './clone.js';
 import { readMemory } from './memory.js';
 import { budgetAnchor, modelRecords, projectRecord, recordLine } from './track-record.js';
-import { reconcileRole } from './role-provider.js';
+import { reconcileRole, type Reconciled } from './role-provider.js';
 import { planningChoice, planningError, planningHistory } from './planning-provider.js';
 import { detectBrowser, installChromium } from './browser.js';
 import { frozenDeck, frozenMissionDoc, parkMissionDoc, restoreMissionDoc, snapshotRun } from './snapshot.js';
@@ -106,8 +106,9 @@ import {
 import { preflight, reportPreflight } from './preflight.js';
 import { defaultInstance, discoverInstances, effectiveConfigDir } from './instance.js';
 import {
-  createAdded, findConnection, InvalidConnectionError, listConnections, parseProvider, providerIdOf,
-  removeAdded, updateAdded,
+  chooseConnection, connectionOf, ConnectionRefusedError, createAdded, findConnection, fleetPlannerChoice,
+  InvalidConnectionError, listConnections, parseProvider, plannerLevel, projectConnection, providerIdOf, removeAdded,
+  resumeRefusal, roleChoiceOf, roleLevel, settleRoles, updateAdded, type OwnProvider, type SettledRoles,
 } from './connections.js';
 import {
   cachedHealth, endpointModels, forgetHealth, refreshHealth, startHealthLoop, stopHealthLoop,
@@ -153,7 +154,11 @@ const MODELS = ANTHROPIC_MODELS;
  * worth surfacing before a mission starts rather than after it fails.
  */
 async function projectBilling(p: Project, serverMode: AuthMode): Promise<BillingMode> {
-  const resolved = await resolveProvider(providerOf(p), store.root);
+  const ref = await projectRef(p);
+  // A default connection that no longer resolves runs nothing: a dispatch is
+  // refused, so nothing is billed either.
+  if (!ref) return 'none';
+  const resolved = await resolveProvider(ref, store.root);
   // A gateway provider bills its own upstream, never the server's Anthropic
   // credential — reporting the server's mode there would name the wrong payer.
   if (resolved.wire !== 'anthropic-native') {
@@ -165,6 +170,18 @@ async function projectBilling(p: Project, serverMode: AuthMode): Promise<Billing
   if (resolved.kind === 'anthropic-api') return resolved.apiKey ? 'api-key' : 'none';
   if (!resolved.ownLogin) return serverMode;
   return (await dirHasCredentials(resolved.configDir)) ? 'subscription' : 'none';
+}
+
+/**
+ * A project's default provider, for what is shown about it — billing, key
+ * state, its own endpoint's models. connectionOf(): the connection's ref when
+ * the project names one, the legacy record read as before when it does not,
+ * and null when the named connection no longer resolves. The connection list
+ * is only gathered for a project that names one.
+ */
+async function projectRef(p: Project): Promise<ProviderRef | null> {
+  if (!p.connectionId) return providerOf(p);
+  return connectionOf(p, await listConnections(store.root).catch(() => []));
 }
 
 /**
@@ -255,7 +272,7 @@ async function availableModels(project: Project | null): Promise<{
   // earlier reads keep warm: a picker used to race a live probe against the
   // modal opening, and a slow endpoint made the list flap. Only a cold or
   // stale cache waits on the endpoint (connection-health.ts).
-  const pinned = project ? providerOf(project) : null;
+  const pinned = project ? await projectRef(project) : null;
   if (pinned?.kind === 'openai-compatible') {
     const resolved = await resolveProvider(pinned, store.root);
     const found = await endpointModels(pinned, resolved);
@@ -325,12 +342,13 @@ async function availableModels(project: Project | null): Promise<{
 }
 
 /**
- * The provider serving one role.
+ * The provider serving one role of a run recorded BEFORE connection pinning.
  *
- * A model carries the provider that serves it, so a run can put its director
- * on one and its workers on another. An id that no longer resolves falls back
- * to the run's own provider rather than failing: a provider removed between
- * dispatch and resume should degrade to the project's, not strand the run.
+ * Kept exactly as it was for those runs, fallback included: an id that no
+ * longer resolves degrades to the run's own provider. A run dispatched under
+ * pinning (`meta.pinsConnections`) never comes here — settleRoles() in
+ * connections.ts resolves its roles and refuses instead of falling back
+ * (docs/connections.md §5).
  */
 function providerForRole(meta: RunMeta, roleProviderId?: string): ProviderRef {
   const own = providerOf(meta);
@@ -345,16 +363,42 @@ function providerForRole(meta: RunMeta, roleProviderId?: string): ProviderRef {
 
 const str = (v: unknown): string | undefined => typeof v === 'string' && v.trim() ? v.trim() : undefined;
 
-/** Resolve once for both the chat footer and dispatch, so they cannot disagree. */
-async function planningRoute(project: Project | null, requested?: string, role?: string, fallback = DEFAULT_PLANNER_MODEL) {
+/**
+ * The planner's provider and model, resolved once for both the chat footer
+ * and dispatch, so they cannot disagree.
+ *
+ * `choice` is the planner's role setting: a connection id (the new key) or a
+ * legacy provider id. Either must resolve — a planner pointed at a connection
+ * that is gone, or at Ollama while it is down, is refused with the sentence
+ * that says so (a ConnectionRefusedError, which the chat turn shows in its
+ * footer), never quietly answered by the project's own provider instead.
+ */
+async function planningRoute(
+  project: Project | null, requested?: string, choice: { connectionId?: string; providerId?: string } = {},
+  fallback = DEFAULT_PLANNER_MODEL, who: 'planner' | 'fleet planner' = 'planner',
+) {
   const { models } = await availableModels(project);
+  const connections = await listConnections(store.root);
+  let role = choice.connectionId ? undefined : choice.providerId;
   // Older settings saved only the model. Recover its provider unless the
   // project explicitly chose a default connection that should take priority.
-  role ??= !project?.provider ? models.find(m => m.id === requested)?.providerId : undefined;
-  const own = role === 'ollama-local' ? ollamaProvider() : providerOf(project ?? {});
-  const choice = planningChoice(own, requested, role, models, fallback);
-  const resolved = withRoleModel(await resolveProvider(choice.provider, store.root), choice.model);
-  return { ...choice, resolved, models };
+  if (!choice.connectionId) {
+    role ??= !project?.provider && !project?.connectionId ? models.find(m => m.id === requested)?.providerId : undefined;
+  }
+  // The project's default is only asked for when the planner falls to it, so a
+  // planner pointed at a connection of its own is not refused over the
+  // project's. `anthropic` is not a connection: it asks planningChoice for
+  // Claude Code beside a project whose own provider is something else, as it
+  // always did.
+  const projectOwn = () => projectConnection(project ?? {}, connections);
+  const own = choice.connectionId
+    ? chooseConnection(who, { connectionId: choice.connectionId }, { ref: providerOf({}) }, connections).ref
+    : role === 'anthropic'
+      ? projectOwn().ref
+      : chooseConnection(who, { providerId: role }, projectOwn(), connections).ref;
+  const picked = planningChoice(own, requested, role === 'anthropic' ? role : undefined, models, fallback);
+  const resolved = withRoleModel(await resolveProvider(picked.provider, store.root), picked.model);
+  return { ...picked, resolved, models };
 }
 
 /**
@@ -383,8 +427,8 @@ function takesStoredKey(c: Connection): boolean {
 
 /** Whether a project's provider has a key on file. Never the key itself. */
 async function providerHasKeyOf(p: Project): Promise<boolean> {
-  const ref = providerOf(p);
-  return 'id' in ref && ref.id ? hasSecret(store.root, ref.id) : false;
+  const ref = await projectRef(p);
+  return ref && 'id' in ref && ref.id ? hasSecret(store.root, ref.id) : false;
 }
 
 /** Is this endpoint on this machine? Decides "free" from "somebody's meter". */
@@ -839,8 +883,10 @@ async function agentEnvFor(
  * are dropped by design. Whether money is real is the provider's answer, not
  * the role's.
  */
-async function crewBasesFor(meta: RunMeta): Promise<Record<string, { basis: CostBasis; native: boolean }> | undefined> {
-  const wanted = (meta.crew ?? []).filter((p) => p.providerId);
+async function crewBasesFor(
+  meta: RunMeta, pinned?: Map<string, ProviderRef>,
+): Promise<Record<string, { basis: CostBasis; native: boolean }> | undefined> {
+  const wanted = pinned ? (meta.crew ?? []).filter((p) => pinned.has(p.id)) : (meta.crew ?? []).filter((p) => p.providerId);
   if (!wanted.length) return undefined;
   const out: Record<string, { basis: CostBasis; native: boolean }> = {};
   // The PROVIDER is cached by id — resolving one reads a key off disk — but the
@@ -852,6 +898,17 @@ async function crewBasesFor(meta: RunMeta): Promise<Record<string, { basis: Cost
   const providers = new Map<string, Awaited<ReturnType<typeof resolveProvider>> | null>();
   for (const preset of wanted) {
     const id = preset.providerId as string;
+    if (pinned) {
+      // A pinned run's reviewer runs where it was pointed or not at all:
+      // crewEnvsFor has already refused the run if this does not resolve.
+      const resolved = await resolveProvider(pinned.get(preset.id)!, store.root);
+      const model = preset.model ?? meta.workerModel;
+      out[preset.id] = {
+        basis: (await roleCost(withRoleModel(resolved, model), model)).basis,
+        native: resolved.wire === 'anthropic-native',
+      };
+      continue;
+    }
     if (!providers.has(id)) {
       const ref = providerForRole(meta, id);
       const resolved = 'id' in ref && ref.id === id
@@ -873,15 +930,28 @@ async function crewBasesFor(meta: RunMeta): Promise<Record<string, { basis: Cost
 }
 
 async function crewEnvsFor(
-  meta: RunMeta, ledgerKey: string,
+  meta: RunMeta, ledgerKey: string, pinned?: Map<string, ProviderRef>,
 ): Promise<Record<string, ReturnType<typeof providerEnv>> | undefined> {
-  const wanted = (meta.crew ?? []).filter((p) => p.providerId);
+  const wanted = pinned ? (meta.crew ?? []).filter((p) => pinned.has(p.id)) : (meta.crew ?? []).filter((p) => p.providerId);
   if (!wanted.length) return undefined;
   // One resolution per distinct provider, not per preset: two reviewers on the
   // same endpoint are one credential and one gateway.
   const bases = new Map<string, ResolvedProvider | null>();
   const out: Record<string, ReturnType<typeof providerEnv>> = {};
   for (const preset of wanted) {
+    if (pinned) {
+      // A run dispatched under connection pinning does not degrade a reviewer
+      // to the worker's provider — that is a silent change of who reviews and
+      // who pays (docs/connections.md §5). It is asked here, before the run
+      // starts, so the refusal never strands a mission at its review step.
+      const key = preset.connection?.id ?? `own:${preset.id}`;
+      if (!bases.has(key)) bases.set(key, await resolveProvider(pinned.get(preset.id)!, store.root));
+      const withModel = withRoleModel(bases.get(key)!, preset.model ?? meta.workerModel);
+      const problem = providerProblem(withModel);
+      if (problem) throw new Error(`the ${preset.name} reviewer cannot run — ${problem}`);
+      out[preset.id] = await agentEnvFor(withModel, meta.id, ledgerKey);
+      continue;
+    }
     const id = preset.providerId as string;
     if (!bases.has(id)) {
       const ref = providerForRole(meta, id);
@@ -1445,7 +1515,7 @@ async function driveFleetTurn(text: string, via: 'telegram' | 'http'): Promise<{
   emit('chat_message', { text, via });
   const stopBusy = via === 'telegram' ? notifyHub.busy() : () => {};
   try {
-    const { resolved, model, models, provider } = await planningRoute(null, requestedModel, str(g.fleetPlannerModel ? g.fleetPlannerProviderId : g.plannerProviderId), DEFAULT_FLEET_MODEL);
+    const { resolved, model, models, provider } = await planningRoute(null, requestedModel, fleetPlannerChoice(g), DEFAULT_FLEET_MODEL, 'fleet planner');
     emit('chat_turn', { state: 'thinking', model, provider: resolved.label, costBasis: resolved.costBasis });
     const problem = providerProblem(resolved) ?? await signedInProblem(resolved);
     if (problem) {
@@ -1476,6 +1546,13 @@ async function driveFleetTurn(text: string, via: 'telegram' | 'http'): Promise<{
     }
     return { text: result.said, costUsd: result.costUsd, handedOff: result.handedOff, error: result.error };
   } catch (err) {
+    // A planner pointed at a connection that does not resolve is refused in
+    // the footer like any other provider problem; it is not a Foreman bug.
+    if (err instanceof ConnectionRefusedError) {
+      const error = `connection refused — ${err.message}`;
+      emit('chat_error', { error });
+      return { text: '', costUsd: 0, error };
+    }
     console.error('fleet planning turn failed:', err);
     emit('chat_error', { error: String(err) });
     return { text: '', costUsd: 0, error: String(err) };
@@ -1711,7 +1788,9 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
   const stopBusy = via === 'telegram' ? notifyHub.busy() : () => {};
   try {
     const settings = await effectiveSettings(project.id);
-    const { resolved, model, models, provider } = await planningRoute(project, settings.plannerModel, settings.plannerProviderId);
+    const { resolved, model, models, provider } = await planningRoute(project, settings.plannerModel, {
+      connectionId: settings.plannerConnectionId, providerId: settings.plannerProviderId,
+    });
     // Who is answering, said on every turn. A planning conversation had no
     // visible model or provider at all — the human was talking to "foreman"
     // and could not tell whether that meant Sonnet on their subscription or a
@@ -1771,6 +1850,13 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
       else if (!asked && said) void notifyHub.say(`<b>${escTg(project.name)}</b>\n${escTg(said.slice(0, 3500))}`);
     }
   } catch (err) {
+    // A planner pointed at a connection that does not resolve is refused in
+    // the footer like any other provider problem — see planningRoute.
+    if (err instanceof ConnectionRefusedError) {
+      emit('chat_error', { error: `connection refused — ${err.message}` });
+      if (via === 'telegram') void notifyHub.say(`<b>${escTg(project.name)}</b> · ${escTg(err.message)}`);
+      return;
+    }
     // runPlanningTurn does not throw; anything here is a Foreman bug or a
     // storage failure, and must not take the server down with it.
     console.error(`planning turn failed for project ${project.id}:`, err);
@@ -1919,8 +2005,19 @@ async function driveRun(
     const known = models.map((m) => ({ id: m.id, providerId: m.providerId }));
     if (!meta.directorModel) meta.directorModel = planningChoice(providerOf(meta), undefined, undefined, known, 'opus').model;
     if (!meta.workerModel) meta.workerModel = planningChoice(providerOf(meta), undefined, undefined, known, 'sonnet').model;
-    const director = reconcileRole('director', meta.directorModel, meta.directorProviderId, known);
-    const worker = reconcileRole('workers', meta.workerModel, meta.workerProviderId, known);
+    // A role a pinned run already holds a connection for is settled: the
+    // connection is the authority, and this list — still keyed by the legacy
+    // provider ids — must not move it somewhere else. Only a role being chosen
+    // now (a new dispatch, a role "Resume on…" re-picked, one that runs on a
+    // legacy project blob) is checked, exactly as before.
+    const settledDirector = meta.pinsConnections && meta.directorConnection;
+    const settledWorker = meta.pinsConnections && meta.workerConnection;
+    const director: Reconciled = settledDirector
+      ? { providerId: meta.directorProviderId }
+      : reconcileRole('director', meta.directorModel, meta.directorProviderId, known);
+    const worker: Reconciled = settledWorker
+      ? { providerId: meta.workerProviderId }
+      : reconcileRole('workers', meta.workerModel, meta.workerProviderId, known);
     const notes = [director.note, worker.note].filter((n): n is string => Boolean(n));
     if (notes.length) {
       meta.directorProviderId = director.providerId;
@@ -1938,15 +2035,36 @@ async function driveRun(
   let roleBases: { director: CostBasis; worker: CostBasis; crew?: Record<string, { basis: CostBasis; native: boolean }> } | undefined;
   let gatewayRoles: { director: boolean; worker: boolean; crew?: boolean } = { director: false, worker: false };
   try {
+    // A run dispatched under connection pinning settles every role against
+    // the connections as they stand now: a new role is pinned, a pinned one
+    // must still exist at the revision it was pinned at. Anything else is a
+    // refusal with the reason — never the run's own provider in its place
+    // (docs/connections.md §5). A run recorded before pinning skips this and
+    // resolves exactly as it always did, through providerForRole.
+    let settled: SettledRoles | null = null;
+    if (meta.pinsConnections) {
+      settled = settleRoles(meta, await listConnections(store.root));
+      await store.writeMeta(meta).catch(() => {});
+    }
     // Resolved per role. Where both roles share a provider this resolves once
     // and starts one gateway; where they differ, the supervisor already runs a
     // process per provider.
-    const directorBase = meta.directorProviderId
-      ? await resolveProvider(providerForRole(meta, meta.directorProviderId), store.root)
-      : resolved;
-    const workerBase = meta.workerProviderId === meta.directorProviderId
-      ? directorBase
-      : await resolveProvider(providerForRole(meta, meta.workerProviderId), store.root);
+    let directorBase: ResolvedProvider;
+    let workerBase: ResolvedProvider;
+    if (settled) {
+      const pinned = settled;
+      directorBase = meta.directorConnection ? await resolveProvider(pinned.director, store.root) : resolved;
+      workerBase = meta.workerConnection?.id === meta.directorConnection?.id
+        ? directorBase
+        : meta.workerConnection ? await resolveProvider(pinned.worker, store.root) : resolved;
+    } else {
+      directorBase = meta.directorProviderId
+        ? await resolveProvider(providerForRole(meta, meta.directorProviderId), store.root)
+        : resolved;
+      workerBase = meta.workerProviderId === meta.directorProviderId
+        ? directorBase
+        : await resolveProvider(providerForRole(meta, meta.workerProviderId), store.root);
+    }
     // Each role's provider carries the model that role will run, so the
     // SDK's aliases (haiku/sonnet/opus) resolve to something its gateway
     // actually serves. Without this, the one call that still used an alias
@@ -1966,7 +2084,7 @@ async function driveRun(
       worker: directorProvider === workerProvider
         ? await agentEnvFor(directorProvider, meta.id, key)
         : await agentEnvFor(workerProvider, meta.id, key),
-      crew: await crewEnvsFor(meta, key),
+      crew: await crewEnvsFor(meta, key, settled?.crew),
     };
     // Only roles that actually go through a gateway are counted there; a
     // native role's tokens arrive on the SDK's own result message, and adding
@@ -1974,7 +2092,7 @@ async function driveRun(
     // Resolved once: this reads every crew preset's provider off disk, and
     // both the ledger-polling question and the run's per-preset bases are
     // asked of the same answer.
-    const crewBases = await crewBasesFor(meta);
+    const crewBases = await crewBasesFor(meta, settled?.crew);
     gatewayRoles = {
       // A crew preset on a gateway sends its tokens to the same ledger, so
       // polling has to run even when both ordinary roles are native.
@@ -1993,7 +2111,11 @@ async function driveRun(
     meta.status = 'error';
     meta.endedAt = Date.now();
     await store.writeMeta(meta).catch(() => {});
-    emit('run_error', { error: String(err instanceof Error ? err.message : err) });
+    emit('run_error', {
+      error: err instanceof ConnectionRefusedError
+        ? `connection refused — ${err.message}`
+        : String(err instanceof Error ? err.message : err),
+    });
     emit('run_finished', { status: 'error', costUsd: meta.costUsd });
     drivingRuns.delete(meta.id);
     releaseRepoHold(meta.id);
@@ -2210,8 +2332,14 @@ async function driveRun(
 async function effectiveSettings(projectId: string): Promise<{
   toolPolicy: ToolPolicy; autoAllowReadOnly: boolean;
   directorModel: ModelChoice; workerModel: ModelChoice; plannerModel: ModelChoice;
-  /** Provider serving each role, when Settings pinned one with the model. */
+  /**
+   * Provider serving each role, when Settings pinned one with the model — the
+   * legacy key. Absent when the same Settings level names a connection by
+   * the new key below instead, which then wins.
+   */
   directorProviderId?: string; workerProviderId?: string; plannerProviderId?: string;
+  /** The connection each role is pointed at, by `*ConnectionId` (docs/connections.md §3). */
+  directorConnectionId?: string; workerConnectionId?: string; plannerConnectionId?: string;
   /** In a repository, each mission runs on a branch of its own (default on). */
   gitBranchPerMission: boolean;
   /** A mission in a worktree may use its parent repository without asking (default on). */
@@ -2247,9 +2375,9 @@ async function effectiveSettings(projectId: string): Promise<{
     directorModel: modelChoice(p.directorModel ?? g.directorModel),
     workerModel: modelChoice(p.workerModel ?? g.workerModel),
     plannerModel: modelChoice(p.plannerModel ?? g.plannerModel),
-    plannerProviderId: str('plannerModel' in p ? p.plannerProviderId : g.plannerProviderId),
-    directorProviderId: str(p.directorProviderId ?? g.directorProviderId),
-    workerProviderId: str(p.workerProviderId ?? g.workerProviderId),
+    ...roleChoiceOf('planner', plannerLevel(p, g)),
+    ...roleChoiceOf('director', roleLevel('director', p, g)),
+    ...roleChoiceOf('worker', roleLevel('worker', p, g)),
     gitBranchPerMission: (p.gitBranchPerMission ?? g.gitBranchPerMission) !== false,
     allowWorktreeParent: (p.allowWorktreeParent ?? g.allowWorktreeParent) !== false,
     isolation: isolationChoice(p.isolation ?? g.isolation),
@@ -2526,6 +2654,32 @@ async function startRun(
 ): Promise<void> {
   const settings = await effectiveSettings(projectId);
   if (origin.scheduleId && origin.scheduleName) scheduleNames.set(origin.scheduleId, origin.scheduleName);
+  // The connections this run is pointed at by id, resolved now: the project's
+  // default connection, and a role Settings pointed at one by its new key
+  // (a composer choice, still a legacy provider id, outranks Settings and is
+  // pinned by driveRun once the role is reconciled). One that does not
+  // resolve refuses the dispatch below — never the legacy blob or the server
+  // default in its place (docs/connections.md §5).
+  let own: OwnProvider = { ref: provider };
+  const rolePins: Pick<RunMeta, 'directorConnection' | 'workerConnection'> = {};
+  let refused: string | null = null;
+  const project = await store.getProject(projectId).catch(() => null);
+  const directorConnectionId = roleProviders.director === undefined ? settings.directorConnectionId : undefined;
+  const workerConnectionId = roleProviders.worker === undefined ? settings.workerConnectionId : undefined;
+  if (project?.connectionId || directorConnectionId || workerConnectionId) {
+    try {
+      const connections = await listConnections(store.root);
+      if (project?.connectionId) own = projectConnection(project, connections);
+      if (directorConnectionId) {
+        rolePins.directorConnection = chooseConnection('director', { connectionId: directorConnectionId }, own, connections).pin;
+      }
+      if (workerConnectionId) {
+        rolePins.workerConnection = chooseConnection('workers', { connectionId: workerConnectionId }, own, connections).pin;
+      }
+    } catch (err) {
+      refused = err instanceof ConnectionRefusedError ? err.message : `could not read connections: ${String(err)}`;
+    }
+  }
   const meta: RunMeta = {
     // The reservation's ticket IS this run's id. Both come from newRunId(), and
     // the caller already holds the ticket — which is the only way a dispatcher
@@ -2556,7 +2710,12 @@ async function startRun(
     // Frozen at dispatch: a later change to the project or the server default
     // must not silently move an in-flight or resumed run to another provider,
     // or another bill.
-    provider,
+    provider: own.ref,
+    // Pinned per role, with the revision, so a resume can tell the connection
+    // it would run on is still the one this run started on.
+    pinsConnections: true,
+    ...(own.pin ? { ownConnection: own.pin } : {}),
+    ...rolePins,
     // Frozen for the same reason as the provider, and against a stronger
     // temptation: a preset edited next week must not change what a run that is
     // still going — or one that finished in March — was reviewed against.
@@ -2590,6 +2749,23 @@ async function startRun(
     await store.updateSchedule(origin.scheduleId, {
       lastRunId: meta.id, lastRunAt: meta.createdAt, lastNote: '',
     }).catch(() => {});
+  }
+  // Refused on the same channel as a provider driveRun cannot resolve: the
+  // run exists, fails at once, and its transcript says why — before a branch
+  // or a worktree is made for a mission that cannot run.
+  if (refused) {
+    const emit = makeEmitter(meta.id, projectId);
+    // Registered for the emitter, as driveRun does, so a scheduled run that is
+    // refused still counts against its schedule.
+    drivingRuns.set(meta.id, meta);
+    meta.status = 'error';
+    meta.endedAt = Date.now();
+    await store.writeMeta(meta).catch(() => {});
+    emit('run_error', { error: `connection refused — ${refused}` });
+    emit('run_finished', { status: 'error', costUsd: 0 });
+    drivingRuns.delete(meta.id);
+    releaseProject(projectId, ticket);
+    return;
   }
   await consumeProposal(projectId, meta.id, mission).catch(() => {});
   // A worktree project gives this mission a checkout of its own before anything
@@ -2691,6 +2867,30 @@ async function startRun(
   await driveRun(projectId, ticket, meta);
 }
 
+/** Which roles a "Resume on…" pick actually changes. */
+function resumePicks(meta: RunMeta, pick: {
+  directorModel?: string; directorProviderId?: string; workerModel?: string; workerProviderId?: string;
+}): { directorChanged: boolean; workerChanged: boolean } {
+  return {
+    directorChanged: Boolean(pick.directorModel) && (
+      modelChoice(pick.directorModel) !== meta.directorModel || pick.directorProviderId !== meta.directorProviderId),
+    workerChanged: Boolean(pick.workerModel) && (
+      modelChoice(pick.workerModel) !== meta.workerModel || pick.workerProviderId !== meta.workerProviderId),
+  };
+}
+
+/**
+ * Why resuming this run would put a role on a connection other than the one it
+ * pinned, or null. Always null for a run recorded before pinning, which
+ * resumes exactly as it always did. See resumeRefusal() in connections.ts.
+ */
+async function connectionResumeRefusal(
+  meta: RunMeta, rechosen: { director: boolean; worker: boolean },
+): Promise<string | null> {
+  if (!meta.pinsConnections) return null;
+  return resumeRefusal(meta, await listConnections(store.root), rechosen);
+}
+
 /**
  * Resumes an interrupted run by restoring the director's session. `pick`
  * carries models chosen for this resume (the header's "Resume on…"); a role
@@ -2728,12 +2928,27 @@ async function resumeRun(projectId: string, ticket: string, meta: RunMeta, pick:
   // ever explicit: "Resume on…" passes `pick`. A model is picked together
   // with the provider that serves it; a pick without a provider id means the
   // project's own provider, as at start.
-  const directorChanged = Boolean(pick.directorModel) && (
-    modelChoice(pick.directorModel) !== meta.directorModel || pick.directorProviderId !== meta.directorProviderId);
-  const workerChanged = Boolean(pick.workerModel) && (
-    modelChoice(pick.workerModel) !== meta.workerModel || pick.workerProviderId !== meta.workerProviderId);
-  if (directorChanged) { meta.directorModel = modelChoice(pick.directorModel); meta.directorProviderId = pick.directorProviderId; }
-  if (workerChanged) { meta.workerModel = modelChoice(pick.workerModel); meta.workerProviderId = pick.workerProviderId; }
+  const { directorChanged, workerChanged } = resumePicks(meta, pick);
+  // Every connection the run pinned must still be the one it started on — a
+  // role this resume re-picks excepted, since it is being chosen afresh. Asked
+  // before anything below touches the folder, the branch or the record, and
+  // answered the way a missing worktree is: a note, and the run left as it was.
+  const noConnection = await connectionResumeRefusal(meta, { director: directorChanged, worker: workerChanged });
+  if (noConnection) {
+    makeEmitter(meta.id, projectId)('run_note', { text: `Not resumed: ${noConnection}.` });
+    releaseRepoHold(meta.id);
+    releaseProject(projectId, ticket);
+    return;
+  }
+  // A re-picked role drops its pin; driveRun reconciles it and pins it anew.
+  if (directorChanged) {
+    meta.directorModel = modelChoice(pick.directorModel); meta.directorProviderId = pick.directorProviderId;
+    delete meta.directorConnection;
+  }
+  if (workerChanged) {
+    meta.workerModel = modelChoice(pick.workerModel); meta.workerProviderId = pick.workerProviderId;
+    delete meta.workerConnection;
+  }
   meta.toolPolicy = settings.toolPolicy;
   meta.autoAllowReadOnly = settings.autoAllowReadOnly;
   // A raised cap rides the resume: the run that stopped at $10 continues
@@ -3239,6 +3454,34 @@ const server = http.createServer(async (req, res) => {
           delete next.projects[projectId];
         }
       }
+      // A role pointed at a connection by the new `*ConnectionId` keys must
+      // name one that exists. Only ids this request changes are checked: the
+      // UI saves the whole blob, and a connection removed since it was chosen
+      // must not make every unrelated settings change fail — that one is
+      // refused where it would be used, with the sentence that says why.
+      {
+        const keys = ['directorConnectionId', 'workerConnectionId', 'plannerConnectionId', 'fleetPlannerConnectionId'];
+        const changed = new Set<string>();
+        const collect = (after: unknown, before: unknown): string | null => {
+          const a = (after && typeof after === 'object' ? after : {}) as Record<string, unknown>;
+          const b = (before && typeof before === 'object' ? before : {}) as Record<string, unknown>;
+          for (const k of keys) {
+            const v = a[k];
+            if (v === undefined || v === null || v === '') continue;
+            if (typeof v !== 'string') return `${k} must be a connection id`;
+            if (b[k] !== v) changed.add(v.trim());
+          }
+          return null;
+        };
+        const bad = collect(next.global, current.global)
+          ?? (typeof projectId === 'string' && projectId ? collect(next.projects[projectId], current.projects[projectId]) : null);
+        if (bad) return json(res, 400, { error: bad });
+        if (changed.size) {
+          const connections = await listConnections(store.root);
+          const unknown = [...changed].find((id) => !findConnection(id, connections));
+          if (unknown) return json(res, 400, { error: `no connection ${unknown} — it is not in the connections list` });
+        }
+      }
       await store.writeSettings(next);
       // The isolation of any project may have just changed — a project overlay
       // directly, a global default for every project that inherits it.
@@ -3385,10 +3628,27 @@ const server = http.createServer(async (req, res) => {
       });
 
     } else if (req.method === 'PATCH' && projectMatch) {
-      const { name, defaultBudgetUsd, provider: providerIn, claudeConfigDir, claudeExecutable, claudeBilling } =
-        await readBody(req);
+      const {
+        name, defaultBudgetUsd, provider: providerIn, claudeConfigDir, claudeExecutable, claudeBilling,
+        connectionId: connectionIn,
+      } = await readBody(req);
       const parsedPatch = parseProvider(providerIn);
       if (typeof parsedPatch === 'string') return json(res, 400, { error: parsedPatch });
+      // The project's default connection, by id. Checked against the list
+      // now, so a typo is a 400 here rather than a refused dispatch later;
+      // stored as the row's own id, so a legacy alias (`ollama-local`) is
+      // recorded as the connection it means. null clears it.
+      let connectionId: string | null | undefined;
+      if (connectionIn === null) {
+        connectionId = null;
+      } else if (connectionIn !== undefined) {
+        if (typeof connectionIn !== 'string' || !connectionIn.trim()) {
+          return json(res, 400, { error: 'connectionId must be a connection id, or null to clear it' });
+        }
+        const found = findConnection(connectionIn.trim(), await listConnections(store.root));
+        if (!found) return json(res, 400, { error: `no connection ${connectionIn.trim()} — it is not in the connections list` });
+        connectionId = found.id;
+      }
       // `provider: null` clears the pin outright; the legacy triple below
       // expresses the same thing by going empty.
       const providerCleared = providerIn === null;
@@ -3414,6 +3674,12 @@ const server = http.createServer(async (req, res) => {
                 ...(toPath(claudeExecutable) ? { executable: toPath(claudeExecutable)! } : {}),
                 ...(ownLogin ? { ownLogin: true } : {}),
               }),
+        // A legacy provider edit with no connection in the same request is the
+        // operator choosing that provider; a connection id left beside it
+        // would win (connectionOf) and make the edit do nothing, so it goes.
+        connectionId: connectionId !== undefined
+          ? connectionId
+          : parsedPatch || providerCleared || pinGiven ? null : undefined,
       });
       json(res, updated ? 200 : 404, updated ? { project: updated } : { error: 'unknown project' });
 
@@ -3755,7 +4021,7 @@ const server = http.createServer(async (req, res) => {
         // whether a reply is in flight.
         if (projectId === FLEET_CHAT_ID) {
           const g = (await store.readSettings().catch(() => ({ global: {}, projects: {} }))).global as Record<string, unknown>;
-          const fleetRoute = await planningRoute(null, modelChoice(g.fleetPlannerModel ?? g.plannerModel), str(g.fleetPlannerModel ? g.fleetPlannerProviderId : g.plannerProviderId), DEFAULT_FLEET_MODEL).catch(() => null);
+          const fleetRoute = await planningRoute(null, modelChoice(g.fleetPlannerModel ?? g.plannerModel), fleetPlannerChoice(g), DEFAULT_FLEET_MODEL, 'fleet planner').catch(() => null);
           const resolvedFleet = fleetRoute?.resolved;
           return json(res, 200, {
             events, costUsd: meta.costUsd, proposal: null, thinking: Boolean(fleetAbort), question: null,
@@ -3767,7 +4033,9 @@ const server = http.createServer(async (req, res) => {
         }
         const project = await store.getProject(projectId);
         const settings = await effectiveSettings(projectId).catch(() => null);
-        const route = project ? await planningRoute(project, settings?.plannerModel, settings?.plannerProviderId).catch(() => null) : null;
+        const route = project ? await planningRoute(project, settings?.plannerModel, {
+          connectionId: settings?.plannerConnectionId, providerId: settings?.plannerProviderId,
+        }).catch(() => null) : null;
         const resolved = route?.resolved;
         json(res, 200, {
           events,
@@ -4304,6 +4572,15 @@ const server = http.createServer(async (req, res) => {
       // the run can be resumed later once the worktree is back.
       const noWorktree = await worktreeResumeRefusal(meta);
       if (noWorktree) return json(res, 409, { error: noWorktree, code: 'worktree-missing' });
+      // A connection the run pinned that is gone or was edited refuses the
+      // resume the same way, and for the same reason: the run would otherwise
+      // continue somewhere — and on a bill — nobody started it on.
+      const { directorChanged: dc, workerChanged: wc } = resumePicks(meta, {
+        directorModel: str(resumeBody.directorModel), directorProviderId: str(resumeBody.directorProviderId),
+        workerModel: str(resumeBody.workerModel), workerProviderId: str(resumeBody.workerProviderId),
+      });
+      const noConnection = await connectionResumeRefusal(meta, { director: dc, worker: wc });
+      if (noConnection) return json(res, 409, { error: noConnection, code: 'connection-refused' });
       const iso = await isolationFor(project);
       // Reservation is the last step before dispatch — no awaits in between.
       // The workspace is this run's OWN, not the project's as it stands now: a
@@ -4331,7 +4608,6 @@ const server = http.createServer(async (req, res) => {
       }
       // "Resume on…": models picked for this resume, ahead of Settings. A
       // model without a provider id means the project's own provider.
-      const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
       const overrides = {
         directorModel: str(resumeBody.directorModel), directorProviderId: str(resumeBody.directorProviderId),
         workerModel: str(resumeBody.workerModel), workerProviderId: str(resumeBody.workerProviderId),

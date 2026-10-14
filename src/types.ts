@@ -36,6 +36,13 @@ export interface Project {
   provider?: ProviderRef;
   /** @deprecated Pre-provider pin. Read through providerOf(); never written. */
   claudeInstance?: ClaudeInstanceRef;
+  /**
+   * The project's default connection (docs/connections.md §3). When set it
+   * wins over `provider`, which is kept beside it as the legacy record — read
+   * both through connectionOf() in connections.ts. An id that no longer
+   * resolves refuses a dispatch; it never falls back to `provider`.
+   */
+  connectionId?: string;
 }
 
 /**
@@ -184,6 +191,18 @@ export interface Connection {
   family: 'device' | 'added';
   /** Added only. */
   createdAt?: number;
+}
+
+/**
+ * A connection as a run recorded it at dispatch: which one, and at which
+ * revision. A resume re-resolves the id and refuses when it is gone or its
+ * revision moved (docs/connections.md §5). `name` is kept only so the refusal
+ * can still name a connection that has since been removed.
+ */
+export interface ConnectionPin {
+  id: string;
+  revision: number;
+  name?: string;
 }
 
 /**
@@ -403,6 +422,23 @@ export interface RunMeta {
    */
   directorProviderId?: string;
   workerProviderId?: string;
+  /**
+   * Set on every run dispatched under connection pinning (docs/connections.md
+   * §5). Absent on runs recorded before it, which resolve exactly as they
+   * always did — through the fields above and `provider` — and are never
+   * retrofitted with pins.
+   */
+  pinsConnections?: boolean;
+  /**
+   * The connection each role was pointed at, at the revision it had when the
+   * role was chosen. Absent on a pinned run for a role that runs on a
+   * provider which is not a connection (a project's legacy inline blob,
+   * frozen whole in `provider`).
+   */
+  directorConnection?: ConnectionPin;
+  workerConnection?: ConnectionPin;
+  /** The project's default connection at dispatch, when it had one; `provider` is its ref. */
+  ownConnection?: ConnectionPin;
   /**
    * Provider frozen at dispatch, so history and resume agree — and so a later
    * settings change cannot move an in-flight or resumed run to another

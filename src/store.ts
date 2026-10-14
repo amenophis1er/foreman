@@ -99,7 +99,7 @@ export class RunStore {
    */
   updateProject(
     id: string,
-    patch: { name?: string; defaultBudgetUsd?: number; provider?: ProviderRef | null },
+    patch: { name?: string; defaultBudgetUsd?: number; provider?: ProviderRef | null; connectionId?: string | null },
   ): Promise<Project | null> {
     return this.mutateProjects((projects) => {
       const i = projects.findIndex((p) => p.id === id);
@@ -119,6 +119,11 @@ export class RunStore {
         next.provider = patch.provider;
         delete next.claudeInstance;
       }
+      // The default connection is its own field: `provider` stays beside it
+      // as the legacy record, and connectionOf() lets the id win. null clears
+      // it, back to whatever the legacy record says.
+      if (patch.connectionId === null) delete next.connectionId;
+      else if (patch.connectionId) next.connectionId = patch.connectionId;
 
       const updated = [...projects];
       updated[i] = next;

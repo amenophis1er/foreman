@@ -28,7 +28,7 @@ import { codexHome } from './codex.js';
 import { discoverOllama, ollamaHost, ollamaProvider } from './ollama.js';
 import { dirHasCredentials } from './preflight.js';
 import { normalizeOpenAiBaseUrl, providerOf } from './provider.js';
-import type { ClaudeInstanceRef, Connection, ProviderRef } from './types.js';
+import type { ClaudeInstanceRef, Connection, ConnectionPin, ProviderRef } from './types.js';
 
 // ---------------------------------------------------------------------------
 // Validation
@@ -292,8 +292,31 @@ export interface DeviceFacts {
 /**
  * Gathers {@link DeviceFacts} from this machine. Every probe runs at once and
  * none can throw: a missing install is an absent row, not an error.
+ *
+ * Memoized for a few seconds, because the fleet poll, dispatch and the
+ * planner route each ask for the connection list and the Ollama probe is a
+ * network call: with the daemon down, every caller would otherwise block on
+ * its own 1.5 s timeout, several times per poll. Within the window they share
+ * one answer; staleness is bounded well under the health loop's own interval,
+ * so nothing reads an older fact than health would show.
  */
-export async function machineFacts(): Promise<DeviceFacts> {
+export function machineFacts(): Promise<DeviceFacts> {
+  const now = Date.now();
+  if (factsMemo && now - factsMemo.at < FACTS_MEMO_MS) return factsMemo.facts;
+  const facts = gatherFacts().catch((err) => {
+    // gatherFacts cannot normally reject, but a memoized rejection would make
+    // one surprise permanent for the window; only answers are kept.
+    factsMemo = null;
+    throw err;
+  });
+  factsMemo = { facts, at: now };
+  return facts;
+}
+
+const FACTS_MEMO_MS = 5_000;
+let factsMemo: { facts: Promise<DeviceFacts>; at: number } | null = null;
+
+async function gatherFacts(): Promise<DeviceFacts> {
   const home = codexHome();
   const [instances, codexAuth, ollama] = await Promise.all([
     discoverInstances(dirHasCredentials).catch(() => []),
@@ -524,4 +547,283 @@ export function connectionOf(
 ): ProviderRef | null {
   if (!record.connectionId) return providerOf(record);
   return findConnection(record.connectionId, connections)?.ref ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// Pinning — docs/connections.md §5, rule 1
+// ---------------------------------------------------------------------------
+
+/**
+ * A dispatch or resume refused because a role's connection is not the one it
+ * was pointed at. The message is one sentence, safe to show, and says what to
+ * do; nothing is ever re-routed in its place.
+ */
+export class ConnectionRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConnectionRefusedError';
+  }
+}
+
+/**
+ * Who a refusal is about. `crew` is a preset's name — a reviewer pinned to a
+ * connection of its own.
+ */
+export type ConnectionRole = 'director' | 'workers' | 'planner' | 'fleet planner' | 'project' | { crew: string };
+
+function subject(role: ConnectionRole): string {
+  if (typeof role === 'object') return `the ${role.crew} reviewer was`;
+  switch (role) {
+    case 'workers': return 'workers were';
+    case 'project': return 'this project was';
+    default: return `the ${role} was`;
+  }
+}
+
+/** The name a device id would have as a row, for a sentence about one that is gone. */
+function deviceName(id: string): string | undefined {
+  if (id === OLLAMA_LOCAL_ID) return 'Ollama';
+  if (id.startsWith('codex:')) return 'Codex';
+  if (id.startsWith('claude:')) return 'Claude Code';
+  return undefined;
+}
+
+/**
+ * Why a device row is absent, in the words health uses — or undefined when
+ * the id is not a device id. A device row is a fact about the machine, so its
+ * absence has a cause someone can fix; "no longer exists" would be wrong.
+ */
+function deviceGone(id: string): string | undefined {
+  if (id === OLLAMA_LOCAL_ID) return `Ollama is not running at ${ollamaHost().replace(/^https?:\/\//i, '')}`;
+  if (id.startsWith('codex:')) return `there is no Codex login in ${tildify(id.slice('codex:'.length))} — run \`codex login\``;
+  if (id.startsWith('claude:')) return `no Claude Code install was found at ${tildify(id.slice('claude:'.length))}`;
+  return undefined;
+}
+
+function missing(role: ConnectionRole, id: string, name?: string): ConnectionRefusedError {
+  const shown = name ?? deviceName(id);
+  const label = shown ? `${shown} (${id})` : id;
+  const gone = deviceGone(id);
+  return new ConnectionRefusedError(gone
+    ? `${subject(role)} pointed at ${label}, which is not on this machine right now: ${gone}`
+    : `${subject(role)} pointed at ${label}, which no longer exists`);
+}
+
+/** What a run records per role: enough to notice the connection changed. */
+export function pinOf(c: Connection): ConnectionPin {
+  return { id: c.id, revision: c.revision, name: c.name };
+}
+
+/**
+ * The connection a run pinned, as it stands now — what a resume runs on.
+ *
+ * Present and at the revision the run recorded, or a refusal: a connection
+ * that was removed, edited since dispatch, or (a device row) is no longer on
+ * the machine. Never the run's own provider in its place — that is the silent
+ * re-route of tokens and bills rule 1 exists to end.
+ */
+export function connectionForRole(
+  role: ConnectionRole,
+  pin: ConnectionPin,
+  connections: Connection[],
+): { ref: ProviderRef; connection: Connection } {
+  const connection = connections.find((c) => c.id === pin.id);
+  if (!connection) throw missing(role, pin.id, pin.name);
+  if (connection.revision !== pin.revision) {
+    throw new ConnectionRefusedError(
+      `${subject(role)} pointed at ${pin.name ?? connection.name} (${pin.id}), which was edited since this run started `
+      + `(revision ${pin.revision}, now ${connection.revision}) — start a new mission or point the role back`,
+    );
+  }
+  return { ref: connection.ref, connection };
+}
+
+/** The run's own provider, and the connection it came from when it came from one. */
+export interface OwnProvider {
+  ref: ProviderRef;
+  pin?: ConnectionPin;
+}
+
+/**
+ * A project's default provider at dispatch: {@link connectionOf}, with its
+ * null turned into the sentence that refuses the dispatch.
+ */
+export function projectConnection(
+  project: { connectionId?: string; provider?: ProviderRef; claudeInstance?: ClaudeInstanceRef },
+  connections: Connection[],
+): OwnProvider {
+  if (!project.connectionId) return { ref: providerOf(project) };
+  const c = findConnection(project.connectionId, connections);
+  if (!c) throw missing('project', legacyRoleId(project.connectionId));
+  return { ref: c.ref, pin: pinOf(c) };
+}
+
+/**
+ * Which connection a role is pointed at, at the moment a choice is made — a
+ * dispatch, or a resume that picked a new model for the role.
+ *
+ *  - an explicit connection id must resolve;
+ *  - a legacy provider id equal to the run's own provider's id is the run's
+ *    own provider, as it always was;
+ *  - any other legacy id (`ollama-local`, `codex-local`, a `pr-` carried into
+ *    an added connection) must resolve too;
+ *  - nothing at all is the run's own provider.
+ *
+ * The result's `pin` is absent only when the role runs on a provider that is
+ * not a connection — a project's legacy inline blob — which the run already
+ * freezes whole in `meta.provider`.
+ */
+export function chooseConnection(
+  role: ConnectionRole,
+  choice: { connectionId?: string; providerId?: string },
+  own: OwnProvider,
+  connections: Connection[],
+): OwnProvider {
+  if (choice.connectionId) {
+    const c = findConnection(choice.connectionId, connections);
+    if (!c) throw missing(role, legacyRoleId(choice.connectionId));
+    return { ref: c.ref, pin: pinOf(c) };
+  }
+  const id = choice.providerId;
+  if (!id) return own;
+  if ('id' in own.ref && own.ref.id === id) return own;
+  const c = findConnection(id, connections);
+  if (!c) throw missing(role, legacyRoleId(id));
+  return { ref: c.ref, pin: pinOf(c) };
+}
+
+/** The pinned connections a run holds, by the role each one serves. */
+export interface RunPins {
+  /** Set on every run dispatched under pinning; absent on older records. */
+  pinsConnections?: boolean;
+  directorConnection?: ConnectionPin;
+  workerConnection?: ConnectionPin;
+  crew?: Array<{ name: string; connection?: ConnectionPin }>;
+}
+
+/** A pinned run's record, as far as {@link settleRoles} reads and writes it. */
+export interface PinnedRun extends RunPins {
+  provider?: ProviderRef;
+  claudeInstance?: ClaudeInstanceRef;
+  ownConnection?: ConnectionPin;
+  directorProviderId?: string;
+  workerProviderId?: string;
+  crew?: Array<{ id: string; name: string; providerId?: string; connection?: ConnectionPin }>;
+}
+
+/** What each role of a pinned run runs on, after {@link settleRoles}. */
+export interface SettledRoles {
+  director: ProviderRef;
+  worker: ProviderRef;
+  /** Per crew preset id, for the presets that name a provider of their own. */
+  crew: Map<string, ProviderRef>;
+}
+
+/**
+ * Every role of a run dispatched under pinning, settled against the list as
+ * it stands now. A role without a pin yet — a new dispatch, or a role a resume
+ * re-chose — is pinned here (the record is mutated; the caller persists it).
+ * Every pin, old or new, is then checked, and the role runs on the live
+ * connection's ref. A role with no pin after choosing runs on the run's own
+ * frozen provider, which is then not a connection at all (a legacy blob).
+ *
+ * @throws ConnectionRefusedError with the sentence for the first role that
+ *   does not resolve; nothing is ever substituted.
+ */
+export function settleRoles(meta: PinnedRun, connections: Connection[]): SettledRoles {
+  const own: OwnProvider = { ref: providerOf(meta), ...(meta.ownConnection ? { pin: meta.ownConnection } : {}) };
+  const settle = (role: ConnectionRole, pin: ConnectionPin | undefined, providerId: string | undefined) => {
+    const chosen = pin ? { ref: own.ref, pin } : chooseConnection(role, { providerId }, own, connections);
+    if (!chosen.pin) return { ref: own.ref };
+    return { ref: connectionForRole(role, chosen.pin, connections).ref, pin: chosen.pin };
+  };
+  const director = settle('director', meta.directorConnection, meta.directorProviderId);
+  const worker = settle('workers', meta.workerConnection, meta.workerProviderId);
+  if (director.pin) meta.directorConnection = director.pin;
+  if (worker.pin) meta.workerConnection = worker.pin;
+  const crew = new Map<string, ProviderRef>();
+  for (const preset of meta.crew ?? []) {
+    if (!preset.providerId && !preset.connection) continue;
+    const settled = settle({ crew: preset.name }, preset.connection, preset.providerId);
+    if (settled.pin) preset.connection = settled.pin;
+    crew.set(preset.id, settled.ref);
+  }
+  return { director: director.ref, worker: worker.ref, crew };
+}
+
+/**
+ * Why a resume must be refused, or null. Only runs dispatched under pinning
+ * are checked — a run recorded before it resumes exactly as it always did —
+ * and a role the resume is re-choosing (a new model picked for it) is skipped,
+ * because its old pin is about to be replaced rather than honoured.
+ */
+export function resumeRefusal(
+  meta: RunPins,
+  connections: Connection[],
+  rechosen: { director?: boolean; worker?: boolean } = {},
+): string | null {
+  if (!meta.pinsConnections) return null;
+  try {
+    if (meta.directorConnection && !rechosen.director) connectionForRole('director', meta.directorConnection, connections);
+    if (meta.workerConnection && !rechosen.worker) connectionForRole('workers', meta.workerConnection, connections);
+    for (const preset of meta.crew ?? []) {
+      if (preset.connection) connectionForRole({ crew: preset.name }, preset.connection, connections);
+    }
+  } catch (err) {
+    if (err instanceof ConnectionRefusedError) return err.message;
+    throw err;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Settings — role choices, read without rewriting what is stored
+// ---------------------------------------------------------------------------
+
+const str = (v: unknown): string | undefined => typeof v === 'string' && v.trim() ? v.trim() : undefined;
+
+/**
+ * Which Settings level names a role's provider: the project overlay when it
+ * says anything about it — by the legacy `*ProviderId` key or the new
+ * `*ConnectionId` one — else the global. With only legacy keys stored this is
+ * exactly the `p.xProviderId ?? g.xProviderId` it replaces.
+ */
+export function roleLevel(role: 'director' | 'worker', p: Record<string, unknown>, g: Record<string, unknown>): Record<string, unknown> {
+  return p[`${role}ConnectionId`] != null || p[`${role}ProviderId`] != null ? p : g;
+}
+
+/**
+ * The project planner's level: the overlay when it chose a planner model (or,
+ * now, a planner connection), else the global — the rule the planner always
+ * had, which keeps its provider with the model it was picked with.
+ */
+export function plannerLevel(p: Record<string, unknown>, g: Record<string, unknown>): Record<string, unknown> {
+  return 'plannerModel' in p || 'plannerConnectionId' in p ? p : g;
+}
+
+/**
+ * A role's choice as one Settings level states it. The new key wins over the
+ * legacy one beside it; a legacy id is passed on untouched, and mapped onto a
+ * connection (legacyRoleId, via findConnection) where it is resolved — stored
+ * settings are never rewritten.
+ */
+export function roleChoiceOf<R extends 'director' | 'worker' | 'planner' | 'fleetPlanner'>(
+  role: R, level: Record<string, unknown>,
+): { [K in `${R}ConnectionId` | `${R}ProviderId`]?: string } {
+  const connectionId = str(level[`${role}ConnectionId`]);
+  return (connectionId
+    ? { [`${role}ConnectionId`]: connectionId }
+    : { [`${role}ProviderId`]: str(level[`${role}ProviderId`]) }) as { [K in `${R}ConnectionId` | `${R}ProviderId`]?: string };
+}
+
+/**
+ * The fleet planner's choice from global Settings: its own keys when it has a
+ * model of its own, else the project planner's — the rule the three call
+ * sites used to spell out inline.
+ */
+export function fleetPlannerChoice(g: Record<string, unknown>): { connectionId?: string; providerId?: string } {
+  const own = g.fleetPlannerModel;
+  const connectionId = str(own ? g.fleetPlannerConnectionId : g.plannerConnectionId);
+  if (connectionId) return { connectionId };
+  return { providerId: str(own ? g.fleetPlannerProviderId : g.plannerProviderId) };
 }
