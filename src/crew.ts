@@ -14,7 +14,7 @@
  * finished has to be provable by a test rather than observed in a log.
  */
 import { createHash } from 'node:crypto';
-import type { ModelChoice, ToolPolicy } from './types.js';
+import type { ConnectionPin, ModelChoice, ToolPolicy } from './types.js';
 
 export type CrewKind = 'reviewer' | 'specialist';
 
@@ -24,6 +24,13 @@ export interface CrewPreset {
   kind: CrewKind;
   model?: ModelChoice;
   providerId?: string;
+  /**
+   * The connection `providerId` named, at the revision it had when the run
+   * was dispatched. Only ever on a preset frozen onto a run (RunMeta.crew),
+   * never on one in Settings: a resume refuses when it no longer resolves
+   * (docs/connections.md §5) rather than running the reviewer elsewhere.
+   */
+  connection?: ConnectionPin;
   brief: string;
   toolPolicy?: 'read-only' | 'default';
   requiredForDone: boolean;
@@ -152,7 +159,10 @@ export function normalizePresets(raw: unknown): CrewPreset[] | null {
     };
     const model = nonEmptyString(e.model);
     if (model) preset.model = model;
-    const providerId = nonEmptyString(e.providerId);
+    // A preset pointed at a connection (Settings writes `connectionId`) runs
+    // on it: the id goes where a run reads a preset's provider, and connection
+    // ids resolve there exactly as a role's do (findConnection).
+    const providerId = nonEmptyString(e.connectionId) ?? nonEmptyString(e.providerId);
     if (providerId) preset.providerId = providerId;
     if (e.toolPolicy === 'read-only' || e.toolPolicy === 'default') preset.toolPolicy = e.toolPolicy;
     out.push(preset);
@@ -179,14 +189,35 @@ export function crewPresetsFrom(global: unknown, project: unknown): CrewPreset[]
  * editing a preset next week must not change what a run that is still going —
  * or one that finished in March — was reviewed against.
  */
-export function freezeCrew(ids: readonly string[], presets: readonly CrewPreset[]): CrewPreset[] {
-  const wanted = new Set(ids);
-  const taken = new Set<string>();
+export interface CrewChoice {
+  id: string;
+  /**
+   * Whether this preset must pass for THIS mission. Absent means the preset's
+   * own setting — the composer sends an answer, older callers send only ids.
+   */
+  required?: boolean;
+}
+
+export function freezeCrew(
+  ids: readonly (string | CrewChoice)[], presets: readonly CrewPreset[],
+): CrewPreset[] {
+  const choices = new Map<string, CrewChoice>();
+  for (const raw of ids) {
+    const choice = typeof raw === 'string' ? { id: raw } : raw;
+    if (!choice || typeof choice.id !== 'string' || !choice.id.trim()) continue;
+    if (!choices.has(choice.id)) choices.set(choice.id, choice);
+  }
   const out: CrewPreset[] = [];
   for (const p of presets) {
-    if (!wanted.has(p.id) || taken.has(p.id)) continue;
-    taken.add(p.id);
-    out.push(copy(p));
+    const choice = choices.get(p.id);
+    if (!choice) continue;
+    const frozen = copy(p);
+    // A gate is a decision about a mission, so the mission's answer wins where
+    // it gave one; a specialist has no verdict to gate on and never does.
+    if (typeof choice.required === 'boolean' && frozen.kind === 'reviewer') {
+      frozen.requiredForDone = choice.required;
+    }
+    out.push(frozen);
   }
   return out;
 }

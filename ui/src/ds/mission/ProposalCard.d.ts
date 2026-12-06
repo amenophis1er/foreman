@@ -1,7 +1,7 @@
 import type { CSSProperties } from 'react';
 
 import type { ModelInfo } from '../forms/ModelSelect';
-import type { CrewPreset } from './Composer';
+import type { CrewChoice, CrewPreset } from './Composer';
 
 /** The full start shape — identical to what the Composer submits. */
 export interface ProposalStart {
@@ -13,8 +13,9 @@ export interface ProposalStart {
   directorProviderId?: string;
   workerProviderId?: string;
   browserTools?: boolean;
-  /** Ids of the crew presets toggled on, in `crewPresets` order. Empty means no crew. */
-  crew: string[];
+  /** The crew toggled on, in `crewPresets` order, each with its per-mission
+   *  required flag. Empty means no crew. */
+  crew: CrewChoice[];
 }
 
 /**
@@ -53,10 +54,11 @@ export interface ProposalCardProps {
   modelsInheritNote?: string;
   /** Crew roles offered as toggles, from Settings. Empty hides the row entirely. */
   crewPresets?: CrewPreset[];
-  /** Preset ids the planner suggests — the toggles' starting state only; the human's toggles decide. */
-  crew?: string[];
+  /** What the planner suggests — the toggles' starting state only; the human's
+   *  toggles decide. Bare ids are accepted, as the planner sends them. */
+  crew?: (string | CrewChoice)[];
   /** Every change to the selection, so the caller can remember it. */
-  onCrewChange?: (ids: string[]) => void;
+  onCrewChange?: (crew: CrewChoice[]) => void;
   /** The start request is in flight. */
   busy?: boolean;
   /** Server error from the start attempt (typically a 409). */

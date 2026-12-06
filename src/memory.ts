@@ -26,6 +26,30 @@ export function memoryPath(folder: string): string {
   return path.join(folder, MEMORY_FILE);
 }
 
+/**
+ * Whose memory a run reads and writes: the PROJECT's, which for a mission
+ * running in a worktree is not the folder it is working in.
+ *
+ * Memory is the one file in `.foreman` that is deliberately shared. Everything
+ * else a run keeps there is its own — the mission doc, the deck's baseline —
+ * and worktree isolation is exactly what stops two missions treading on those.
+ * Memory is the opposite: it is what the project knows, accumulated across
+ * runs, and read by the planner and the run page from the project folder.
+ *
+ * Resolved from `worktree.repo` for that reason. A run whose memory followed
+ * `folder` into its worktree found none there (`.foreman` is not in a fresh
+ * checkout, and is usually gitignored besides) and wrote its notes where they
+ * would be deleted with the worktree — so every isolated mission started
+ * amnesiac and taught the project nothing.
+ *
+ * Two missions finishing together both write this file and the last one wins,
+ * as sequential runs always did; a page of notes is not worth a lock, and
+ * losing one run's notes is a smaller loss than every run losing all of them.
+ */
+export function memoryFolderFor(run: { folder: string; worktree?: { repo: string } }): string {
+  return run.worktree?.repo || run.folder;
+}
+
 export async function readMemory(folder: string): Promise<{ text: string; updatedAt?: number }> {
   const file = memoryPath(folder);
   const text = await readFile(file, 'utf8').catch(() => '');

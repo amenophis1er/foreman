@@ -18,3 +18,5 @@ The bar takes files: an Attach button, drop onto the bar, or paste an image. Pic
 While a reply is in flight and `onStop` is given, Send becomes a red **Stop**: the planner is aborted and the rest of the reply discarded; the conversation stays.
 
 The input shows three lines at rest and grows to ten as you type: a one-line slot read as a command prompt, and a brief wants room to be a paragraph.
+
+When the server reports `who.connection` (the planner answers on a connection — not a legacy provider or the server default), the footer names that connection with its `HealthDot` in place of the provider label: `sonnet · ● Claude Code · ~/.claude-work — Reads the project…`. If the connection is unhealthy, a caution `Banner` sits above the input with `healthSentence()` — the server's detail — so the failure shows before anything is typed. Pass `refused={chat.refused}` too: when `GET /chat` could not route the planner at all (its connection is gone), that sentence is an error banner in the same place. Both are server-provided; the bar resolves nothing itself.

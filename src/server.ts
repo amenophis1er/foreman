@@ -2,8 +2,11 @@
  * Foreman HTTP server — thin wiring between the browser UI, mission
  * orchestrators, and the run store. No business logic lives here.
  *
- * Concurrency model: many projects may each have at most ONE active mission;
- * missions across projects run concurrently. Every live SSE frame is wrapped
+ * Concurrency model: a 'shared' project may have at most ONE active mission,
+ * because its missions work in its own checkout; a 'worktree' project may have
+ * several, each in a worktree of its own under FOREMAN_HOME (see
+ * src/isolation.ts). Missions across projects run concurrently. Every live SSE
+ * frame is wrapped
  * in an envelope `{runId, projectId, data}` so the UI can route it; persisted
  * event logs keep the bare `{ts, event, data}` shape (the run is implicit in
  * the file's location).
@@ -22,6 +25,7 @@
  *                                directorModel?, workerModel?, browserTools?}
  *   PATCH  /run                  Change a live run's browser tools or budget
  *   POST   /runs/{id}/resume     Resume an interrupted/failed run
+ *   POST   /runs/{id}/worktree/remove  Remove a finished mission's worktree {force?} (409 while live, or on unmerged work)
  *   POST   /permission           Resolve an approval {id, behavior, message?}
  *   POST   /answer               Answer a director question {id, text}
  *   POST   /projects/clone        Clone a Git URL under the projects root and link it {url, branch?} → {id}; GET /projects/clone/{id} polls
@@ -62,7 +66,7 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import os from 'node:os';
-import { mkdir, readFile, readdir, rm, stat } from 'node:fs/promises';
+import { mkdir, readFile, readdir, realpath, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MissionRun } from './orchestrator.js';
@@ -74,15 +78,16 @@ import {
 import { DEFAULT_TOOL_POLICY } from './policy.js';
 import { pathPermitted, requestAllowed } from './guard.js';
 import { BodyError, bodyLimitFor, parseBody } from './http-body.js';
-import { saveAttachments } from './attachments.js';
+import { attachmentPathsIn, copyAttachments, saveAttachments } from './attachments.js';
 import { cloneRepo, looksLikeRepoUrl, parseRepoUrl } from './clone.js';
 import { readMemory } from './memory.js';
 import { budgetAnchor, modelRecords, projectRecord, recordLine } from './track-record.js';
-import { reconcileRole } from './role-provider.js';
+import { reconcileRole, type Reconciled } from './role-provider.js';
+import { planningChoice, planningError, planningHistory } from './planning-provider.js';
 import { detectBrowser, installChromium } from './browser.js';
 import { frozenDeck, frozenMissionDoc, parkMissionDoc, restoreMissionDoc, snapshotRun } from './snapshot.js';
-import { closeMissionBranch, compareUrl, createPullRequest, dirtyPaths, ensureMissionBranch, ghReady, gitInfo, resolvePrBase, worktreeGrant, worktreeParent, missionBranchName, prDraft, pullRequestState, pushBranch, renameMissionBranch, startMissionBranch, type GitInfo } from './gitwork.js';
-import { crewPresetsFrom, type CrewPreset } from './crew.js';
+import { addMissionWorktree, changeFingerprint, closeMissionBranch, compareUrl, createPullRequest, dirtyPaths, ensureMissionBranch, ghReady, gitInfo, removeMissionWorktree, resolvePrBase, uncommittedState, worktreeBranchMerged, worktreeGrant, worktreeParent, missionBranchName, prDraft, pullRequestState, pushBranch, renameMissionBranch, startMissionBranch, type GitInfo } from './gitwork.js';
+import { crewPresetsFrom, reviewBlockers, type CrewPreset } from './crew.js';
 import { frozenCrewFor, reviewReportLines, reviewedByNames } from './run-crew.js';
 import { detectTailscale, tailnetUrl } from './tailscale.js';
 import { checkForUpdate, currentVersion, type UpdateInfo } from './update.js';
@@ -94,22 +99,34 @@ import {
 } from './fleet-planner.js';
 import { escapeHtml as escTg } from './notify.js';
 import { RunStore, newRunId } from './store.js';
+import {
+  concurrencyLimit, isolationAllowed, isolationChoice, repoClaim, reservationDecision, worktreeAutoRemove,
+  resumeWorktree, worktreeOrphaned, worktreePath, worktreeRemoval, type Isolation,
+} from './isolation.js';
 import { preflight, reportPreflight } from './preflight.js';
 import { defaultInstance, discoverInstances, effectiveConfigDir } from './instance.js';
+import {
+  chooseConnection, connectionOf, ConnectionRefusedError, createAdded, findConnection, fleetPlannerChoice,
+  InvalidConnectionError, listConnections, parseProvider, plannerLevel, projectConnection, providerIdOf, removeAdded,
+  foreignModelProblem, resumeRefusal, roleChoiceOf, roleLevel, runsHolding, settleRoles, updateAdded, type OwnProvider, type SettledRoles,
+} from './connections.js';
+import {
+  cachedHealth, endpointModels, forgetHealth, refreshHealth, startHealthLoop, stopHealthLoop,
+} from './connection-health.js';
 import {
   normalizeOpenAiBaseUrl, providerEnv, providerOf, providerProblem, resolveProvider, roleCost,
   withRoleModel,
 } from './provider.js';
 import { ensureGateway, gatewayStatus, gatewayUsage, releaseGateways, stopGateways } from './gateway.js';
 import { discoverOllama, ollamaHost, ollamaProvider } from './ollama.js';
-import { deleteSecret, getSecret, hasSecret, putSecret } from './secrets.js';
+import { deleteSecret, getSecret, hasSecret, putSecret, secretHint } from './secrets.js';
 import { NotifyHub } from './notify.js';
 import { handleDeckRoute } from './deck.js';
 import { TelegramBot, getMe, linkCode, telegramStartLink, telegramTransport, setBotCommands } from './notify/telegram.js';
 import QRCode from 'qrcode';
 import { ANTHROPIC_MODELS } from './anthropic-models.js';
 import { codexHome, codexModels, readCodexAuth } from './codex.js';
-import { costRank, describeModel, discoverModels } from './models.js';
+import { costRank, describeModel, type EndpointModel } from './models.js';
 import { isOpenAiHost, openaiPrice, openaiPriceNote } from './openai-prices.js';
 import type { ResolvedProvider } from './provider.js';
 import type { ModelPrice } from './prices.js';
@@ -122,7 +139,7 @@ import {
   DEFAULT_SCHEDULED_MONTHLY_CAP_USD, afterRunOutcome, decideTicks, monthlyScheduledSpend,
 } from './schedule-guards.js';
 import type {
-  ChatMeta, CostBasis, ForemanEvent, MissionProposal, ModelChoice, Project, ProviderRef, RunMeta, Schedule, ToolPolicy,
+  ChatMeta, Connection, CostBasis, ForemanEvent, MissionProposal, ModelChoice, Project, ProviderRef, RunMeta, Schedule, ToolPolicy,
 } from './types.js';
 
 /**
@@ -137,7 +154,11 @@ const MODELS = ANTHROPIC_MODELS;
  * worth surfacing before a mission starts rather than after it fails.
  */
 async function projectBilling(p: Project, serverMode: AuthMode): Promise<BillingMode> {
-  const resolved = await resolveProvider(providerOf(p), store.root);
+  const ref = await projectRef(p);
+  // A default connection that no longer resolves runs nothing: a dispatch is
+  // refused, so nothing is billed either.
+  if (!ref) return 'none';
+  const resolved = await resolveProvider(ref, store.root);
   // A gateway provider bills its own upstream, never the server's Anthropic
   // credential — reporting the server's mode there would name the wrong payer.
   if (resolved.wire !== 'anthropic-native') {
@@ -149,6 +170,18 @@ async function projectBilling(p: Project, serverMode: AuthMode): Promise<Billing
   if (resolved.kind === 'anthropic-api') return resolved.apiKey ? 'api-key' : 'none';
   if (!resolved.ownLogin) return serverMode;
   return (await dirHasCredentials(resolved.configDir)) ? 'subscription' : 'none';
+}
+
+/**
+ * A project's default provider, for what is shown about it — billing, key
+ * state, its own endpoint's models. connectionOf(): the connection's ref when
+ * the project names one, the legacy record read as before when it does not,
+ * and null when the named connection no longer resolves. The connection list
+ * is only gathered for a project that names one.
+ */
+async function projectRef(p: Project): Promise<ProviderRef | null> {
+  if (!p.connectionId) return providerOf(p);
+  return connectionOf(p, await listConnections(store.root).catch(() => []));
 }
 
 /**
@@ -173,72 +206,6 @@ function fleetOrder(
   b: { pendingPermissions: number; pendingQuestions: number; activeRun: unknown; lastActivityAt: number },
 ): number {
   return fleetTier(a) - fleetTier(b) || b.lastActivityAt - a.lastActivityAt;
-}
-
-/**
- * Parses a provider from a request body.
- *
- * The union is the product's safety property — "subscription login" and
- * "custom base URL" must not be expressible together — so it is validated
- * here, at the boundary, rather than trusted from a client. Anything
- * unrecognised is rejected outright: silently coercing a malformed provider to
- * `claude-code` would run a mission on a credential nobody chose.
- *
- * Returns `null` for "not supplied" and a string for "supplied but wrong".
- */
-function parseProvider(v: unknown): ProviderRef | null | string {
-  if (v === undefined) return null;
-  if (v === null) return null; // an explicit clear; the caller distinguishes
-  if (typeof v !== 'object') return 'provider must be an object';
-  const p = v as Record<string, unknown>;
-  const str = (k: string): string | undefined => {
-    const raw = p[k];
-    return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
-  };
-
-  switch (p.kind) {
-    case 'claude-code':
-      return {
-        kind: 'claude-code',
-        ...(str('configDir') ? { configDir: str('configDir')! } : {}),
-        ...(str('executable') ? { executable: str('executable')! } : {}),
-        ...(p.ownLogin === true ? { ownLogin: true } : {}),
-      };
-    case 'anthropic-api': {
-      const apiKeyEnv = str('apiKeyEnv');
-      if (!apiKeyEnv) return 'anthropic-api needs apiKeyEnv';
-      return { kind: 'anthropic-api', id: str('id') ?? newProviderId(), apiKeyEnv, model: str('model') };
-    }
-    case 'codex':
-      return {
-        kind: 'codex', id: str('id') ?? newProviderId(),
-        codexHome: str('codexHome'), upstreamUrl: str('upstreamUrl'), model: str('model'),
-      };
-    case 'openai-compatible': {
-      const baseUrl = str('baseUrl');
-      if (!baseUrl) return 'openai-compatible needs baseUrl';
-      // Reject a URL the gateway would choke on before it reaches a run,
-      // rather than after the agent's first call fails.
-      try {
-        new URL(normalizeOpenAiBaseUrl(baseUrl));
-      } catch {
-        return `not a usable base URL: ${baseUrl}`;
-      }
-      return {
-        kind: 'openai-compatible', id: str('id') ?? newProviderId(),
-        baseUrl: normalizeOpenAiBaseUrl(baseUrl),
-        apiKeyEnv: str('apiKeyEnv'), label: str('label'), model: str('model'),
-        ...(p.needsKey === true ? { needsKey: true } : {}),
-      };
-    }
-    default:
-      return `unknown provider kind: ${String(p.kind)}`;
-  }
-}
-
-/** Names a provider's Foreman-owned config dir; stable for its lifetime. */
-function newProviderId(): string {
-  return `pr-${crypto.randomBytes(4).toString('hex')}`;
 }
 
 /** A basis and the deprecated boolean that shadows it, so they cannot drift. */
@@ -300,30 +267,18 @@ async function availableModels(project: Project | null): Promise<{
   // The project's own provider, when it is an endpoint of its own. Asked
   // first-hand, because a project pointed at another machine must be offered
   // that machine's models rather than this one's.
-  const pinned = project ? providerOf(project) : null;
+  //
+  // Read from the health module's model cache, which the background loop and
+  // earlier reads keep warm: a picker used to race a live probe against the
+  // modal opening, and a slow endpoint made the list flap. Only a cold or
+  // stale cache waits on the endpoint (connection-health.ts).
+  const pinned = project ? await projectRef(project) : null;
   if (pinned?.kind === 'openai-compatible') {
     const resolved = await resolveProvider(pinned, store.root);
-    const found = await discoverModels(resolved.upstreamUrl ?? pinned.baseUrl, {
-      apiKey: resolved.apiKey,
-    });
+    const found = await endpointModels(pinned, resolved);
     const onOpenAi = isOpenAiHost(resolved.upstreamUrl);
     for (const raw of found ?? []) {
-      // Direct OpenAI publishes no rates; the dated list in openai-prices.ts
-      // stands in, and says so in the note. A published rate still wins.
-      const listed = onOpenAi && !raw.price ? openaiPrice(raw.id) : null;
-      const m = listed ? { ...raw, price: listed } : raw;
-      out.push({
-        id: m.id, label: m.id, model: m.id,
-        providerId: pinned.id, providerLabel: pinned.label ?? 'Custom endpoint',
-        cost: costRank(m), note: listed ? (openaiPriceNote(m.id) ?? describeModel(m)) : describeModel(m),
-        // Three-way, in the order the facts outrank each other. A published
-        // rate settles it. Otherwise the endpoint sets the floor and the model
-        // can raise it: a daemon on this machine is free, but a `:cloud` model
-        // it merely proxies runs on somebody's paid servers, and calling that
-        // free is the error that costs money.
-        ...basisOf(m.price ? 'priced'
-          : m.remote || !isLoopback(resolved.upstreamUrl) ? 'unpriced' : 'free'),
-      });
+      out.push(endpointOption(raw, resolved, onOpenAi, pinned.id, pinned.label ?? 'Custom endpoint'));
     }
   }
 
@@ -331,7 +286,8 @@ async function availableModels(project: Project | null): Promise<{
   const localOllama = pinned?.kind === 'openai-compatible'
     && normalizeOpenAiBaseUrl(pinned.baseUrl) === normalizeOpenAiBaseUrl(ollamaHost());
   if (!localOllama) {
-    const models = await discoverOllama();
+    const local = ollamaProvider();
+    const models = await endpointModels(local, await resolveProvider(local, store.root));
     for (const m of models ?? []) {
       out.push({
         id: m.id, label: m.id, model: m.id,
@@ -370,13 +326,91 @@ async function availableModels(project: Project | null): Promise<{
   return { models: out.map(withRecord), groups, reachable: true };
 }
 
+/** One model an OpenAI-compatible endpoint listed, as a picker option. */
+function endpointOption(
+  raw: EndpointModel,
+  resolved: ResolvedProvider, onOpenAi: boolean, providerId: string, providerLabel: string,
+): ModelOption {
+  // Direct OpenAI publishes no rates; the dated list in openai-prices.ts
+  // stands in, and says so in the note. A published rate still wins.
+  const listed = onOpenAi && !raw.price ? openaiPrice(raw.id) : null;
+  const m = listed ? { ...raw, price: listed } : raw;
+  return {
+    id: m.id, label: m.id, model: m.id,
+    providerId, providerLabel,
+    cost: costRank(m), note: listed ? (openaiPriceNote(m.id) ?? describeModel(m)) : describeModel(m),
+    // Three-way, in the order the facts outrank each other. A published
+    // rate settles it. Otherwise the endpoint sets the floor and the model
+    // can raise it: a daemon on this machine is free, but a `:cloud` model
+    // it merely proxies runs on somebody's paid servers, and calling that
+    // free is the error that costs money.
+    ...basisOf(m.price ? 'priced'
+      : m.remote || !isLoopback(resolved.upstreamUrl) ? 'unpriced' : 'free'),
+  };
+}
+
 /**
- * The provider serving one role.
+ * The models ONE connection serves (GET /models?connectionId=…), for a role
+ * row that has been pointed at it. Same shape as availableModels, every option
+ * carrying the connection's id as its providerId, so a pick made from this
+ * list names the connection it came from. An endpoint's list is read through
+ * the health module's model cache, as the project-scoped list is.
+ */
+async function connectionModels(c: Connection): Promise<{
+  models: ModelOption[];
+  groups: Array<{ providerId?: string; label: string; count: number }>;
+  reachable: boolean;
+  provider: ProviderRef['kind'];
+  endpoint?: string;
+  note?: string;
+}> {
+  const records = modelRecords(await store.listRuns().catch(() => []));
+  const withRecord = (m: ModelOption): ModelOption => {
+    const line = recordLine(records.get(m.id) ?? records.get(m.model) ?? records.get(m.label));
+    return line ? { ...m, record: line } : m;
+  };
+  const out: ModelOption[] = [];
+  const ref = c.ref;
+  let reachable = true;
+  let endpoint: string | undefined;
+  let note: string | undefined;
+  if (ref.kind === 'claude-code' || ref.kind === 'anthropic-api') {
+    for (const m of MODELS) out.push({ ...m, providerId: c.id, providerLabel: c.name, costBasis: 'priced', metered: true });
+  } else if (ref.kind === 'codex') {
+    const home = ref.codexHome ?? codexHome();
+    const signedIn = await readCodexAuth(home).catch(() => null);
+    for (const id of signedIn ? await codexModels(home).catch(() => []) : []) {
+      out.push({
+        id, label: id, model: id, providerId: c.id, providerLabel: c.name,
+        cost: 2, note: 'Runs on your ChatGPT subscription.', ...basisOf('unpriced'),
+      });
+    }
+    if (!signedIn) note = 'Codex is not signed in — run `codex login`.';
+  } else {
+    const resolved = await resolveProvider(ref, store.root);
+    endpoint = resolved.upstreamUrl ?? normalizeOpenAiBaseUrl(ref.baseUrl);
+    const found = await endpointModels(ref, resolved);
+    reachable = found !== null;
+    const onOpenAi = isOpenAiHost(resolved.upstreamUrl);
+    for (const raw of found ?? []) out.push(endpointOption(raw, resolved, onOpenAi, c.id, c.name));
+    if (!reachable) note = `Cannot reach ${endpoint}${ref.needsKey || ref.apiKeyEnv ? ', or it refused the key' : ''}.`;
+  }
+  if (reachable && !note && !out.length) note = `${c.name} lists no models.`;
+  const groups = out.length ? [{ providerId: c.id, label: c.name, count: out.length }] : [];
+  return {
+    models: out.map(withRecord), groups, reachable, provider: ref.kind,
+    ...(endpoint ? { endpoint } : {}), ...(note ? { note } : {}),
+  };
+}
+
+/**
+ * The provider serving one role of a run recorded BEFORE connection pinning.
  *
- * A model carries the provider that serves it, so a run can put its director
- * on one and its workers on another. An id that no longer resolves falls back
- * to the run's own provider rather than failing: a provider removed between
- * dispatch and resume should degrade to the project's, not strand the run.
+ * Kept exactly as it was for those runs, fallback included: an id that no
+ * longer resolves degrades to the run's own provider. A run dispatched under
+ * pinning (`meta.pinsConnections`) never comes here — settleRoles() in
+ * connections.ts resolves its roles and refuses instead of falling back
+ * (docs/connections.md §5).
  */
 function providerForRole(meta: RunMeta, roleProviderId?: string): ProviderRef {
   const own = providerOf(meta);
@@ -388,6 +422,87 @@ function providerForRole(meta: RunMeta, roleProviderId?: string): ProviderRef {
   return own;
 }
 
+
+const str = (v: unknown): string | undefined => typeof v === 'string' && v.trim() ? v.trim() : undefined;
+
+/**
+ * The planner's provider and model, resolved once for both the chat footer
+ * and dispatch, so they cannot disagree.
+ *
+ * `choice` is the planner's role setting: a connection id (the new key) or a
+ * legacy provider id. Either must resolve — a planner pointed at a connection
+ * that is gone, or at Ollama while it is down, is refused with the sentence
+ * that says so (a ConnectionRefusedError, which the chat turn shows in its
+ * footer), never quietly answered by the project's own provider instead.
+ */
+async function planningRoute(
+  project: Project | null, requested?: string, choice: { connectionId?: string; providerId?: string } = {},
+  fallback = DEFAULT_PLANNER_MODEL, who: 'planner' | 'fleet planner' = 'planner',
+) {
+  const { models } = await availableModels(project);
+  const connections = await listConnections(store.root);
+  let role = choice.connectionId ? undefined : choice.providerId;
+  // Older settings saved only the model. Recover its provider unless the
+  // project explicitly chose a default connection that should take priority.
+  if (!choice.connectionId) {
+    role ??= !project?.provider && !project?.connectionId ? models.find(m => m.id === requested)?.providerId : undefined;
+  }
+  // The project's default is only asked for when the planner falls to it, so a
+  // planner pointed at a connection of its own is not refused over the
+  // project's. `anthropic` is not a connection: it asks planningChoice for
+  // Claude Code beside a project whose own provider is something else, as it
+  // always did.
+  const projectOwn = () => projectConnection(project ?? {}, connections);
+  const chosen = choice.connectionId
+    ? chooseConnection(who, { connectionId: choice.connectionId }, { ref: providerOf({}) }, connections)
+    : role === 'anthropic'
+      ? projectOwn()
+      : chooseConnection(who, { providerId: role }, projectOwn(), connections);
+  const own = chosen.ref;
+  const picked = planningChoice(own, requested, role === 'anthropic' ? role : undefined, models, fallback);
+  const resolved = withRoleModel(await resolveProvider(picked.provider, store.root), picked.model);
+  // The same catalogue-model-on-a-gateway refusal dispatch makes, said in the
+  // chat footer before a turn is spent on the upstream's 400.
+  const foreign = foreignModelProblem(who, picked.model, resolved.wire, resolved.label);
+  if (foreign) throw new ConnectionRefusedError(foreign);
+  // The connection answering, with its cached health, for the chat footer —
+  // only when the planner really runs on it (planningChoice can swap in
+  // Claude Code), and only when it is a connection at all: a project on a
+  // legacy blob or the server default shows exactly what it always did.
+  const pin = picked.provider === own ? chosen.pin : undefined;
+  const connection = pin
+    ? { id: pin.id, name: pin.name ?? pin.id, health: cachedHealth(pin.id, pin.revision) }
+    : undefined;
+  return { ...picked, resolved, models, connection };
+}
+
+/**
+ * A project's default connection as the fleet card shows it: name, kind and
+ * cached health — or `missing`, when the id names nothing in the list.
+ */
+function connectionCard(id: string, connections: Connection[]) {
+  const c = findConnection(id, connections);
+  if (!c) return { id, missing: true as const, health: null };
+  return { id: c.id, name: c.name, kind: c.ref.kind, health: cachedHealth(c.id, c.revision) };
+}
+
+/** The chat footer's `who`: model, provider label, basis, and the connection when there is one. */
+function whoOf(route: Awaited<ReturnType<typeof planningRoute>>) {
+  return {
+    model: route.model,
+    provider: route.resolved.label,
+    costBasis: route.resolved.costBasis,
+    ...(route.connection ? { connection: route.connection } : {}),
+  };
+}
+
+/**
+ * Why the planner cannot be routed at all, for GET /chat — the refusal
+ * sentence the first turn would otherwise only say as a chat_error.
+ */
+function routeRefusal(err: unknown): string | null {
+  return err instanceof ConnectionRefusedError ? err.message : null;
+}
 
 /**
  * The one provider problem `resolveProvider` cannot see: a Claude Code
@@ -408,10 +523,15 @@ async function signedInProblem(resolved: ResolvedProvider): Promise<string | nul
     'or give this project a provider of its own (an Anthropic API key, Codex, or an OpenAI-compatible endpoint) in Settings → Provider.';
 }
 
+/** Kinds whose credential is a key Foreman stores, rather than a login a CLI keeps. */
+function takesStoredKey(c: Connection): boolean {
+  return c.ref.kind === 'anthropic-api' || c.ref.kind === 'openai-compatible';
+}
+
 /** Whether a project's provider has a key on file. Never the key itself. */
 async function providerHasKeyOf(p: Project): Promise<boolean> {
-  const ref = providerOf(p);
-  return 'id' in ref && ref.id ? hasSecret(store.root, ref.id) : false;
+  const ref = await projectRef(p);
+  return ref && 'id' in ref && ref.id ? hasSecret(store.root, ref.id) : false;
 }
 
 /** Is this endpoint on this machine? Decides "free" from "somebody's meter". */
@@ -520,9 +640,50 @@ const store = new RunStore(process.env.FOREMAN_HOME || undefined);
 
 /** Detected once: env is immutable for this process, and /projects polls at 3s. */
 const authPromise = detectAuth();
-/** Active runs by projectId (at most one per project); `null` marks a
- *  reservation taken synchronously before the run object exists. */
-const activeByProject = new Map<string, MissionRun | null>();
+/**
+ * Live runs by projectId, then by reservation ticket; `null` marks a
+ * reservation taken synchronously before the run object exists.
+ *
+ * A map per project rather than one run each, because a `worktree` project may
+ * run several missions at once — see src/isolation.ts, which owns every rule
+ * about how many. The ticket is what keeps that honest: a slot is released by
+ * the ticket that took it, so one mission ending can never drop another's
+ * entry, and a `shared` project — pinned at a limit of 1 — behaves exactly as
+ * it always did.
+ */
+const activeByProject = new Map<string, Map<string, MissionRun | null>>();
+
+/**
+ * Run ids currently being dispatched by a resume.
+ *
+ * A project reservation is not enough for a resume: two requests for the SAME
+ * interrupted run both read its record, both find the project has spare
+ * capacity — a worktree project has several — and both get a ticket. Two
+ * directors then start in one worktree, on one session id, writing over each
+ * other's metadata. The project counts missions; this counts the run.
+ *
+ * Held from the moment a resume is accepted until its run is attached or its
+ * dispatch fails, and checked-and-set with no await in between, like
+ * reserveProject.
+ */
+const resuming = new Set<string>();
+
+/**
+ * Run ids whose worktree is being removed right now.
+ *
+ * The removal route cannot decide with a single check that a run is not live:
+ * it then asks git two questions — is the branch merged, is the tree dirty —
+ * and a resume arriving during those awaits gets past a `live` that was read
+ * as false a moment earlier. The removal would then delete the checkout out
+ * from under a mission that had just started in it, and write the metadata it
+ * read beforehand back over the running record.
+ *
+ * So the removal claims the run for as long as it takes, and the resume route
+ * refuses a run that is claimed. Both claims are synchronous check-and-set with
+ * no await in between, like reserveProject: whichever gets there first wins and
+ * the other is told why.
+ */
+const removingWorktrees = new Set<string>();
 const sseClients = new Set<http.ServerResponse>();
 
 /**
@@ -545,8 +706,95 @@ setInterval(() => {
 }, 25_000).unref();
 
 function activeRuns(): MissionRun[] {
-  // Filter out reservation placeholders (see reserveProject).
-  return [...activeByProject.values()].filter((r): r is MissionRun => Boolean(r));
+  // Flattened across projects, reservation placeholders filtered out (see
+  // reserveProject).
+  const out: MissionRun[] = [];
+  for (const slots of activeByProject.values()) {
+    for (const run of slots.values()) if (run) out.push(run);
+  }
+  return out;
+}
+
+/** One project's attached runs, newest first. A reservation is not a run yet. */
+function liveRunsOf(projectId: string): MissionRun[] {
+  const slots = activeByProject.get(projectId);
+  if (!slots) return [];
+  return [...slots.values()]
+    .filter((r): r is MissionRun => Boolean(r))
+    .sort((a, b) => b.meta.createdAt - a.meta.createdAt);
+}
+
+/**
+ * How many missions this project is holding — reservations INCLUDED.
+ *
+ * A placeholder has to count, or two requests arriving before either has a run
+ * object would read the same count and both pass the limit: the reservation is
+ * the whole reason the check is race-free.
+ */
+function liveCountOf(projectId: string): number {
+  return activeByProject.get(projectId)?.size ?? 0;
+}
+
+/**
+ * Where each reservation's mission works, by ticket: its own worktree, or the
+ * project's checkout.
+ *
+ * Kept beside the reservation rather than read off the runs, for the same
+ * reason the reservation exists at all — a run is not attached until seconds
+ * after it is reserved, and the question "is anyone already working in the
+ * project folder?" has to be answerable in that window. Written in
+ * reserveProject and dropped in releaseProject, the only two places a slot is
+ * taken or given back, so it cannot outlive its ticket.
+ */
+const reservedWorkspaces = new Map<string, Isolation>();
+
+/**
+ * How many live missions in this project are working in the project's own
+ * checkout. Worktree runs are not among them — that is the point of them.
+ */
+function sharedLiveOf(projectId: string): number {
+  let n = 0;
+  for (const ticket of activeByProject.get(projectId)?.keys() ?? []) {
+    if (reservedWorkspaces.get(ticket) !== 'worktree') n += 1;
+  }
+  return n;
+}
+
+/**
+ * A dispatch nobody waits for, whose reservation cannot leak.
+ *
+ * driveRun gives the ticket back on every path it owns, but startRun and
+ * resumeRun do real work on the way there — a settings read, a git call, a
+ * mission doc restored — and a throw in any of it would leave the slot held
+ * for the life of the process: a project one mission short for ever, with
+ * nothing on screen to say why. Releasing here is safe even when driveRun
+ * already did it; releaseProject is idempotent.
+ */
+function dispatch(projectId: string, ticket: string, started: Promise<void>): void {
+  void started.catch((err) => {
+    console.error(`dispatch for project ${projectId} failed:`, err);
+    releaseProject(projectId, ticket);
+  });
+}
+
+/** The run that filled a reservation, under the ticket that took it. */
+function attachRun(projectId: string, ticket: string, run: MissionRun): void {
+  const slots = activeByProject.get(projectId) ?? new Map<string, MissionRun | null>();
+  slots.set(ticket, run);
+  activeByProject.set(projectId, slots);
+}
+
+/**
+ * Gives one reservation back. Idempotent, and the project's map goes when its
+ * last slot does, so `activeByProject` holds only projects with something live
+ * in them and `has(projectId)` still reads as "a mission is running here".
+ */
+function releaseProject(projectId: string, ticket: string): void {
+  reservedWorkspaces.delete(ticket);
+  const slots = activeByProject.get(projectId);
+  if (!slots) return;
+  slots.delete(ticket);
+  if (!slots.size) activeByProject.delete(projectId);
 }
 
 /**
@@ -738,43 +986,79 @@ async function agentEnvFor(
  * are dropped by design. Whether money is real is the provider's answer, not
  * the role's.
  */
-async function crewBasesFor(meta: RunMeta): Promise<Record<string, { basis: CostBasis; native: boolean }> | undefined> {
-  const wanted = (meta.crew ?? []).filter((p) => p.providerId);
+async function crewBasesFor(
+  meta: RunMeta, pinned?: Map<string, ProviderRef>,
+): Promise<Record<string, { basis: CostBasis; native: boolean }> | undefined> {
+  const wanted = pinned ? (meta.crew ?? []).filter((p) => pinned.has(p.id)) : (meta.crew ?? []).filter((p) => p.providerId);
   if (!wanted.length) return undefined;
   const out: Record<string, { basis: CostBasis; native: boolean }> = {};
-  const seen = new Map<string, { basis: CostBasis; native: boolean } | null>();
+  // The PROVIDER is cached by id — resolving one reads a key off disk — but the
+  // BASIS is computed per preset, because roleCost answers about a provider AND
+  // a model. One endpoint can serve a free local model beside a priced remote
+  // one, so caching the basis by provider gave the second preset whatever the
+  // first preset's model happened to cost: a paid reviewer inheriting a free
+  // basis is a reviewer whose spending never arms the dollar cap.
+  const providers = new Map<string, Awaited<ReturnType<typeof resolveProvider>> | null>();
   for (const preset of wanted) {
     const id = preset.providerId as string;
-    if (!seen.has(id)) {
+    if (pinned) {
+      // A pinned run's reviewer runs where it was pointed or not at all:
+      // crewEnvsFor has already refused the run if this does not resolve.
+      const resolved = await resolveProvider(pinned.get(preset.id)!, store.root);
+      const model = preset.model ?? meta.workerModel;
+      out[preset.id] = {
+        basis: (await roleCost(withRoleModel(resolved, model), model)).basis,
+        native: resolved.wire === 'anthropic-native',
+      };
+      continue;
+    }
+    if (!providers.has(id)) {
       const ref = providerForRole(meta, id);
       const resolved = 'id' in ref && ref.id === id
         ? await resolveProvider(ref, store.root).catch(() => null)
         : null;
-      seen.set(id, resolved && !providerProblem(resolved)
-        ? {
-          basis: (await roleCost(withRoleModel(resolved, preset.model ?? meta.workerModel), preset.model ?? meta.workerModel)).basis,
-          // Whether the SDK's dollar figure for this preset IS the bill, or
-          // whether it is a gateway that reports through the run's ledger.
-          native: resolved.wire === 'anthropic-native',
-        }
-        : null);
+      providers.set(id, resolved && !providerProblem(resolved) ? resolved : null);
     }
-    const cost = seen.get(id);
-    if (cost) out[preset.id] = cost;
+    const resolved = providers.get(id);
+    if (!resolved) continue;
+    const model = preset.model ?? meta.workerModel;
+    out[preset.id] = {
+      basis: (await roleCost(withRoleModel(resolved, model), model)).basis,
+      // Whether the SDK's dollar figure for this preset IS the bill, or
+      // whether it is a gateway that reports through the run's ledger.
+      native: resolved.wire === 'anthropic-native',
+    };
   }
   return Object.keys(out).length ? out : undefined;
 }
 
 async function crewEnvsFor(
-  meta: RunMeta, ledgerKey: string,
+  meta: RunMeta, ledgerKey: string, pinned?: Map<string, ProviderRef>,
 ): Promise<Record<string, ReturnType<typeof providerEnv>> | undefined> {
-  const wanted = (meta.crew ?? []).filter((p) => p.providerId);
+  const wanted = pinned ? (meta.crew ?? []).filter((p) => pinned.has(p.id)) : (meta.crew ?? []).filter((p) => p.providerId);
   if (!wanted.length) return undefined;
   // One resolution per distinct provider, not per preset: two reviewers on the
   // same endpoint are one credential and one gateway.
   const bases = new Map<string, ResolvedProvider | null>();
   const out: Record<string, ReturnType<typeof providerEnv>> = {};
   for (const preset of wanted) {
+    if (pinned) {
+      // A run dispatched under connection pinning does not degrade a reviewer
+      // to the worker's provider — that is a silent change of who reviews and
+      // who pays (docs/connections.md §5). It is asked here, before the run
+      // starts, so the refusal never strands a mission at its review step.
+      const key = preset.connection?.id ?? `own:${preset.id}`;
+      if (!bases.has(key)) bases.set(key, await resolveProvider(pinned.get(preset.id)!, store.root));
+      const withModel = withRoleModel(bases.get(key)!, preset.model ?? meta.workerModel);
+      const problem = providerProblem(withModel);
+      if (problem) throw new Error(`the ${preset.name} reviewer cannot run — ${problem}`);
+      const foreign = foreignModelProblem(
+        { crew: preset.name }, preset.model ?? meta.workerModel, withModel.wire, withModel.label,
+      );
+      if (foreign) throw new ConnectionRefusedError(foreign);
+      out[preset.id] = await agentEnvFor(withModel, meta.id, ledgerKey);
+      continue;
+    }
     const id = preset.providerId as string;
     if (!bases.has(id)) {
       const ref = providerForRole(meta, id);
@@ -960,13 +1244,15 @@ notifyHub.onAnswer((a) => {
         void notifyHub.say(`Discarded the proposal for <b>${escTg(project.name)}</b>. Tell the planner what to change.`);
         return;
       }
-      if (!reserveProject(a.projectId)) { void notifyHub.say(`<b>${escTg(project.name)}</b> already has an active mission.`); return; }
+      const iso = await isolationFor(project);
+      const reserved = reserveProject(a.projectId, { ...iso, projectName: project.name });
+      if ('error' in reserved) { void notifyHub.say(`${escTg(reserved.error)}.`); return; }
       // Exactly what the card in the browser would start: the proposal's
       // brief, its budget, its models and its browser judgement.
-      void startRun(a.projectId, project.folder, prop.mission, prop.budgetUsd,
+      dispatch(a.projectId, reserved.ticket, startRun(a.projectId, reserved.ticket, iso.isolation, project.folder, prop.mission, prop.budgetUsd,
         modelChoice(prop.directorModel), modelChoice(prop.workerModel), prop.browser === true,
         providerOf(project), { director: prop.directorProviderId, worker: prop.workerProviderId },
-        { startedBy: 'phone' });
+        { startedBy: 'phone' }));
       void notifyHub.say(`Started <b>${escTg(project.name)}</b> as proposed, cap $${prop.budgetUsd}.`);
     })();
   }
@@ -1093,9 +1379,26 @@ async function boxCount(folder: string): Promise<string> {
   return ticked + open ? `${ticked} of ${ticked + open} boxes ticked` : 'no checklist yet';
 }
 
+/**
+ * A project's runs, from a list of every run there is.
+ *
+ * The owning project is `r.projectId`, and it has to be: since worktree
+ * isolation, a run's `folder` is the checkout it worked in, which for such a
+ * project is `<FOREMAN_HOME>/worktrees/…` and never the project's own folder.
+ * Comparing folders alone silently drops every isolated mission — the run is
+ * still there, but "last run", the track record and the planner's budget
+ * anchor all report an empty history.
+ *
+ * The folder still answers for runs recorded before `projectId` existed: those
+ * have no owner to compare, and all of them ran in the project folder.
+ */
+function runsOfProject(runs: readonly RunMeta[], project: { id: string; folder: string }): RunMeta[] {
+  return runs.filter((r) => (r.projectId ? r.projectId === project.id : r.folder === project.folder));
+}
+
 async function lastRunOf(project: Project): Promise<RunMeta | null> {
   const runs = await store.listRuns().catch(() => [] as RunMeta[]);
-  return runs.filter((r) => r.folder === project.folder && r.status !== 'running')
+  return runsOfProject(runs, project).filter((r) => r.status !== 'running')
     .sort((a, b) => b.createdAt - a.createdAt)[0] ?? null;
 }
 
@@ -1114,8 +1417,10 @@ const fleetHost: FleetHost = {
     const runs = await store.listRuns().catch(() => [] as RunMeta[]);
     const out: FleetProjectView[] = [];
     for (const p of all) {
-      const live = activeByProject.get(p.id);
-      const last = runs.filter((r) => r.folder === p.folder && r.status !== 'running').sort((a, b) => b.createdAt - a.createdAt)[0];
+      // The newest live run stands for the project here: the front desk speaks
+      // in sentences, and "what is happening in this project" is the latest.
+      const live = liveRunsOf(p.id)[0] ?? null;
+      const last = runsOfProject(runs, p).filter((r) => r.status !== 'running').sort((a, b) => b.createdAt - a.createdAt)[0];
       const meta = await store.readChatMeta(p.id).catch(() => null);
       out.push({
         id: p.id, name: p.name, folder: p.folder,
@@ -1169,11 +1474,17 @@ const fleetHost: FleetHost = {
   async projectDetail(ref) {
     const project = await findProject(ref);
     if (!project) return noSuchProject(ref);
-    const live = activeByProject.get(project.id);
+    const live = liveRunsOf(project.id)[0] ?? null;
     const lines = [`${project.name} — ${project.folder}`];
     if (live) {
       const m = live.meta;
       lines.push(`RUNNING "${runTitle(m)}" · ${spendLine(m)} · ${Math.round((Date.now() - m.createdAt) / 60_000)} min so far`);
+      // A worktree project can have several going at once; the newest is
+      // detailed below, but saying nothing about the others would read as
+      // "one mission here" to whoever is asking.
+      for (const other of liveRunsOf(project.id).slice(1)) {
+        lines.push(`also running "${runTitle(other.meta)}" · ${spendLine(other.meta)} (${other.meta.id})`);
+      }
       lines.push(await boxCount(m.folder));
       if (m.workers.length) {
         lines.push(`crew: ${m.workers.map((w) => `${w.id} ${w.status} (${clipText(firstLine(w.task), 60)})`).join('; ')}`);
@@ -1195,7 +1506,7 @@ const fleetHost: FleetHost = {
         if (words.error) lines.push(`it stopped with: ${clipText(words.error, 300)}`);
       }
     }
-    const rec = projectRecord((await store.listRuns().catch(() => [] as RunMeta[])).filter((r) => r.folder === project.folder));
+    const rec = projectRecord(runsOfProject(await store.listRuns().catch(() => [] as RunMeta[]), project));
     if (rec.done >= 2 && rec.medianCostUsd !== undefined) lines.push(`track record: ${rec.done} of ${rec.runs} missions finished; a finished one here costs about $${rec.medianCostUsd.toFixed(2)}${rec.medianMinutes !== undefined ? ` and takes ~${rec.medianMinutes} min` : ''}${rec.capHits ? `; ${rec.capHits} hit the cap` : ''}`);
     const meta = await store.readChatMeta(project.id).catch(() => null);
     if (meta?.proposal) lines.push(`a proposal is waiting for Start or Discard: "${clipText(firstLine(meta.proposal.mission), 100)}" cap $${meta.proposal.budgetUsd}`);
@@ -1269,7 +1580,10 @@ const fleetHost: FleetHost = {
   async proposeMission(ref, p) {
     const project = await findProject(ref);
     if (!project) return noSuchProject(ref);
-    if (activeByProject.has(project.id)) return `${project.name} has a mission running; one active mission per project.`;
+    // Any live run, even in a project that could take another: a proposal is a
+    // card the human comes back to, and proposing the next step while one is
+    // still in flight is how two overlapping briefs get started by accident.
+    if (activeByProject.has(project.id)) return `${project.name} has a mission running; propose the next step once it has ended.`;
     const meta = await chatMetaOf(project.id);
     const proposal: MissionProposal = { ...p, id: `mp-${Date.now().toString(36)}`, createdAt: Date.now() };
     await store.writeChatMeta({ ...meta, proposal, updatedAt: Date.now() });
@@ -1282,9 +1596,14 @@ const fleetHost: FleetHost = {
   async steer(ref, note) {
     const project = await findProject(ref);
     if (!project) return noSuchProject(ref);
-    const run = activeByProject.get(project.id);
+    const live = liveRunsOf(project.id);
+    const run = live[0];
     if (!run) return `${project.name} has no mission running, so there is no director to steer.`;
-    return run.steer(note) ? `Note passed to ${project.name}'s director; it reads it at its next turn.` : `${project.name}'s director is no longer accepting notes (the run is ending).`;
+    // Several missions can be live in one project, and a note has to land on
+    // one of them: the newest, said out loud so nobody assumes it reached the
+    // other. Steering a particular run by id is POST /steer's job.
+    const which = live.length > 1 ? ` (its newest mission, ${run.meta.id}; ${live.length - 1} other${live.length > 2 ? 's are' : ' is'} also running)` : '';
+    return run.steer(note) ? `Note passed to ${project.name}'s director${which}; it reads it at its next turn.` : `${project.name}'s director is no longer accepting notes (the run is ending).`;
   },
 };
 
@@ -1297,14 +1616,15 @@ async function driveFleetTurn(text: string, via: 'telegram' | 'http'): Promise<{
   const emit = makeChatEmitter(FLEET_CHAT_ID);
   const meta = await chatMetaOf(FLEET_CHAT_ID);
   const g = (await store.readSettings().catch(() => ({ global: {}, projects: {} }))).global as Record<string, unknown>;
-  const model = modelChoice(g.fleetPlannerModel ?? g.plannerModel) || DEFAULT_FLEET_MODEL;
+  const requestedModel = modelChoice(g.fleetPlannerModel ?? g.plannerModel);
   const abort = new AbortController();
   fleetAbort = abort;
   emit('chat_message', { text, via });
   const stopBusy = via === 'telegram' ? notifyHub.busy() : () => {};
   try {
-    const resolved = await resolveProvider(providerOf({}), store.root);
-    emit('chat_turn', { state: 'thinking', model, provider: resolved.label, costBasis: resolved.costBasis });
+    const route = await planningRoute(null, requestedModel, fleetPlannerChoice(g), DEFAULT_FLEET_MODEL, 'fleet planner');
+    const { resolved, model, models, provider } = route;
+    emit('chat_turn', { state: 'thinking', ...whoOf(route) });
     const problem = providerProblem(resolved) ?? await signedInProblem(resolved);
     if (problem) {
       emit('chat_error', { error: `provider unavailable — ${problem}` });
@@ -1312,28 +1632,35 @@ async function driveFleetTurn(text: string, via: 'telegram' | 'http'): Promise<{
     }
     const cwd = projectsRoot(g.projectsRoot);
     await mkdir(cwd, { recursive: true }).catch(() => {});
-    const { models } = await availableModels(null).catch(() => ({ models: [] }));
     // The first turn ever looks back two hours; every later one looks back
     // to the end of the previous turn.
     const since = meta.sessionId ? meta.updatedAt : Date.now() - 2 * 3_600_000;
+    const session = await planningSession(meta, resolved);
     const result = await runFleetTurn({
-      sessionId: meta.sessionId, text, model, cwd, host: fleetHost, via,
+      sessionId: session.sessionId, text: session.history + text, model, cwd, host: fleetHost, via,
       news: fleetNews(since), sinceMs: Date.now() - since,
       models: models.map((m) => ({ id: m.id, label: m.label, providerId: m.providerId, providerLabel: m.providerLabel, costBasis: m.costBasis, note: m.note, record: m.record })),
       agentEnv: await agentEnvFor(resolved, `chat:${FLEET_CHAT_ID}`),
       emit, abort,
     });
-    const next: ChatMeta = { ...meta, sessionId: result.sessionId ?? meta.sessionId, costUsd: meta.costUsd + result.costUsd, updatedAt: Date.now() };
+    const next: ChatMeta = { ...meta, providerKey: session.providerKey, sessionId: result.sessionId ?? session.sessionId, costUsd: meta.costUsd + result.costUsd, updatedAt: Date.now() };
     await store.writeChatMeta(next);
     emit('chat_cost', { costUsd: next.costUsd, turnUsd: result.costUsd });
     if (result.stopped) emit('chat_error', { error: 'Stopped — the rest of this reply was discarded.' });
-    else if (result.error) emit('chat_error', { error: result.error });
+    else if (result.error) emit('chat_error', { error: planningError(result.error, provider) });
     if (via === 'telegram') {
       if (result.error) void notifyHub.say(`The fleet planner hit an error: ${escTg(result.error)}`);
       else if (result.said) void notifyHub.say(escTg(result.said.slice(0, 3500)));
     }
     return { text: result.said, costUsd: result.costUsd, handedOff: result.handedOff, error: result.error };
   } catch (err) {
+    // A planner pointed at a connection that does not resolve is refused in
+    // the footer like any other provider problem; it is not a Foreman bug.
+    if (err instanceof ConnectionRefusedError) {
+      const error = `connection refused — ${err.message}`;
+      emit('chat_error', { error });
+      return { text: '', costUsd: 0, error };
+    }
     console.error('fleet planning turn failed:', err);
     emit('chat_error', { error: String(err) });
     return { text: '', costUsd: 0, error: String(err) };
@@ -1389,9 +1716,9 @@ async function handlePhoneText(text: string, replyTo?: string): Promise<void> {
           if (!all.length) return say('No projects linked yet. /new &lt;name&gt; creates one.');
           const runs = await store.listRuns();
           const lines = all.map((p) => {
-            const live = activeByProject.has(p.id);
-            const last = runs.filter((r) => r.folder === p.folder).sort((a, b) => b.createdAt - a.createdAt)[0];
-            return `• <b>${escTg(p.name)}</b> — ${live ? 'running' : last ? `last run ${last.status}` : 'no runs yet'}`;
+            const live = liveCountOf(p.id);
+            const last = runsOfProject(runs, p).sort((a, b) => b.createdAt - a.createdAt)[0];
+            return `• <b>${escTg(p.name)}</b> — ${live > 1 ? `${live} missions running` : live ? 'running' : last ? `last run ${last.status}` : 'no runs yet'}`;
           });
           return say(`<b>Fleet</b>\n${lines.join('\n')}`);
         }
@@ -1445,7 +1772,13 @@ async function handlePhoneText(text: string, replyTo?: string): Promise<void> {
         case 'plan': case 'run': {
           const project = await findProject(cmd.project);
           if (!project) return say(`No project called <b>${escTg(cmd.project)}</b>. /projects lists them; /new creates one.`);
-          if (activeByProject.has(project.id)) return say(`<b>${escTg(project.name)}</b> has a mission running — /status shows it.`);
+          // Planning waits for the folder to be quiet whatever the isolation —
+          // the planner reads the tree a mission is changing. /run does not:
+          // whether another mission may start is the reservation's answer,
+          // below, and in a worktree project it can be yes.
+          if (cmd.cmd === 'plan' && activeByProject.has(project.id)) {
+            return say(`<b>${escTg(project.name)}</b> has a mission running — /status shows it.`);
+          }
           if (cmd.cmd === 'plan') {
             if (chatTurns.has(project.id)) return say('The planner is still replying — /stop ends that.');
             chatTurns.add(project.id);
@@ -1454,10 +1787,12 @@ async function handlePhoneText(text: string, replyTo?: string): Promise<void> {
           }
           // /run: skip the talk. The project's default cap bounds it; the
           // browser is off unless the brief says otherwise, like the composer.
-          if (!reserveProject(project.id)) return say(`<b>${escTg(project.name)}</b> already has an active mission.`);
-          void startRun(project.id, project.folder, cmd.text, project.defaultBudgetUsd,
+          const iso = await isolationFor(project);
+          const reserved = reserveProject(project.id, { ...iso, projectName: project.name });
+          if ('error' in reserved) return say(`${escTg(reserved.error)}.`);
+          dispatch(project.id, reserved.ticket, startRun(project.id, reserved.ticket, iso.isolation, project.folder, cmd.text, project.defaultBudgetUsd,
             modelChoice(undefined), modelChoice(undefined), /screenshot|browser|render|console/i.test(cmd.text),
-            providerOf(project), {}, { startedBy: 'phone' });
+            providerOf(project), {}, { startedBy: 'phone' }));
           return say(`Started a mission on <b>${escTg(project.name)}</b> with a $${project.defaultBudgetUsd} cap. I will tell you when it needs you or ends.`);
         }
         case 'schedules': {
@@ -1517,6 +1852,7 @@ async function patchGlobalSettings(patch: Record<string, unknown>): Promise<void
   }
   await store.writeSettings({ ...all, global });
   notifyCtxCache = null;
+  forgetIsolation();
 }
 
 /** Reads a project's chat meta, or the empty shape for one never started. */
@@ -1524,6 +1860,13 @@ async function chatMetaOf(projectId: string): Promise<ChatMeta> {
   const now = Date.now();
   return (await store.readChatMeta(projectId).catch(() => null))
     ?? { projectId, costUsd: 0, createdAt: now, updatedAt: now };
+}
+
+async function planningSession(meta: ChatMeta, resolved: ResolvedProvider) {
+  const providerKey = JSON.stringify([resolved.kind, resolved.configDir, resolved.useDefaultConfig, resolved.upstreamUrl, resolved.executable]);
+  if (!meta.sessionId || meta.providerKey === providerKey) return { sessionId: meta.sessionId, providerKey, history: '' };
+  const history = planningHistory(await store.readChatEvents(meta.projectId));
+  return { sessionId: undefined, providerKey, history: history ? `Previous planning conversation (context only):\n${history}\n\nCurrent request:\n` : '' };
 }
 
 /**
@@ -1553,18 +1896,16 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
   const stopBusy = via === 'telegram' ? notifyHub.busy() : () => {};
   try {
     const settings = await effectiveSettings(project.id);
-    const resolved = await resolveProvider(providerOf(project), store.root);
+    const route = await planningRoute(project, settings.plannerModel, {
+      connectionId: settings.plannerConnectionId, providerId: settings.plannerProviderId,
+    });
+    const { resolved, model, models, provider } = route;
     // Who is answering, said on every turn. A planning conversation had no
     // visible model or provider at all — the human was talking to "foreman"
     // and could not tell whether that meant Sonnet on their subscription or a
     // local model through a gateway, which decides both the quality of the
     // advice and who is paying for it.
-    emit('chat_turn', {
-      state: 'thinking',
-      model: settings.plannerModel || DEFAULT_PLANNER_MODEL,
-      provider: resolved.label,
-      costBasis: resolved.costBasis,
-    });
+    emit('chat_turn', { state: 'thinking', ...whoOf(route) });
     const problem = providerProblem(resolved) ?? await signedInProblem(resolved);
     if (problem) {
       emit('chat_error', { error: `provider unavailable — ${problem}` });
@@ -1573,7 +1914,7 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
     // What the machine can run, so a recommendation is a real id. Fetched
     // per turn because it is per turn: a provider that came up or went away
     // since the last message changes the answer.
-    const { models } = await availableModels(project).catch(() => ({ models: [] }));
+    const session = await planningSession(meta, resolved);
     const abort = new AbortController();
     chatAborts.set(project.id, abort);
     const result = await runPlanningTurn({
@@ -1583,17 +1924,18 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
         providerLabel: m.providerLabel, costBasis: m.costBasis, note: m.note, record: m.record,
       })),
       anchor: await budgetAnchorFor(project).catch(() => ''),
-      sessionId: meta.sessionId,
+      sessionId: session.sessionId,
       folder: project.folder,
-      text,
-      model: settings.plannerModel,
+      text: session.history + text,
+      model,
       agentEnv: await agentEnvFor(resolved, `chat:${project.id}`),
       emit,
       abort,
     });
     const next: ChatMeta = {
       ...meta,
-      sessionId: result.sessionId ?? meta.sessionId,
+      sessionId: result.sessionId ?? session.sessionId,
+      providerKey: session.providerKey,
       costUsd: meta.costUsd + result.costUsd,
       updatedAt: Date.now(),
       // A fresh proposal replaces an older unused one: the conversation moved
@@ -1604,7 +1946,7 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
     await store.writeChatMeta(next);
     emit('chat_cost', { costUsd: next.costUsd, turnUsd: result.costUsd });
     if (result.stopped) emit('chat_error', { error: 'Stopped — the rest of this reply was discarded.' });
-    else if (result.error) emit('chat_error', { error: result.error });
+    else if (result.error) emit('chat_error', { error: planningError(result.error, provider) });
     // The phone hears the planner's last words unless a card (question or
     // proposal) already said them; a bare "done" would be noise.
     if (via === 'telegram') {
@@ -1612,6 +1954,13 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
       else if (!asked && said) void notifyHub.say(`<b>${escTg(project.name)}</b>\n${escTg(said.slice(0, 3500))}`);
     }
   } catch (err) {
+    // A planner pointed at a connection that does not resolve is refused in
+    // the footer like any other provider problem — see planningRoute.
+    if (err instanceof ConnectionRefusedError) {
+      emit('chat_error', { error: `connection refused — ${err.message}` });
+      if (via === 'telegram') void notifyHub.say(`<b>${escTg(project.name)}</b> · ${escTg(err.message)}`);
+      return;
+    }
     // runPlanningTurn does not throw; anything here is a Foreman bug or a
     // storage failure, and must not take the server down with it.
     console.error(`planning turn failed for project ${project.id}:`, err);
@@ -1650,14 +1999,51 @@ async function consumeProposal(projectId: string, runId: string, mission: string
 }
 
 /**
- * Reserves a project for a new/resumed mission. Synchronous check-and-set:
- * routes call this AFTER their last await and BEFORE any further await, which
- * makes "one active mission per project" race-free on the single JS thread.
+ * Reserves a slot in a project for a new/resumed mission. Synchronous
+ * check-and-set: routes call this AFTER their last await and BEFORE any
+ * further await, which makes the project's concurrency limit race-free on the
+ * single JS thread. The isolation and the configured limit are read before and
+ * handed in for exactly that reason — nothing in here may wait.
+ *
+ * The answer is either a ticket, to be carried to driveRun so the slot is
+ * released once and for the right run, or the sentence to tell the caller.
+ * `reservationDecision` in src/isolation.ts owns both the limit and the
+ * wording; a shared project still says what it always said.
+ *
+ * The ticket is a run id from the same generator the runs use: the caller has
+ * to thread it through anyway, and an id is far easier to find in a log than a
+ * counter when a release goes missing. It is not the run's own id — the run
+ * does not exist yet.
  */
-function reserveProject(projectId: string): boolean {
-  if (activeByProject.has(projectId)) return false;
-  activeByProject.set(projectId, null); // reservation placeholder
-  return true;
+function reserveProject(
+  projectId: string,
+  opts: {
+    isolation: Isolation; configured?: unknown; projectName?: string;
+    /**
+     * Where this mission will work. A new run's answer is the isolation the
+     * reservation is being granted under; a RESUME's is its own record — a run
+     * from before the project was flipped to 'worktree' has none, and works in
+     * the project folder however the project is configured today.
+     */
+    workspace?: Isolation;
+  },
+): { ticket: string } | { error: string; limit: number } {
+  const workspace = opts.workspace ?? opts.isolation;
+  const decision = reservationDecision({
+    live: liveCountOf(projectId),
+    isolation: opts.isolation,
+    configured: opts.configured,
+    projectName: opts.projectName,
+    workspace,
+    sharedLive: sharedLiveOf(projectId),
+  });
+  if (!decision.ok) return { error: decision.reason, limit: decision.limit };
+  const ticket = newRunId();
+  const slots = activeByProject.get(projectId) ?? new Map<string, MissionRun | null>();
+  slots.set(ticket, null); // reservation placeholder
+  activeByProject.set(projectId, slots);
+  reservedWorkspaces.set(ticket, workspace);
+  return { ticket };
 }
 
 /**
@@ -1682,9 +2068,13 @@ async function servicesBase(): Promise<string> {
   return u.origin;
 }
 
-/** Runs a mission to completion. The project must already be reserved. */
+/**
+ * Runs a mission to completion. The project must already be reserved, and
+ * `ticket` is that reservation: every exit from here releases it, so the slot
+ * goes back exactly once and only this run's own.
+ */
 async function driveRun(
-  projectId: string, meta: RunMeta, resume?: { sessionId?: string },
+  projectId: string, ticket: string, meta: RunMeta, resume?: { sessionId?: string },
   changes?: { directorChanged: boolean; workerChanged: boolean },
 ): Promise<void> {
   const emit = makeEmitter(meta.id, projectId);
@@ -1703,7 +2093,8 @@ async function driveRun(
     emit('run_error', { error: `provider unavailable — ${problem}` });
     emit('run_finished', { status: 'error', costUsd: meta.costUsd });
     drivingRuns.delete(meta.id);
-    activeByProject.delete(projectId);
+    releaseRepoHold(meta.id);
+    releaseProject(projectId, ticket);
     return;
   }
   // Each role's provider, checked against its model before anything is
@@ -1716,8 +2107,21 @@ async function driveRun(
     const project = await store.getProject(projectId).catch(() => null);
     const { models } = await availableModels(project).catch(() => ({ models: [] as ModelOption[] }));
     const known = models.map((m) => ({ id: m.id, providerId: m.providerId }));
-    const director = reconcileRole('director', meta.directorModel, meta.directorProviderId, known);
-    const worker = reconcileRole('workers', meta.workerModel, meta.workerProviderId, known);
+    if (!meta.directorModel) meta.directorModel = planningChoice(providerOf(meta), undefined, undefined, known, 'opus').model;
+    if (!meta.workerModel) meta.workerModel = planningChoice(providerOf(meta), undefined, undefined, known, 'sonnet').model;
+    // A role a pinned run already holds a connection for is settled: the
+    // connection is the authority, and this list — still keyed by the legacy
+    // provider ids — must not move it somewhere else. Only a role being chosen
+    // now (a new dispatch, a role "Resume on…" re-picked, one that runs on a
+    // legacy project blob) is checked, exactly as before.
+    const settledDirector = meta.pinsConnections && meta.directorConnection;
+    const settledWorker = meta.pinsConnections && meta.workerConnection;
+    const director: Reconciled = settledDirector
+      ? { providerId: meta.directorProviderId }
+      : reconcileRole('director', meta.directorModel, meta.directorProviderId, known);
+    const worker: Reconciled = settledWorker
+      ? { providerId: meta.workerProviderId }
+      : reconcileRole('workers', meta.workerModel, meta.workerProviderId, known);
     const notes = [director.note, worker.note].filter((n): n is string => Boolean(n));
     if (notes.length) {
       meta.directorProviderId = director.providerId;
@@ -1735,15 +2139,36 @@ async function driveRun(
   let roleBases: { director: CostBasis; worker: CostBasis; crew?: Record<string, { basis: CostBasis; native: boolean }> } | undefined;
   let gatewayRoles: { director: boolean; worker: boolean; crew?: boolean } = { director: false, worker: false };
   try {
+    // A run dispatched under connection pinning settles every role against
+    // the connections as they stand now: a new role is pinned, a pinned one
+    // must still exist at the revision it was pinned at. Anything else is a
+    // refusal with the reason — never the run's own provider in its place
+    // (docs/connections.md §5). A run recorded before pinning skips this and
+    // resolves exactly as it always did, through providerForRole.
+    let settled: SettledRoles | null = null;
+    if (meta.pinsConnections) {
+      settled = settleRoles(meta, await listConnections(store.root));
+      await store.writeMeta(meta).catch(() => {});
+    }
     // Resolved per role. Where both roles share a provider this resolves once
     // and starts one gateway; where they differ, the supervisor already runs a
     // process per provider.
-    const directorBase = meta.directorProviderId
-      ? await resolveProvider(providerForRole(meta, meta.directorProviderId), store.root)
-      : resolved;
-    const workerBase = meta.workerProviderId === meta.directorProviderId
-      ? directorBase
-      : await resolveProvider(providerForRole(meta, meta.workerProviderId), store.root);
+    let directorBase: ResolvedProvider;
+    let workerBase: ResolvedProvider;
+    if (settled) {
+      const pinned = settled;
+      directorBase = meta.directorConnection ? await resolveProvider(pinned.director, store.root) : resolved;
+      workerBase = meta.workerConnection?.id === meta.directorConnection?.id
+        ? directorBase
+        : meta.workerConnection ? await resolveProvider(pinned.worker, store.root) : resolved;
+    } else {
+      directorBase = meta.directorProviderId
+        ? await resolveProvider(providerForRole(meta, meta.directorProviderId), store.root)
+        : resolved;
+      workerBase = meta.workerProviderId === meta.directorProviderId
+        ? directorBase
+        : await resolveProvider(providerForRole(meta, meta.workerProviderId), store.root);
+    }
     // Each role's provider carries the model that role will run, so the
     // SDK's aliases (haiku/sonnet/opus) resolve to something its gateway
     // actually serves. Without this, the one call that still used an alias
@@ -1757,21 +2182,34 @@ async function driveRun(
       const roleProblem = providerProblem(p);
       if (roleProblem) throw new Error(roleProblem);
     }
+    // An Anthropic catalogue model on a gateway role dies as the upstream's
+    // own 400 two turns in; refused here instead, with what to pick.
+    for (const [role, p, model] of [
+      ['director', directorProvider, meta.directorModel],
+      ['workers', workerProvider, meta.workerModel],
+    ] as const) {
+      const foreign = foreignModelProblem(role, model, p.wire, p.label);
+      if (foreign) throw new ConnectionRefusedError(foreign);
+    }
     const key = ledgerKeyFor(meta);
     agentEnv = {
       director: await agentEnvFor(directorProvider, meta.id, key),
       worker: directorProvider === workerProvider
         ? await agentEnvFor(directorProvider, meta.id, key)
         : await agentEnvFor(workerProvider, meta.id, key),
-      crew: await crewEnvsFor(meta, key),
+      crew: await crewEnvsFor(meta, key, settled?.crew),
     };
     // Only roles that actually go through a gateway are counted there; a
     // native role's tokens arrive on the SDK's own result message, and adding
     // both would double every one of them.
+    // Resolved once: this reads every crew preset's provider off disk, and
+    // both the ledger-polling question and the run's per-preset bases are
+    // asked of the same answer.
+    const crewBases = await crewBasesFor(meta, settled?.crew);
     gatewayRoles = {
       // A crew preset on a gateway sends its tokens to the same ledger, so
       // polling has to run even when both ordinary roles are native.
-      crew: Object.values(await crewBasesFor(meta) ?? {}).some((c) => !c.native),
+      crew: Object.values(crewBases ?? {}).some((c) => !c.native),
       director: directorProvider.wire !== 'anthropic-native',
       worker: workerProvider.wire !== 'anthropic-native',
     };
@@ -1781,15 +2219,20 @@ async function driveRun(
       : await roleCost(workerProvider, meta.workerModel);
     roleBasis = combineBasis(directorCost.basis, workerCost.basis);
     prices = { director: directorCost.price, worker: workerCost.price };
-    roleBases = { director: directorCost.basis, worker: workerCost.basis, crew: await crewBasesFor(meta) };
+    roleBases = { director: directorCost.basis, worker: workerCost.basis, crew: crewBases };
   } catch (err) {
     meta.status = 'error';
     meta.endedAt = Date.now();
     await store.writeMeta(meta).catch(() => {});
-    emit('run_error', { error: String(err instanceof Error ? err.message : err) });
+    emit('run_error', {
+      error: err instanceof ConnectionRefusedError
+        ? `connection refused — ${err.message}`
+        : String(err instanceof Error ? err.message : err),
+    });
     emit('run_finished', { status: 'error', costUsd: meta.costUsd });
     drivingRuns.delete(meta.id);
-    activeByProject.delete(projectId);
+    releaseRepoHold(meta.id);
+    releaseProject(projectId, ticket);
     return;
   }
   // Frozen with the provider: whether this run's dollar figure is real money
@@ -1831,7 +2274,7 @@ async function driveRun(
       return { ok: true, url: `${await servicesBase()}${svc.path}`, path: svc.path, pid: pid ?? undefined };
     },
   });
-  activeByProject.set(projectId, run);
+  attachRun(projectId, ticket, run);
   try {
     if (changes?.directorChanged || changes?.workerChanged) {
       const parts = [
@@ -1860,32 +2303,140 @@ async function driveRun(
     // However the run ended, it no longer needs its gateways.
     releaseGateways(meta.id);
     drivingRuns.delete(meta.id);
-    if (activeByProject.get(projectId) === run) activeByProject.delete(projectId);
-    // Freeze the record: the mission doc and the deck as they stand at this
-    // moment, beside the run's meta and log. Done first, before the branch
-    // closes, so the record is what the crew left — a later mission in the
-    // same folder rewrites MISSION.md and the live diff, never this copy.
-    const frozen = await snapshotRun(store.runDirectory(meta.id), meta.folder, meta.id);
-    if (frozen.doc || frozen.deck) {
-      meta.snapshotAt = Date.now();
-      await store.writeMeta(meta).catch(() => {});
-    }
-    // A finished mission on its own branch closes with a commit of whatever
-    // the crew left uncommitted. Done only: an interrupted run resumes on
-    // the same branch and its tree, and an error is not a result to record.
-    if (meta.git && meta.status === 'done') {
-      const label = meta.title || meta.mission.split('\n').find((l) => l.trim())?.trim().slice(0, 72) || meta.id;
-      const closed = await closeMissionBranch(meta.folder, meta.git, `foreman: ${label}`);
-      meta.git = { branch: closed.branch, base: closed.base, baseHead: closed.baseHead, commits: closed.commits, commit: closed.commit ?? meta.git.commit };
-      await store.writeMeta(meta).catch(() => {});
-      gitInfoCache.delete(meta.folder);
-      const ahead = closed.commits ?? 0;
-      emit('git_committed', {
-        branch: closed.branch, base: closed.base, commits: ahead, commit: closed.commit, committed: closed.committed, error: closed.error,
-        text: closed.error
-          ? `Could not commit the mission's work on ${closed.branch}: ${closed.error}`
-          : `${closed.committed ? `Committed the mission's work as ${closed.commit}` : 'Nothing left to commit'} — ${closed.branch} is ${ahead} commit${ahead === 1 ? '' : 's'} ahead of ${closed.base}. Merge or open a pull request when you are ready; Foreman does neither.`,
-      });
+    try {
+      // Freeze the record: the mission doc and the deck as they stand at this
+      // moment, beside the run's meta and log. Done first, before the branch
+      // closes, so the record is what the crew left — a later mission in the
+      // same folder rewrites MISSION.md and the live diff, never this copy.
+      const frozen = await snapshotRun(store.runDirectory(meta.id), meta.folder, meta.id);
+      if (frozen.doc || frozen.deck) {
+        meta.snapshotAt = Date.now();
+        await store.writeMeta(meta).catch(() => {});
+      }
+      // A finished mission on its own branch closes with a commit of whatever
+      // the crew left uncommitted. Done only: an interrupted run resumes on
+      // the same branch and its tree, and an error is not a result to record.
+      let closeOutcome: Awaited<ReturnType<typeof closeMissionBranch>> | null = null;
+      if (meta.git && meta.status === 'done') {
+        const label = meta.title || meta.mission.split('\n').find((l) => l.trim())?.trim().slice(0, 72) || meta.id;
+        const closed = await closeMissionBranch(meta.folder, meta.git, `foreman: ${label}`);
+        closeOutcome = closed;
+        meta.git = { branch: closed.branch, base: closed.base, baseHead: closed.baseHead, commits: closed.commits, commit: closed.commit ?? meta.git.commit };
+        await store.writeMeta(meta).catch(() => {});
+        gitInfoCache.delete(meta.folder);
+        const ahead = closed.commits ?? 0;
+        emit('git_committed', {
+          branch: closed.branch, base: closed.base, commits: ahead, commit: closed.commit, committed: closed.committed, error: closed.error,
+          text: closed.error
+            ? `Could not commit the mission's work on ${closed.branch}: ${closed.error}`
+            : `${closed.committed ? `Committed the mission's work as ${closed.commit}` : 'Nothing left to commit'} — ${closed.branch} is ${ahead} commit${ahead === 1 ? '' : 's'} ahead of ${closed.base}. Merge or open a pull request when you are ready; Foreman does neither.`,
+        });
+        // The closing commit runs the repository's hooks — `git commit` here is
+        // not `--no-verify` — and a pre-commit hook that reformats or stages
+        // files changes the code AFTER the reviewer gate accepted it. The run
+        // would keep its 'done' and wear the reviewed badge over content nobody
+        // read, which is the same hole as a stale PASS, entered from the other
+        // end. So the gate is asked once more, against the tree as it now
+        // stands.
+        //
+        // Asked after EVERY closing attempt, not only a successful one. A
+        // formatter hook that rewrites files and then exits nonzero — the
+        // common shape of one — leaves `committed: false` and an error, and the
+        // files already changed: skipping the check there left the run marked
+        // done, wearing a PASS for content nobody read, and not even resumable
+        // because its status still said done.
+        //
+        // Cheap to ask unconditionally: the fingerprint is anchored to the
+        // mission's base (see changeFingerprint), so a close that preserved the
+        // content hashes identically and this costs one git call and changes
+        // nothing. Only a run with a required reviewer has a gate to re-ask.
+        if ((meta.crew ?? []).some((p) => p.requiredForDone)) {
+          const after = await changeFingerprint(meta.folder, meta.git.baseHead ?? null);
+          // Null is "cannot verify", which is not grounds to undo a status the
+          // gate already granted on a hash it could read: the gate itself
+          // fails closed at the moment it matters, and demoting a finished run
+          // because git went quiet afterwards would strand it.
+          const blockers = after === null ? [] : reviewBlockers(meta.crew, meta.reviews, after);
+          if (blockers.length) {
+            meta.status = 'interrupted';
+            await store.writeMeta(meta).catch(() => {});
+            emit('mission_unreviewed', {
+              blockers,
+              text: 'The closing commit changed the mission\'s files — a hook rewrote or staged '
+                + `something, whether or not the commit itself succeeded — so ${blockers.map((b) => b.name).join(', ')} no longer `
+                + `${blockers.length === 1 ? 'has' : 'have'} a PASS on the code this run actually ends with. `
+                + 'This run is not done. Resume to continue it.',
+            });
+            // The orchestrator has already said 'done' down this channel: the
+            // closing commit happens after the run ends. So the corrected
+            // status is sent again, or a page that is open keeps the badge the
+            // record no longer agrees with.
+            emit('run_finished', { status: meta.status, costUsd: meta.costUsd });
+          }
+        }
+      }
+      // What becomes of the worktree. Only a run that FINISHED and left no commit
+      // is cleaned up: an empty checkout is nothing but clutter, and the branch
+      // closing above has already committed anything the crew left, so "no
+      // commits" here really does mean the mission produced no code.
+      //
+      // An interrupted or failed run always keeps its worktree, whatever it
+      // contains — a resume needs that exact checkout, and resumeWorktree()
+      // refuses to resume without it rather than falling back to the project
+      // folder. That is why this reads `status === 'done'` and not "ended with no
+      // commits": the empty-and-interrupted run is the one case where removing
+      // the directory would take the resume with it.
+      if (meta.worktree && !meta.worktree.removedAt) {
+        const wt = meta.worktree;
+        const branch = meta.git?.branch ?? 'its branch';
+        // A closing commit that failed leaves an unknown outcome, not an empty
+        // mission — see worktreeAutoRemove. The tree is asked directly, because
+        // "nothing was committed" and "nothing is there" are different facts.
+        //
+        // uncommittedState, not dirtyPaths: dirtyPaths swallows its own
+        // failures and answers `[]`, so a git that could not run read exactly
+        // like a clean tree and worktreeAutoRemove's "nobody could look" branch
+        // was unreachable from here. The distinction is the whole point of the
+        // rule, so the call site has to be able to make it.
+        const leftovers = await uncommittedState(wt.path);
+        if (worktreeAutoRemove({
+          status: meta.status,
+          closeError: closeOutcome?.error ?? null,
+          commits: typeof meta.git?.commits === 'number' ? meta.git.commits : undefined,
+          dirty: leftovers ?? undefined,
+        })) {
+          const failed = await removeMissionWorktree(wt.repo, wt.path);
+          if (failed) {
+            emit('git_note', { error: true, text: `Could not remove this mission's empty worktree at ${wt.path}: ${failed}. It is safe to delete by hand.` });
+          } else {
+            wt.removedAt = Date.now();
+            wt.removedBy = 'foreman';
+            await store.writeMeta(meta).catch(() => {});
+            gitInfoCache.delete(wt.path);
+            emit('git_note', { text: `Removed this mission's worktree at ${wt.path}: it ended with no commits, so there was nothing in it to keep.` });
+          }
+        } else if (meta.status === 'done') {
+          emit('git_note', {
+            text: `This mission's work is still in its worktree at ${wt.path}, on ${branch}. `
+              + 'Merge or open a pull request from there when you are ready; the run page can remove the worktree once you have.',
+          });
+        } else {
+          emit('git_note', {
+            text: `Kept this mission's worktree at ${wt.path} so it can be resumed there — a resume needs that exact checkout and will not fall back to ${wt.repo}.`,
+          });
+        }
+      }
+    } finally {
+      // The reservation is given back last, not first: the closing commit
+      // above works in the mission's own checkout, and in a shared project the
+      // next mission would `checkout -b` in that same tree the moment the slot
+      // opens. A throw anywhere above must still release it, hence the finally.
+      //
+      // The parent repository goes back here too, and for the same reason it
+      // was claimed: it is held for the life of the RUN, so the run ending is
+      // exactly when the next mission in that repository may have it.
+      releaseRepoHold(meta.id);
+      releaseProject(projectId, ticket);
     }
   }
 }
@@ -1894,12 +2445,26 @@ async function driveRun(
 async function effectiveSettings(projectId: string): Promise<{
   toolPolicy: ToolPolicy; autoAllowReadOnly: boolean;
   directorModel: ModelChoice; workerModel: ModelChoice; plannerModel: ModelChoice;
-  /** Provider serving each role, when Settings pinned one with the model. */
-  directorProviderId?: string; workerProviderId?: string;
+  /**
+   * Provider serving each role, when Settings pinned one with the model — the
+   * legacy key. Absent when the same Settings level names a connection by
+   * the new key below instead, which then wins.
+   */
+  directorProviderId?: string; workerProviderId?: string; plannerProviderId?: string;
+  /** The connection each role is pointed at, by `*ConnectionId` (docs/connections.md §3). */
+  directorConnectionId?: string; workerConnectionId?: string; plannerConnectionId?: string;
   /** In a repository, each mission runs on a branch of its own (default on). */
   gitBranchPerMission: boolean;
   /** A mission in a worktree may use its parent repository without asking (default on). */
   allowWorktreeParent: boolean;
+  /** Whether missions here run in the project folder or each in a worktree of its own. */
+  isolation: Isolation;
+  /**
+   * How many missions may run at once, as configured — raw, because
+   * concurrencyLimit() is the one place that clamps it and pins a shared
+   * project at 1 whatever this says.
+   */
+  maxConcurrentMissions: unknown;
   /** Percent of the cap at which the director is told to start verifying (default 80). */
   budgetWarnAt: number;
   /** Ceiling on what this project's SCHEDULED runs may cost in one calendar month. */
@@ -1911,8 +2476,7 @@ async function effectiveSettings(projectId: string): Promise<{
     .catch(() => ({ global: {}, projects: {} as Record<string, object> }));
   const g = s.global as Record<string, unknown>;
   const p = (s.projects as Record<string, unknown>)[projectId] as Record<string, unknown> ?? {};
-  const str = (v: unknown): string | undefined =>
-    typeof v === 'string' && v.trim() ? v.trim() : undefined;
+
   return {
     toolPolicy: {
       ...DEFAULT_TOOL_POLICY,
@@ -1924,10 +2488,13 @@ async function effectiveSettings(projectId: string): Promise<{
     directorModel: modelChoice(p.directorModel ?? g.directorModel),
     workerModel: modelChoice(p.workerModel ?? g.workerModel),
     plannerModel: modelChoice(p.plannerModel ?? g.plannerModel),
-    directorProviderId: str(p.directorProviderId ?? g.directorProviderId),
-    workerProviderId: str(p.workerProviderId ?? g.workerProviderId),
+    ...roleChoiceOf('planner', plannerLevel(p, g)),
+    ...roleChoiceOf('director', roleLevel('director', p, g)),
+    ...roleChoiceOf('worker', roleLevel('worker', p, g)),
     gitBranchPerMission: (p.gitBranchPerMission ?? g.gitBranchPerMission) !== false,
     allowWorktreeParent: (p.allowWorktreeParent ?? g.allowWorktreeParent) !== false,
+    isolation: isolationChoice(p.isolation ?? g.isolation),
+    maxConcurrentMissions: p.maxConcurrentMissions ?? g.maxConcurrentMissions,
     budgetWarnAt: (() => {
       const raw = Number(p.budgetWarnAt ?? g.budgetWarnAt);
       return Number.isFinite(raw) && raw > 0 && raw < 100 ? raw : 60;
@@ -1947,7 +2514,7 @@ async function effectiveSettings(projectId: string): Promise<{
 /** What missions have cost in this project and across the fleet, as the planner's anchor. */
 async function budgetAnchorFor(project: Project): Promise<string> {
   const runs = await store.listRuns();
-  return budgetAnchor(projectRecord(runs.filter((r) => r.folder === project.folder)), projectRecord(runs), project.name);
+  return budgetAnchor(projectRecord(runsOfProject(runs, project)), projectRecord(runs), project.name);
 }
 
 /** Git facts per folder, for the fleet poll — asked at most every few seconds per project. */
@@ -1958,6 +2525,142 @@ async function gitInfoCached(folder: string): Promise<GitInfo> {
   const value = await gitInfo(folder);
   gitInfoCache.set(folder, { at: Date.now(), value });
   return value;
+}
+
+/**
+ * The effective isolation per project, for a few seconds — like gitInfoCache
+ * and for the same reason: /projects asks isolationFor for every project on a
+ * 3-second poll, and every ask reads settings.json off the disk. Cleared
+ * whenever settings are written, so a human who changes the isolation sees it
+ * on the next poll rather than when a timer happens to run out.
+ */
+const isolationCache = new Map<string, { at: number; value: { isolation: Isolation; configured: unknown } }>();
+function forgetIsolation(): void {
+  isolationCache.clear();
+}
+
+/**
+ * How this project runs its missions, as it will actually be honoured — the
+ * pair every reservation needs.
+ *
+ * `worktree` degrades to `shared` when the folder is not a git repository,
+ * because a worktree is a git feature and there is nothing to make one from.
+ * Settings refuses that combination per project when a human chooses it, but a
+ * GLOBAL default of 'worktree' applies to projects nobody chose it for, and it
+ * must not turn a plain folder into a worktree project — it would fail at every
+ * dispatch, or worse, be read as isolation that does not exist.
+ *
+ * The same for a folder that is inside a repository without being its root: a
+ * worktree of it would be a checkout of the whole repository, and the mission
+ * would silently work somewhere other than the folder the project names.
+ */
+async function isolationFor(project: Project): Promise<{ isolation: Isolation; configured: unknown }> {
+  const hit = isolationCache.get(project.id);
+  if (hit && Date.now() - hit.at < 3_000) return hit.value;
+  const value = await isolationRead(project);
+  isolationCache.set(project.id, { at: Date.now(), value });
+  return value;
+}
+
+/** The reading behind isolationFor, without the cache in front of it. */
+async function isolationRead(project: Project): Promise<{ isolation: Isolation; configured: unknown }> {
+  const settings = await effectiveSettings(project.id);
+  const configured = settings.maxConcurrentMissions;
+  if (settings.isolation !== 'worktree') return { isolation: 'shared', configured };
+  const info = await gitInfoCached(project.folder).catch(() => ({ repo: false }) as GitInfo);
+  const allowed = isolationAllowed('worktree', {
+    repo: info.repo,
+    root: info.root ? path.resolve(info.root) === path.resolve(project.folder) : undefined,
+  });
+  return { isolation: allowed.ok ? 'worktree' : 'shared', configured };
+}
+
+/** isolationFor where only a project id is at hand; an unlinked id is shared. */
+async function isolationForId(projectId: string): Promise<{ isolation: Isolation; configured: unknown }> {
+  const project = await store.getProject(projectId).catch(() => null);
+  if (project) return isolationFor(project);
+  return { isolation: 'shared', configured: (await effectiveSettings(projectId)).maxConcurrentMissions };
+}
+
+/**
+ * Why this run's folder cannot be looked at, or null when it can.
+ *
+ * A run that finished with no commits has its worktree removed (driveRun says
+ * so in the transcript), and `meta.folder` then names a directory that is not
+ * there any more. Every route that reaches for those files — the pull request
+ * it would draft, the file browser — otherwise answers with whatever a git
+ * command or a stat says about a missing path: "the repository has no origin
+ * remote to push to", or a bare 404. Neither is true, and neither tells anyone
+ * what happened. This sentence does.
+ *
+ * Two sentences, because there are two ways a worktree goes: the automatic
+ * removal of an empty one, where there genuinely is nothing to see, and a
+ * removal the human asked for, where the work is still on the branch in the
+ * repository and saying "it ended with no commits" would be a lie.
+ */
+function worktreeGoneReason(meta: RunMeta): string | null {
+  const wt = meta.worktree;
+  if (!wt?.removedAt) return null;
+  if (meta.git?.commits) {
+    return `this mission's worktree at ${wt.path} has been removed, so its files are no longer on disk; `
+      + `its work is on ${meta.git.branch} in ${wt.repo}`;
+  }
+  // Who removed it decides the sentence. A run the HUMAN removed has no commits
+  // either — that is the ordinary case, they were shown what was in it and said
+  // remove anyway — so deriving the reason from the count told them Foreman had
+  // tidied up an empty mission when they had just discarded their own work.
+  if (wt.removedBy === 'human') {
+    return `this mission's worktree at ${wt.path} was removed at your request, so its files are no longer `
+      + `on disk; ${meta.git ? `its branch ${meta.git.branch} is still in ${wt.repo}` : 'nothing was committed'}`;
+  }
+  return `this mission's worktree at ${wt.path} was removed because the run ended with no commits, `
+    + 'so there is nothing left to push or browse';
+}
+
+/**
+ * Why a resume would be refused, or null when it may go ahead.
+ *
+ * Asked before anything touches `meta.folder`: ensureMissionBranch would check
+ * the branch out, restoreMissionDoc would write a file, and grantWorktreeParent
+ * would open a directory — all of them in the project's own checkout if the
+ * worktree is gone and `meta.folder` points at a path that no longer exists.
+ * resumeWorktree() in src/isolation.ts owns the rule and the sentence.
+ */
+async function worktreeResumeRefusal(meta: RunMeta): Promise<string | null> {
+  const exists = meta.worktree
+    ? await stat(meta.worktree.path).then((s) => s.isDirectory()).catch(() => false)
+    : false;
+  const d = resumeWorktree({ worktree: meta.worktree, exists });
+  return d.ok ? null : d.reason;
+}
+
+/**
+ * Which run holds each repository's parent grant, keyed by the repository's
+ * REALPATH. First come, held for the life of the run; repoClaim() in
+ * src/isolation.ts is the rule, this is the ledger it reads.
+ *
+ * Realpath, not path.resolve: `git worktree list` answers with symlinks already
+ * resolved, while a project folder is recorded as the human linked it, so a
+ * repository reached through a symlink is two spellings of one directory — and
+ * two spellings are two entries, which is every run holding the repository.
+ */
+const repoHolders = new Map<string, string>();
+
+/** A path as the filesystem knows it, or the best guess when it cannot say. */
+async function realPathOf(p: string): Promise<string> {
+  return realpath(p).catch(() => path.resolve(p));
+}
+
+/**
+ * Gives back whatever repository this run held. Called wherever a run stops
+ * being a running run — beside releaseProject, on every path — because a
+ * repository held by a run that is not running is a repository no other
+ * mission can ever have.
+ */
+function releaseRepoHold(runId: string): void {
+  for (const [repo, holder] of repoHolders) {
+    if (holder === runId) repoHolders.delete(repo);
+  }
 }
 
 /**
@@ -1985,7 +2688,31 @@ async function grantWorktreeParent(
   const previous = meta.autoRoots ?? [];
   const shape = allowed ? await worktreeParent(meta.folder).catch(() => null) : null;
   const busy = activeRuns().filter((r) => r.meta.id !== meta.id).map((r) => r.meta.folder);
-  const decision = worktreeGrant(shape, busy);
+  // Exactly one live mission per repository may hold the parent. The busy-folder
+  // rule inside worktreeGrant only catches a run working IN the parent, and with
+  // several worktree missions in one repository no run ever is — so two grants
+  // would open the same `.git`, index and lock files to two crews at once: the
+  // collision worktrees exist to end, reintroduced one level up.
+  //
+  // A CLAIM, taken here and held until this run stops: asking which live run is
+  // oldest cannot work, because this run is not in the live list yet (the grant
+  // is made before driveRun attaches it) and because a resumed run keeps its
+  // original start time, so an older run resuming would out-rank the incumbent
+  // that already has the grant written into its metadata. The check and the
+  // write are one synchronous step with no await between them, which is what
+  // makes two missions dispatched in the same tick see each other.
+  const key = shape ? await realPathOf(shape.parent) : null;
+  const claim = shape && key
+    ? repoClaim({ repo: shape.parent, holder: repoHolders.get(key), runId: meta.id })
+    : null;
+  if (claim?.hold && key) repoHolders.set(key, meta.id);
+  const decision: { grant: string | null; reason?: string } = claim && !claim.hold
+    ? { grant: null, reason: claim.reason }
+    : worktreeGrant(shape, busy);
+  // A claim without a grant helps nobody. If the parent stays closed for any
+  // other reason — the setting turned off since, worktreeGrant's own refusal —
+  // the repository goes back on the shelf for another mission to take.
+  if (!decision.grant) releaseRepoHold(meta.id);
   const now = decision.grant ? [decision.grant] : [];
   const withdrawn = previous.filter((p) => !now.includes(p));
 
@@ -1995,7 +2722,7 @@ async function grantWorktreeParent(
     await store.writeMeta(meta).catch(() => {});
   }
   for (const p of withdrawn) {
-    emit('git_note', { text: `Closed ${p} again: ${decision.reason ?? 'Foreman no longer opens it for this mission'}. The crew will ask before it steps outside the mission folder.` });
+    emit('git_note', { error: true, text: `Closed ${p} again: ${decision.reason ?? 'Foreman no longer opens it for this mission'}. The crew will ask before it steps outside the mission folder.` });
   }
   if (decision.grant && !previous.includes(decision.grant)) {
     emit('root_allowed', {
@@ -2003,12 +2730,21 @@ async function grantWorktreeParent(
       reason: 'this mission runs in a worktree of that repository',
     });
   } else if (!decision.grant && decision.reason && !withdrawn.length) {
-    emit('git_note', { text: `Left closed: ${decision.reason}. The crew will ask before it steps outside the mission folder.` });
+    emit('git_note', { error: true, text: `Left closed: ${decision.reason}. The crew will ask before it steps outside the mission folder.` });
   }
 }
 
 async function startRun(
-  projectId: string, folder: string, mission: string, budgetUsd: number,
+  // `ticket` is the reservation this mission starts under — taken by the
+  // caller before its dispatch (see reserveProject) and given back by driveRun.
+  //
+  // `isolation` is the one the reservation was granted under, handed in rather
+  // than read again here. The reservation and the workspace MUST come from the
+  // same read: the limit that allowed a second mission is the worktree limit,
+  // so if the project were flipped to 'shared' in the window between the
+  // reservation and this point, both reserved runs would start in the project's
+  // own checkout — the collision worktrees exist to end.
+  projectId: string, ticket: string, isolation: Isolation, folder: string, mission: string, budgetUsd: number,
   directorModel: ModelChoice, workerModel: ModelChoice, browserTools: boolean,
   provider: ProviderRef,
   roleProviders: { director?: string; worker?: string } = {},
@@ -2031,8 +2767,43 @@ async function startRun(
 ): Promise<void> {
   const settings = await effectiveSettings(projectId);
   if (origin.scheduleId && origin.scheduleName) scheduleNames.set(origin.scheduleId, origin.scheduleName);
+  // The connections this run is pointed at by id, resolved now: the project's
+  // default connection, and a role Settings pointed at one by its new key
+  // (a composer choice, still a legacy provider id, outranks Settings and is
+  // pinned by driveRun once the role is reconciled). One that does not
+  // resolve refuses the dispatch below — never the legacy blob or the server
+  // default in its place (docs/connections.md §5).
+  let own: OwnProvider = { ref: provider };
+  const rolePins: Pick<RunMeta, 'directorConnection' | 'workerConnection'> = {};
+  let refused: string | null = null;
+  const project = await store.getProject(projectId).catch(() => null);
+  const directorConnectionId = roleProviders.director === undefined ? settings.directorConnectionId : undefined;
+  const workerConnectionId = roleProviders.worker === undefined ? settings.workerConnectionId : undefined;
+  if (project?.connectionId || directorConnectionId || workerConnectionId) {
+    try {
+      const connections = await listConnections(store.root);
+      if (project?.connectionId) own = projectConnection(project, connections);
+      if (directorConnectionId) {
+        rolePins.directorConnection = chooseConnection('director', { connectionId: directorConnectionId }, own, connections).pin;
+      }
+      if (workerConnectionId) {
+        rolePins.workerConnection = chooseConnection('workers', { connectionId: workerConnectionId }, own, connections).pin;
+      }
+    } catch (err) {
+      refused = err instanceof ConnectionRefusedError ? err.message : `could not read connections: ${String(err)}`;
+    }
+  }
   const meta: RunMeta = {
-    id: newRunId(),
+    // The reservation's ticket IS this run's id. Both come from newRunId(), and
+    // the caller already holds the ticket — which is the only way a dispatcher
+    // can know WHICH mission it just started. Inferring it afterwards ("the
+    // running run that was not running a moment ago") cannot survive two
+    // dispatches into one worktree project: both read the same set, both then
+    // find the same new run, and one of them watches the other's mission.
+    //
+    // Only for a NEW run. A resume takes a fresh ticket for a run that already
+    // has an id, and releaseProject still keys on the ticket either way.
+    id: ticket,
     projectId,
     folder, mission, budgetUsd,
     startedBy: origin.startedBy ?? 'human',
@@ -2052,7 +2823,12 @@ async function startRun(
     // Frozen at dispatch: a later change to the project or the server default
     // must not silently move an in-flight or resumed run to another provider,
     // or another bill.
-    provider,
+    provider: own.ref,
+    // Pinned per role, with the revision, so a resume can tell the connection
+    // it would run on is still the one this run started on.
+    pinsConnections: true,
+    ...(own.pin ? { ownConnection: own.pin } : {}),
+    ...rolePins,
     // Frozen for the same reason as the provider, and against a stronger
     // temptation: a preset edited next week must not change what a run that is
     // still going — or one that finished in March — was reviewed against.
@@ -2066,7 +2842,7 @@ async function startRun(
   try {
     await store.createRun(meta);
   } catch (err) {
-    activeByProject.delete(projectId);
+    releaseProject(projectId, ticket);
     console.error(`failed to create run for project ${projectId}:`, err);
     return;
   }
@@ -2087,11 +2863,86 @@ async function startRun(
       lastRunId: meta.id, lastRunAt: meta.createdAt, lastNote: '',
     }).catch(() => {});
   }
+  // Refused on the same channel as a provider driveRun cannot resolve: the
+  // run exists, fails at once, and its transcript says why — before a branch
+  // or a worktree is made for a mission that cannot run.
+  if (refused) {
+    const emit = makeEmitter(meta.id, projectId);
+    // Registered for the emitter, as driveRun does, so a scheduled run that is
+    // refused still counts against its schedule.
+    drivingRuns.set(meta.id, meta);
+    meta.status = 'error';
+    meta.endedAt = Date.now();
+    await store.writeMeta(meta).catch(() => {});
+    emit('run_error', { error: `connection refused — ${refused}` });
+    emit('run_finished', { status: 'error', costUsd: 0 });
+    drivingRuns.delete(meta.id);
+    releaseProject(projectId, ticket);
+    return;
+  }
   await consumeProposal(projectId, meta.id, mission).catch(() => {});
+  // A worktree project gives this mission a checkout of its own before anything
+  // else looks at `meta.folder`: from here on the run works in the worktree,
+  // and the project's folder is only its `repo`.
+  if (isolation === 'worktree') {
+    const emit = makeEmitter(meta.id, projectId);
+    const wt = await addMissionWorktree(folder, worktreePath(store.root, projectId, meta.id), mission, meta.id);
+    if ('error' in wt) {
+      // No fallback to the project folder. This project may already have
+      // another mission running in that checkout, and dropping this one into it
+      // is exactly the collision worktrees exist to end — so the run fails here
+      // instead, with git's own reason, and the human decides what to do.
+      meta.status = 'error';
+      meta.endedAt = Date.now();
+      await store.writeMeta(meta).catch(() => {});
+      emit('run_error', { error: `could not make this mission a worktree of ${folder}: ${wt.error}` });
+      emit('run_finished', { status: 'error', costUsd: 0 });
+      releaseRepoHold(meta.id);
+      releaseProject(projectId, ticket);
+      return;
+    }
+    meta.folder = wt.path;
+    meta.worktree = { path: wt.path, repo: folder, base: wt.base };
+    // The worktree was created ON the mission branch, so this is the same
+    // record `startMissionBranch` would have written — and the reason that
+    // block below is skipped for such a run.
+    meta.git = { branch: wt.branch, base: wt.base, baseHead: wt.baseHead };
+    await store.writeMeta(meta).catch(() => {});
+    // The files a person attached to this brief. They were saved into the
+    // PROJECT folder, and the brief tells the director to read them at a
+    // project-relative path — which in a fresh worktree names nothing. Copied
+    // rather than read across: one live mission per repository holds the
+    // parent, so a second concurrent mission cannot reach the project folder
+    // at all. Only the ones this brief names, so a mission does not inherit
+    // every attachment anybody ever sent.
+    const attached = attachmentPathsIn(mission);
+    if (attached.length) {
+      const { missing } = await copyAttachments(folder, wt.path, attached);
+      if (missing.length) {
+        emit('run_note', {
+          text: `Could not copy ${missing.length} attached file${missing.length === 1 ? '' : 's'} into this mission's `
+            + `worktree (${missing.join(', ')}); ${missing.length === 1 ? 'it is' : 'they are'} named in the brief but will not be there.`,
+        });
+      }
+    }
+    // Both folders changed: the project's checkout gained a worktree, and the
+    // new one has git facts of its own that nothing has asked for yet.
+    gitInfoCache.delete(folder);
+    gitInfoCache.delete(wt.path);
+    emit('git_branch', {
+      branch: wt.branch, base: wt.base,
+      text: `This mission runs in a worktree of ${folder} at ${wt.path}, on branch ${wt.branch} made from the repository's default branch ${wt.base}. `
+        + `The project's own checkout is untouched — it stays on whatever branch you left it on, and other missions can run there at the same time. `
+        + `Foreman commits the mission's work on ${wt.branch} when it ends; merging and pushing stay yours.`,
+    });
+  }
   // The folder's MISSION.md belongs to whichever run wrote it. Parked into
   // that run's record (when it lacks one) and cleared, so this run's status
   // reads empty until its own director writes the plan — not 13/14 done.
-  {
+  // Skipped for a worktree run: a checkout made seconds ago has no MISSION.md
+  // to park, and the folder whose copy would be at stake is the project's,
+  // which this mission never touches.
+  if (!meta.worktree) {
     const previous = (await store.listRuns().catch(() => [] as RunMeta[]))
       .find((r) => r.projectId === projectId && r.id !== meta.id && r.status !== 'running');
     await parkMissionDoc(folder, previous ? store.runDirectory(previous.id) : null).catch(() => {});
@@ -2099,12 +2950,14 @@ async function startRun(
   // In a repository, the mission gets a branch of its own before the crew
   // touches anything — so the deck's baseline, taken at the director's first
   // turn, is the branch point, and the diff is exactly the mission.
-  if (settings.gitBranchPerMission) {
+  // A worktree run already has one (above), and its fresh checkout carried
+  // nothing along, so neither the branch nor the uncommitted-work note applies.
+  if (settings.gitBranchPerMission && !meta.worktree) {
     const carried = await dirtyPaths(folder);
     const g = await startMissionBranch(folder, mission, meta.id);
     const emit = makeEmitter(meta.id, projectId);
     if ('error' in g) {
-      if (g.error !== 'not a git repository') emit('git_note', { text: `Could not give this mission its own branch (${g.error}); running on the current branch.` });
+      if (g.error !== 'not a git repository') emit('git_note', { error: true, text: `Could not give this mission its own branch (${g.error}); running on the current branch.` });
     } else {
       meta.git = g;
       await store.writeMeta(meta).catch(() => {});
@@ -2113,6 +2966,9 @@ async function startRun(
       // Whoever started this may not have been at the keyboard to be asked.
       if (carried.length) {
         emit('git_note', {
+          // A caution rather than a failure, but one the human has to see: it
+          // changes what the mission's closing commit will contain.
+          error: true,
           text: `The checkout had uncommitted changes when this mission started, and they came along to ${g.branch}: `
             + `${carried.slice(0, 5).join(', ')}${carried.length > 5 ? `, and ${carried.length - 5} more` : ''}. `
             + "They will be part of the mission's closing commit unless you take them off the branch first.",
@@ -2121,7 +2977,31 @@ async function startRun(
     }
   }
   await grantWorktreeParent(meta, settings.allowWorktreeParent, makeEmitter(meta.id, projectId));
-  await driveRun(projectId, meta);
+  await driveRun(projectId, ticket, meta);
+}
+
+/** Which roles a "Resume on…" pick actually changes. */
+function resumePicks(meta: RunMeta, pick: {
+  directorModel?: string; directorProviderId?: string; workerModel?: string; workerProviderId?: string;
+}): { directorChanged: boolean; workerChanged: boolean } {
+  return {
+    directorChanged: Boolean(pick.directorModel) && (
+      modelChoice(pick.directorModel) !== meta.directorModel || pick.directorProviderId !== meta.directorProviderId),
+    workerChanged: Boolean(pick.workerModel) && (
+      modelChoice(pick.workerModel) !== meta.workerModel || pick.workerProviderId !== meta.workerProviderId),
+  };
+}
+
+/**
+ * Why resuming this run would put a role on a connection other than the one it
+ * pinned, or null. Always null for a run recorded before pinning, which
+ * resumes exactly as it always did. See resumeRefusal() in connections.ts.
+ */
+async function connectionResumeRefusal(
+  meta: RunMeta, rechosen: { director: boolean; worker: boolean },
+): Promise<string | null> {
+  if (!meta.pinsConnections) return null;
+  return resumeRefusal(meta, await listConnections(store.root), rechosen);
 }
 
 /**
@@ -2129,11 +3009,23 @@ async function startRun(
  * carries models chosen for this resume (the header's "Resume on…"); a role
  * it names wins over Settings for that role.
  */
-async function resumeRun(projectId: string, meta: RunMeta, pick: {
+async function resumeRun(projectId: string, ticket: string, meta: RunMeta, pick: {
   directorModel?: string; directorProviderId?: string; workerModel?: string; workerProviderId?: string;
   /** A new cap for the resumed attempt — the answer to "stopped at its budget". */
   budgetUsd?: number;
 } = {}): Promise<void> {
+  // Before anything reads meta.folder. A run recorded as living in a worktree
+  // that is gone is not resumed in the project's checkout instead — see
+  // resumeWorktree(). The route asks first so the human gets a 409; this is the
+  // same guard for any other caller, and it records the reason in the
+  // transcript before giving the reservation back untouched.
+  const refused = await worktreeResumeRefusal(meta);
+  if (refused) {
+    makeEmitter(meta.id, projectId)('run_note', { text: `Not resumed: ${refused}.` });
+    releaseRepoHold(meta.id);
+    releaseProject(projectId, ticket);
+    return;
+  }
   const sessionId = meta.directorSessionId;
   // Resume re-reads Settings for tool policy and auto-allow, so a policy
   // change after a failure takes effect on the retry. Models are the run's
@@ -2149,12 +3041,27 @@ async function resumeRun(projectId: string, meta: RunMeta, pick: {
   // ever explicit: "Resume on…" passes `pick`. A model is picked together
   // with the provider that serves it; a pick without a provider id means the
   // project's own provider, as at start.
-  const directorChanged = Boolean(pick.directorModel) && (
-    modelChoice(pick.directorModel) !== meta.directorModel || pick.directorProviderId !== meta.directorProviderId);
-  const workerChanged = Boolean(pick.workerModel) && (
-    modelChoice(pick.workerModel) !== meta.workerModel || pick.workerProviderId !== meta.workerProviderId);
-  if (directorChanged) { meta.directorModel = modelChoice(pick.directorModel); meta.directorProviderId = pick.directorProviderId; }
-  if (workerChanged) { meta.workerModel = modelChoice(pick.workerModel); meta.workerProviderId = pick.workerProviderId; }
+  const { directorChanged, workerChanged } = resumePicks(meta, pick);
+  // Every connection the run pinned must still be the one it started on — a
+  // role this resume re-picks excepted, since it is being chosen afresh. Asked
+  // before anything below touches the folder, the branch or the record, and
+  // answered the way a missing worktree is: a note, and the run left as it was.
+  const noConnection = await connectionResumeRefusal(meta, { director: directorChanged, worker: workerChanged });
+  if (noConnection) {
+    makeEmitter(meta.id, projectId)('run_note', { text: `Not resumed: ${noConnection}.` });
+    releaseRepoHold(meta.id);
+    releaseProject(projectId, ticket);
+    return;
+  }
+  // A re-picked role drops its pin; driveRun reconciles it and pins it anew.
+  if (directorChanged) {
+    meta.directorModel = modelChoice(pick.directorModel); meta.directorProviderId = pick.directorProviderId;
+    delete meta.directorConnection;
+  }
+  if (workerChanged) {
+    meta.workerModel = modelChoice(pick.workerModel); meta.workerProviderId = pick.workerProviderId;
+    delete meta.workerConnection;
+  }
   meta.toolPolicy = settings.toolPolicy;
   meta.autoAllowReadOnly = settings.autoAllowReadOnly;
   // A raised cap rides the resume: the run that stopped at $10 continues
@@ -2178,7 +3085,7 @@ async function resumeRun(projectId: string, meta: RunMeta, pick: {
   }
   if (meta.git) {
     const back = await ensureMissionBranch(meta.folder, meta.git.branch);
-    if (back) makeEmitter(meta.id, projectId)('git_note', { text: `Could not return to ${meta.git.branch} (${back}); the resumed mission runs on whatever is checked out.` });
+    if (back) makeEmitter(meta.id, projectId)('git_note', { error: true, text: `Could not return to ${meta.git.branch} (${back}); the resumed mission runs on whatever is checked out.` });
     gitInfoCache.delete(meta.folder);
   }
   await grantWorktreeParent(meta, (await effectiveSettings(projectId)).allowWorktreeParent, makeEmitter(meta.id, projectId));
@@ -2195,7 +3102,7 @@ async function resumeRun(projectId: string, meta: RunMeta, pick: {
     console.error(`failed to persist resume of ${meta.id}:`, err);
   });
   // Always a resume, even when the model change forces a fresh session.
-  await driveRun(projectId, meta, { sessionId: directorChanged ? undefined : sessionId }, {
+  await driveRun(projectId, ticket, meta, { sessionId: directorChanged ? undefined : sessionId }, {
     directorChanged, workerChanged,
   });
 }
@@ -2205,22 +3112,26 @@ async function resumeRun(projectId: string, meta: RunMeta, pick: {
 // ---------------------------------------------------------------------------
 
 /**
- * Starts a schedule's mission. The project must already be reserved.
+ * Starts a schedule's mission. The project must already be reserved, and
+ * `isolation` is the one that reservation was granted under — see startRun for
+ * why the reservation and the workspace must come from one read.
  *
  * The schedule's own choices win; anything it leaves open falls back to the
  * project's effective settings, which is what startRun does with an absent
  * model anyway. The browser judgement is the same heuristic the phone's /run
  * uses, and for the same reason: there is no box for anyone to tick.
  */
-function startScheduledRun(s: Schedule, project: Project, startedBy: 'human' | 'schedule'): void {
-  void startRun(
-    s.projectId, project.folder, s.brief, s.budgetUsd,
+function startScheduledRun(
+  s: Schedule, ticket: string, isolation: Isolation, project: Project, startedBy: 'human' | 'schedule',
+): void {
+  dispatch(s.projectId, ticket, startRun(
+    s.projectId, ticket, isolation, project.folder, s.brief, s.budgetUsd,
     modelChoice(s.directorModel), modelChoice(s.workerModel),
     /screenshot|browser|render|console/i.test(s.brief),
     providerOf(project),
     { director: s.directorProviderId, worker: s.workerProviderId },
     { startedBy, scheduleId: s.id, scheduleName: s.name },
-  );
+  ));
 }
 
 /** The next firing of this cadence as a timestamp, or null when there is none. */
@@ -2284,14 +3195,28 @@ async function scheduleTick(): Promise<void> {
     const runs = await store.listRuns().catch(() => [] as RunMeta[]);
     const monthSpend = new Map<string, number>();
     const caps = new Map<string, number>();
+    const isolations = new Map<string, { isolation: Isolation; configured: unknown }>();
+    // "Busy" means "cannot take another mission right now", not "has one".
+    // A worktree project with a limit of three and one mission running is not
+    // busy, and a schedule that fires into it must not be skipped.
+    const busy = new Set<string>();
     for (const projectId of new Set(schedules.map((s) => s.projectId))) {
       monthSpend.set(projectId, monthlyScheduledSpend(runs, projectId, now));
       caps.set(projectId, (await effectiveSettings(projectId)).scheduledMonthlyCapUsd);
+      const iso = await isolationForId(projectId);
+      isolations.set(projectId, iso);
+      // A schedule always starts a NEW run, so its workspace is the project's
+      // own isolation — the same pair reserveProject will ask with in a moment.
+      const decided = reservationDecision({
+        live: liveCountOf(projectId), ...iso,
+        workspace: iso.isolation, sharedLive: sharedLiveOf(projectId),
+      });
+      if (!decided.ok) busy.add(projectId);
     }
     const actions = decideTicks({
       schedules,
       now,
-      busyProjectIds: new Set(activeByProject.keys()),
+      busyProjectIds: busy,
       monthSpend,
       capFor: (projectId) => caps.get(projectId) ?? DEFAULT_SCHEDULED_MONTHLY_CAP_USD,
     });
@@ -2327,8 +3252,10 @@ async function scheduleTick(): Promise<void> {
       // exactly as in POST /run. It can still fail: another dispatch may have
       // taken the project since this pass read the active map, and that is the
       // skip case, not a tick to drop on the floor.
-      if (!reserveProject(s.projectId)) { await skipped(action.nextRunAt); continue; }
-      startScheduledRun(s, project, 'schedule');
+      const iso = isolations.get(s.projectId) ?? { isolation: 'shared' as Isolation, configured: undefined };
+      const reserved = reserveProject(s.projectId, { ...iso, projectName: project.name });
+      if ('error' in reserved) { await skipped(action.nextRunAt); continue; }
+      startScheduledRun(s, reserved.ticket, iso.isolation, project, 'schedule');
       await store.updateSchedule(s.id, { nextRunAt: action.nextRunAt }).catch(() => {});
     }
   } catch (err) {
@@ -2497,6 +3424,17 @@ const server = http.createServer(async (req, res) => {
   // Note: /svc/… is not handled here. Exposed dev servers live on
   // SERVICES_PORT, on their own origin — see servicesServer below.
   const runEventsMatch = url.pathname.match(/^\/runs\/([^/]+)\/events$/);
+  // A run whose worktree was removed has no folder left to browse, and the
+  // viewer's 404 would say only "not found". Answered here, before the deck
+  // router resolves a path that is not there, so the run page can say what
+  // became of the files. The deck itself is exempt: a finished run's deck is
+  // the frozen one from its record, which outlives the worktree it described.
+  const runFilesMatch = url.pathname.match(/^\/runs\/([^/]+)\/(artifact|preview)(?:\/|$)/);
+  if (runFilesMatch) {
+    const m = await store.readMeta(runFilesMatch[1]).catch(() => null);
+    const gone = m ? worktreeGoneReason(m) : null;
+    if (gone) return json(res, 409, { error: gone, code: 'worktree-removed' });
+  }
   // The deck: what a run changed and what it produced. Read-only by design —
   // a stated non-goal — and handled before the chain because it owns two paths
   // under /runs/{id}/ that nothing else claims.
@@ -2515,8 +3453,12 @@ const server = http.createServer(async (req, res) => {
   const prStateMatch = url.pathname.match(/^\/runs\/([^/]+)\/pr\/state$/);
   const runServicesMatch = url.pathname.match(/^\/runs\/([^/]+)\/services$/);
   const stopServiceMatch = url.pathname.match(/^\/runs\/([^/]+)\/services\/(\d{1,5})\/stop$/);
+  const worktreeRemoveMatch = url.pathname.match(/^\/runs\/([^/]+)\/worktree\/remove$/);
   const projectMatch = url.pathname.match(/^\/projects\/([^/]+)$/);
   const providerKeyMatch = url.pathname.match(/^\/providers\/([A-Za-z0-9_-]{1,64})\/key$/);
+  // Device ids carry a path (`claude:/Users/x/.claude`), so clients encode
+  // them; the segment is decoded before lookup.
+  const connectionMatch = url.pathname.match(/^\/connections\/([^/]+)(?:\/(test|key))?$/);
   const projectSchedulesMatch = url.pathname.match(/^\/projects\/([^/]+)\/schedules$/);
   const scheduleMatch = url.pathname.match(/^\/schedules\/([^/]+)$/);
   const scheduleActionMatch = url.pathname.match(/^\/schedules\/([^/]+)\/(pause|resume|run-now)$/);
@@ -2588,6 +3530,7 @@ const server = http.createServer(async (req, res) => {
       // settings so they do not come back; `#/setup` reopens them on purpose.
       const current = await store.readSettings();
       await store.writeSettings({ ...current, global: { ...current.global, setupDoneAt: Date.now() } });
+      forgetIsolation();
       json(res, 200, { ok: true });
 
     } else if (req.method === 'GET' && url.pathname === '/settings') {
@@ -2602,12 +3545,60 @@ const server = http.createServer(async (req, res) => {
       };
       if (typeof projectId === 'string' && projectId) {
         if (typeof project === 'object' && project !== null && Object.keys(project).length) {
+          // A project told to run its missions in worktrees must be a git
+          // repository; refused here, where the human is standing, rather than
+          // at every later dispatch. Only the PROJECT overlay is checked: a
+          // GLOBAL default of 'worktree' is a preference for the projects that
+          // can honour it, and isolationFor() degrades it to 'shared' for the
+          // plain folders — refusing it would make the default unsettable for
+          // anyone with one non-repository project.
+          // A subdirectory of a repository is refused too: git says it is
+          // inside a work tree, but a worktree of it is the whole repository.
+          const wanted = isolationChoice((project as Record<string, unknown>).isolation);
+          const linked = await store.getProject(projectId).catch(() => null);
+          const info = linked ? await gitInfoCached(linked.folder).catch(() => null) : null;
+          const allowed = isolationAllowed(wanted, {
+            repo: Boolean(info?.repo),
+            root: info?.root && linked ? path.resolve(info.root) === path.resolve(linked.folder) : undefined,
+          });
+          if (!allowed.ok) return json(res, 400, { error: allowed.reason });
           next.projects[projectId] = project as Record<string, unknown>;
         } else {
           delete next.projects[projectId];
         }
       }
+      // A role pointed at a connection by the new `*ConnectionId` keys must
+      // name one that exists. Only ids this request changes are checked: the
+      // UI saves the whole blob, and a connection removed since it was chosen
+      // must not make every unrelated settings change fail — that one is
+      // refused where it would be used, with the sentence that says why.
+      {
+        const keys = ['directorConnectionId', 'workerConnectionId', 'plannerConnectionId', 'fleetPlannerConnectionId'];
+        const changed = new Set<string>();
+        const collect = (after: unknown, before: unknown): string | null => {
+          const a = (after && typeof after === 'object' ? after : {}) as Record<string, unknown>;
+          const b = (before && typeof before === 'object' ? before : {}) as Record<string, unknown>;
+          for (const k of keys) {
+            const v = a[k];
+            if (v === undefined || v === null || v === '') continue;
+            if (typeof v !== 'string') return `${k} must be a connection id`;
+            if (b[k] !== v) changed.add(v.trim());
+          }
+          return null;
+        };
+        const bad = collect(next.global, current.global)
+          ?? (typeof projectId === 'string' && projectId ? collect(next.projects[projectId], current.projects[projectId]) : null);
+        if (bad) return json(res, 400, { error: bad });
+        if (changed.size) {
+          const connections = await listConnections(store.root);
+          const unknown = [...changed].find((id) => !findConnection(id, connections));
+          if (unknown) return json(res, 400, { error: `no connection ${unknown} — it is not in the connections list` });
+        }
+      }
       await store.writeSettings(next);
+      // The isolation of any project may have just changed — a project overlay
+      // directly, a global default for every project that inherits it.
+      forgetIsolation();
       json(res, 200, { ok: true });
 
     } else if (req.method === 'GET' && url.pathname === '/models') {
@@ -2618,6 +3609,14 @@ const server = http.createServer(async (req, res) => {
       // two providers in one run, and a caged picker could only offer one.
       // A model now carries the provider that serves it, so choosing a model
       // chooses a provider — which is how people actually think about it.
+      // With `connectionId`, the list for that one connection instead — what a
+      // role row offers once it is pointed at a connection (docs/connections.md §7).
+      const forConnection = url.searchParams.get('connectionId');
+      if (forConnection) {
+        const c = findConnection(forConnection, await listConnections(store.root));
+        if (!c) return json(res, 404, { error: `no connection ${forConnection} — it is not in the connections list` });
+        return json(res, 200, await connectionModels(c));
+      }
       const forProject = url.searchParams.get('projectId');
       const project = forProject ? await store.getProject(forProject) : null;
       json(res, 200, await availableModels(project));
@@ -2631,22 +3630,50 @@ const server = http.createServer(async (req, res) => {
       // yet seen. An install upgraded from before the pages existed has
       // projects, so it never sees them uninvited.
       const firstRun = !projects.length && !allRuns.length && !(settingsFile.global as Record<string, unknown>).setupDoneAt;
+      // Read only when some project names a default connection: the list is
+      // memoized a few seconds and health is a cache read, so the card's badge
+      // costs no probe in this request (docs/connections.md §5, rule 2).
+      const connections = projects.some((p) => p.connectionId)
+        ? await listConnections(store.root).catch(() => null)
+        : null;
       const cards = await Promise.all(projects.map(async (p) => {
-        const run = activeByProject.get(p.id);
+        // Every live mission in this project, newest first. A worktree project
+        // can have several, and `run` is the newest of them — what a surface
+        // that still shows one mission per project should show.
+        const live = liveRunsOf(p.id);
+        const run = live[0] ?? null;
         const plannerAsk = pendingChatQuestion(p.id);
         // Newest finished run for the idle-card summary (runs are newest-first).
         const lastRun = allRuns.find((r) => r.projectId === p.id && r.status !== 'running') ?? null;
+        // Two scalars rather than the settings behind them: this payload is
+        // re-polled for every project every few seconds, and the UI's only
+        // question is whether a second mission may be started here.
+        const iso = await isolationFor(p);
         return {
           ...p,
+          // The EFFECTIVE isolation — 'worktree' degraded to 'shared' for a
+          // folder that is not a repository, exactly as a dispatch would read it.
+          isolation: iso.isolation,
+          // How many missions may run here at once, clamped: the same number
+          // reserveProject will enforce.
+          missionLimit: concurrencyLimit(iso.isolation, iso.configured),
           // What THIS project will actually bill, which can differ from the
           // server's mode when the pin opts out of the inherited key.
           billingMode: await projectBilling(p, auth.mode),
+          // The default connection's name and cached health, for the card's
+          // badge and the status bar. Absent for a project on the server
+          // default or a legacy blob, which render as they always did.
+          ...(p.connectionId && connections ? { connection: connectionCard(p.connectionId, connections) } : {}),
           // Whether a key is on file, never the key. Settings renders
           // "stored / not stored" from this and nothing more.
           providerHasKey: await providerHasKeyOf(p),
           // Which branch the folder is on, and whether it is dirty — the
           // header's pill, and what "a branch per mission" starts from.
           git: await gitInfoCached(p.folder),
+          activeRuns: live.map((r) => ({ ...r.meta })),
+          // Kept beside activeRuns, as activeRuns[0]: a client from before the
+          // list existed — a phone on an old bundle, a script — still reads a
+          // running mission here rather than nothing.
           activeRun: run ? { ...run.meta } : null,
           lastRun: lastRun && {
             id: lastRun.id,
@@ -2664,21 +3691,27 @@ const server = http.createServer(async (req, res) => {
           // you — and a never-run project falls back to when it was linked.
           lastActivityAt:
             plannerAsk?.askedAt ?? run?.meta.createdAt ?? lastRun?.endedAt ?? lastRun?.createdAt ?? p.createdAt,
-          pendingPermissions: run?.pendingPermissionIds.length ?? 0,
+          // Summed over every live mission: the card's badge answers "how much
+          // is waiting on me in this project", and two missions each parked on
+          // an approval are two things waiting.
+          pendingPermissions: live.reduce((n, r) => n + r.pendingPermissionIds.length, 0),
           // A planner question blocks the human exactly as a director's does,
           // so it counts here: the card floats to the top tier and wears the
           // strip. `plannerQuestion` lets the strip say which one it is.
-          pendingQuestions: (run?.pendingQuestionIds.length ?? 0) + (plannerAsk ? 1 : 0),
+          pendingQuestions: live.reduce((n, r) => n + r.pendingQuestionIds.length, 0) + (plannerAsk ? 1 : 0),
           plannerQuestion: Boolean(plannerAsk),
           // Everything blocking on the human, with enough to answer it from
           // the board: the same ids the tab's cards resolve, so a click here
-          // and a click there are the same call.
+          // and a click there are the same call. Across all live missions,
+          // each entry carrying the run it belongs to — with several going at
+          // once, an id alone no longer says which card answers it.
           needs: [
-            ...(run?.pendingAsks() ?? []).map((a) => ({
-              kind: a.kind, id: a.id, runId: run!.meta.id, text: a.text,
+            ...live.flatMap((r) => r.pendingAsks().map((a) => ({
+              kind: a.kind, id: a.id, runId: r.meta.id, text: a.text,
               options: a.options, toolName: a.toolName, since: a.since,
-            })),
+            }))),
             ...(plannerAsk ? [{
+              // No runId: the planner is the project's, not a mission's.
               kind: 'planner' as const, id: plannerAsk.id,
               text: plannerAsk.questions[0]?.question ?? 'The planner is asking',
               options: plannerAsk.questions[0]?.options.map((o) => o.label),
@@ -2726,10 +3759,27 @@ const server = http.createServer(async (req, res) => {
       });
 
     } else if (req.method === 'PATCH' && projectMatch) {
-      const { name, defaultBudgetUsd, provider: providerIn, claudeConfigDir, claudeExecutable, claudeBilling } =
-        await readBody(req);
+      const {
+        name, defaultBudgetUsd, provider: providerIn, claudeConfigDir, claudeExecutable, claudeBilling,
+        connectionId: connectionIn,
+      } = await readBody(req);
       const parsedPatch = parseProvider(providerIn);
       if (typeof parsedPatch === 'string') return json(res, 400, { error: parsedPatch });
+      // The project's default connection, by id. Checked against the list
+      // now, so a typo is a 400 here rather than a refused dispatch later;
+      // stored as the row's own id, so a legacy alias (`ollama-local`) is
+      // recorded as the connection it means. null clears it.
+      let connectionId: string | null | undefined;
+      if (connectionIn === null) {
+        connectionId = null;
+      } else if (connectionIn !== undefined) {
+        if (typeof connectionIn !== 'string' || !connectionIn.trim()) {
+          return json(res, 400, { error: 'connectionId must be a connection id, or null to clear it' });
+        }
+        const found = findConnection(connectionIn.trim(), await listConnections(store.root));
+        if (!found) return json(res, 400, { error: `no connection ${connectionIn.trim()} — it is not in the connections list` });
+        connectionId = found.id;
+      }
       // `provider: null` clears the pin outright; the legacy triple below
       // expresses the same thing by going empty.
       const providerCleared = providerIn === null;
@@ -2755,6 +3805,12 @@ const server = http.createServer(async (req, res) => {
                 ...(toPath(claudeExecutable) ? { executable: toPath(claudeExecutable)! } : {}),
                 ...(ownLogin ? { ownLogin: true } : {}),
               }),
+        // A legacy provider edit with no connection in the same request is the
+        // operator choosing that provider; a connection id left beside it
+        // would win (connectionOf) and make the edit do nothing, so it goes.
+        connectionId: connectionId !== undefined
+          ? connectionId
+          : parsedPatch || providerCleared || pinGiven ? null : undefined,
       });
       json(res, updated ? 200 : 404, updated ? { project: updated } : { error: 'unknown project' });
 
@@ -2823,9 +3879,13 @@ const server = http.createServer(async (req, res) => {
       // and their call. Only this route refuses: a mission started from the
       // phone has nobody standing at the keyboard to answer, and gets the
       // warning in its transcript instead.
+      // A worktree project is exempt: the mission gets a checkout of its own,
+      // made from the default branch, and never touches this one — so whatever
+      // is uncommitted here is the human's own business and not the mission's.
+      const isoGuard = await isolationFor(project);
       {
         const s = await effectiveSettings(projectId);
-        if (s.gitBranchPerMission && allowDirty !== true) {
+        if (s.gitBranchPerMission && allowDirty !== true && isoGuard.isolation !== 'worktree') {
           const info = await gitInfo(project.folder);
           if (info.repo && info.dirty) {
             const files = await dirtyPaths(project.folder);
@@ -2839,11 +3899,12 @@ const server = http.createServer(async (req, res) => {
         }
       }
       // Reservation is the last step before dispatch — no awaits in between.
-      if (!reserveProject(projectId)) {
-        return json(res, 409, { error: 'this project already has an active mission' });
+      const reserved = reserveProject(projectId, { ...isoGuard, projectName: project.name });
+      if ('error' in reserved) {
+        return json(res, 409, { error: reserved.error });
       }
       const budget = Number(budgetUsd) > 0 ? Number(budgetUsd) : project.defaultBudgetUsd;
-      void startRun(projectId, project.folder, mission, budget,
+      dispatch(projectId, reserved.ticket, startRun(projectId, reserved.ticket, isoGuard.isolation, project.folder, mission, budget,
         modelChoice(directorModel), modelChoice(workerModel), browserTools === true,
         providerOf(project),
         {
@@ -2856,8 +3917,10 @@ const server = http.createServer(async (req, res) => {
         { startedBy: startedBy === 'phone' || startedBy === 'mcp' ? startedBy : 'human' },
         // The composer is the only place a crew is chosen, so it is the only
         // dispatch path that carries one; unknown ids are dropped downstream.
-        Array.isArray(crew) ? crew as string[] : undefined);
-      json(res, 200, { ok: true });
+        Array.isArray(crew) ? crew as string[] : undefined));
+      // The id of the mission this call started, so a dispatcher does not have
+      // to guess it from what is running a moment later. See startRun.
+      json(res, 200, { ok: true, runId: reserved.ticket });
 
     } else if (url.pathname === '/notify' && req.method === 'GET') {
       // Status, never the token. Mirrors the provider-key rule: the API says
@@ -2961,6 +4024,104 @@ const server = http.createServer(async (req, res) => {
       await patchGlobalSettings({ publicUrl: v || undefined });
       json(res, 200, { ok: true, publicUrl: v || `http://localhost:${PORT}` });
 
+    } else if (req.method === 'GET' && url.pathname === '/connections') {
+      // The one list — device rows, then added ones oldest first — each with
+      // its last known health and, where it takes a key, whether one is on
+      // file. Health comes from the cache, never a probe here: a row nobody
+      // has checked yet says so (null) and is checked in the background.
+      const connections = await listConnections(store.root);
+      json(res, 200, {
+        connections: await Promise.all(connections.map(async (c) => {
+          const health = cachedHealth(c.id, c.revision);
+          if (!health) void refreshHealth(c, store.root);
+          return {
+            ...c,
+            health,
+            keyHint: takesStoredKey(c) ? await secretHint(store.root, providerIdOf(c)) : null,
+          };
+        })),
+      });
+
+    } else if (req.method === 'POST' && url.pathname === '/connections') {
+      const { name, ref } = await readBody(req);
+      try {
+        const connection = await createAdded(store.root, { name: name as string, ref });
+        void refreshHealth(connection, store.root);
+        json(res, 200, { connection });
+      } catch (err) {
+        if (err instanceof InvalidConnectionError) return json(res, 400, { error: err.message });
+        throw err;
+      }
+
+    } else if (connectionMatch) {
+      const id = decodeURIComponent(connectionMatch[1]);
+      const sub = connectionMatch[2];
+      const found = findConnection(id, await listConnections(store.root));
+      if (!found) return json(res, 404, { error: 'unknown connection' });
+
+      if (!sub && (req.method === 'PATCH' || req.method === 'DELETE') && found.family === 'device') {
+        return json(res, 400, { error: 'device connections are facts about the machine, not records' });
+      }
+
+      if (!sub && req.method === 'PATCH') {
+        const { name, ref } = await readBody(req);
+        try {
+          const updated = await updateAdded(store.root, found.id, {
+            ...(name !== undefined ? { name: name as string } : {}),
+            ...(ref !== undefined ? { ref } : {}),
+          });
+          if (!updated) return json(res, 404, { error: 'unknown connection' });
+          // A revision change already hides the old verdict (cachedHealth
+          // compares revisions); this replaces it with one about the new ref.
+          void refreshHealth(updated, store.root);
+          json(res, 200, { connection: updated });
+        } catch (err) {
+          if (err instanceof InvalidConnectionError) return json(res, 400, { error: err.message });
+          throw err;
+        }
+
+      } else if (!sub && req.method === 'DELETE') {
+        // A connection a live run is holding stays: deleting it would turn
+        // the run's next resolution into a refusal mid-mission. The person
+        // can stop the run first, and the sentence names it.
+        const holding = runsHolding(found.id, await store.listRuns().catch(() => []));
+        if (holding.length) {
+          return json(res, 409, {
+            error: `${holding.length === 1 ? 'a running mission holds' : `${holding.length} running missions hold`} this connection — stop ${holding.length === 1 ? 'it' : 'them'} first`,
+            runIds: holding,
+          });
+        }
+        await removeAdded(store.root, found.id);
+        forgetHealth(found.id);
+        // A key filed under the connection's own id belongs to nobody else.
+        // One filed under a migrated `pr-` id may still serve the project the
+        // ref came from, so it stays.
+        if (providerIdOf(found) === found.id) await deleteSecret(store.root, found.id);
+        json(res, 200, { ok: true });
+
+      } else if (sub === 'test' && req.method === 'POST') {
+        json(res, 200, { health: await refreshHealth(found, store.root, { active: true }) });
+
+      } else if (sub === 'key' && (req.method === 'PUT' || req.method === 'DELETE')) {
+        // Same write-only semantics as /providers/:id/key, filed under the
+        // ref's provider id — where resolution reads it.
+        if (!takesStoredKey(found)) return json(res, 400, { error: 'this connection takes no stored key' });
+        const keyId = providerIdOf(found);
+        if (req.method === 'PUT') {
+          const { key } = await readBody(req);
+          const value = typeof key === 'string' ? key.trim() : '';
+          if (!value) return json(res, 400, { error: 'key is required' });
+          await putSecret(store.root, keyId, value);
+        } else {
+          await deleteSecret(store.root, keyId);
+        }
+        void refreshHealth(found, store.root);
+        json(res, 200, { ok: true, ...(await secretHint(store.root, keyId)) });
+
+      } else {
+        json(res, 405, { error: 'method not allowed' });
+      }
+
     } else if (providerKeyMatch) {
       // Write-only by design: there is no GET. The API can say whether a key
       // exists — which Settings needs to render its state — and never what it
@@ -2998,19 +4159,23 @@ const server = http.createServer(async (req, res) => {
         // whether a reply is in flight.
         if (projectId === FLEET_CHAT_ID) {
           const g = (await store.readSettings().catch(() => ({ global: {}, projects: {} }))).global as Record<string, unknown>;
-          const resolvedFleet = await resolveProvider(providerOf({}), store.root).catch(() => null);
+          // A refusal (the planner pointed at a connection that is gone) is
+          // said here too, so the bar can show it before anything is typed.
+          let refused: string | null = null;
+          const fleetRoute = await planningRoute(null, modelChoice(g.fleetPlannerModel ?? g.plannerModel), fleetPlannerChoice(g), DEFAULT_FLEET_MODEL, 'fleet planner')
+            .catch((err) => { refused = routeRefusal(err); return null; });
           return json(res, 200, {
             events, costUsd: meta.costUsd, proposal: null, thinking: Boolean(fleetAbort), question: null,
-            who: resolvedFleet ? {
-              model: modelChoice(g.fleetPlannerModel ?? g.plannerModel) || DEFAULT_FLEET_MODEL,
-              provider: resolvedFleet.label, costBasis: resolvedFleet.costBasis,
-            } : null,
+            who: fleetRoute ? whoOf(fleetRoute) : null,
+            ...(refused ? { refused } : {}),
           });
         }
         const project = await store.getProject(projectId);
         const settings = await effectiveSettings(projectId).catch(() => null);
-        const resolved = project
-          ? await resolveProvider(providerOf(project), store.root).catch(() => null) : null;
+        let refused: string | null = null;
+        const route = project ? await planningRoute(project, settings?.plannerModel, {
+          connectionId: settings?.plannerConnectionId, providerId: settings?.plannerProviderId,
+        }).catch((err) => { refused = routeRefusal(err); return null; }) : null;
         json(res, 200, {
           events,
           costUsd: meta.costUsd,
@@ -3021,11 +4186,8 @@ const server = http.createServer(async (req, res) => {
           // Likewise a question the planner is parked on — it lives in the
           // turn, not the log, and a reload must put the picker back.
           question: pendingChatQuestion(projectId),
-          who: resolved ? {
-            model: settings?.plannerModel || DEFAULT_PLANNER_MODEL,
-            provider: resolved.label,
-            costBasis: resolved.costBasis,
-          } : null,
+          who: route ? whoOf(route) : null,
+          ...(refused ? { refused } : {}),
         });
 
       } else if (req.method === 'DELETE') {
@@ -3127,7 +4289,10 @@ const server = http.createServer(async (req, res) => {
       const project = await store.getProject(id);
       if (!project) return json(res, 404, { error: 'unknown project' });
       const meta = await store.readMeta(runId);
-      if (!meta || meta.folder !== project.folder) return json(res, 404, { error: 'unknown run for this project' });
+      // Owned by projectId, not by folder: a worktree run's folder is its own
+      // checkout under FOREMAN_HOME, so a folder test 404s every isolated
+      // mission the human tries to plan the next step from.
+      if (!meta || !runsOfProject([meta], project).length) return json(res, 404, { error: 'unknown run for this project' });
       if (meta.status === 'running' || activeByProject.has(id)) {
         return json(res, 409, { error: 'that mission is still running — plan its next step once it has ended' });
       }
@@ -3237,12 +4402,19 @@ const server = http.createServer(async (req, res) => {
       const q = (url.searchParams.get('q') ?? '').trim().toLowerCase();
       if (q.length < 2) return json(res, 200, { runs: [] });
       const [runs, projects] = await Promise.all([store.listRuns(), store.listProjects()]);
+      const byId = new Map(projects.map((p) => [p.id, p]));
       const byFolder = new Map(projects.map((p) => [p.folder, p]));
+      // runsOfProject's rule, as a lookup: the owner is `projectId`, and the
+      // folder answers only for runs that predate it. By folder alone every
+      // worktree run is nameless here — its folder is its own checkout under
+      // FOREMAN_HOME — so it could not be found by its project's name and was
+      // listed under a run id.
+      const projectOf = (r: RunMeta) => (r.projectId ? byId.get(r.projectId) : byFolder.get(r.folder));
       const hits = runs.filter((r) => {
-        const project = byFolder.get(r.folder);
+        const project = projectOf(r);
         return [r.title, r.mission, r.folder, project?.name].some((f) => f?.toLowerCase().includes(q));
       }).sort((a, b) => b.createdAt - a.createdAt).slice(0, 30).map((r) => {
-        const project = byFolder.get(r.folder);
+        const project = projectOf(r);
         return {
           id: r.id, projectId: r.projectId ?? project?.id ?? null, projectName: project?.name ?? path.basename(r.folder),
           folder: r.folder, title: r.title, mission: firstLine(r.mission), status: r.status,
@@ -3299,13 +4471,101 @@ const server = http.createServer(async (req, res) => {
       if (!r.ok) return json(res, 409, { error: r.reason });
       json(res, 200, { ok: true, how: r.how });
 
+    } else if (worktreeRemoveMatch && req.method === 'POST') {
+      // Remove a finished mission's worktree, from the run page. Every question
+      // that could make this a destructive mistake is answered by
+      // worktreeRemoval() in src/isolation.ts, and it is the ONLY way this route
+      // reaches a delete: no recorded worktree, a live run, or a path outside
+      // `<FOREMAN_HOME>/worktrees` each refuse rather than guess. `force`
+      // answers its warning — work that exists only here is the human's to
+      // discard, once they have been told it is there.
+      const meta = await store.readMeta(worktreeRemoveMatch[1]).catch(() => null);
+      if (!meta) return json(res, 404, { error: 'unknown run' });
+      const { force } = await readBody(req).catch(() => ({ force: false }));
+      // A run that is reserved but not yet attached is not in activeRuns(), and
+      // by this point its record already says 'running' and already names its
+      // worktree — so the record is asked too. Deleting the checkout out from
+      // under a mission seconds before its first turn is the same accident as
+      // deleting it mid-run, and this is the guard in front of a recursive rm.
+      //
+      // `resuming` is the third state, and the record cannot stand in for it:
+      // a resume sets `status` to 'running' in memory and persists it only
+      // after it has read settings, checked the branch out and restored the
+      // mission doc, so for that whole window the run on disk still says
+      // 'interrupted' and is not attached anywhere. It is live all the same.
+      // Claimed here, with no await between the check and the set: the two
+      // questions below are awaits, and a resume arriving during them would
+      // otherwise get past a `live` that was true a moment ago. See
+      // removingWorktrees, which the resume route honours in the same way.
+      const live = meta.status === 'running' || resuming.has(meta.id)
+        || activeRuns().some((r) => r.meta.id === meta.id);
+      if (!live && removingWorktrees.has(meta.id)) {
+        return json(res, 409, { error: 'that worktree is already being removed', code: 'busy' });
+      }
+      // Only the request that TOOK the claim gives it back. A request that
+      // found the run live never took one, and releasing it in the `finally`
+      // regardless would hand the worktree back mid-delete — freeing another
+      // request's claim is the same hole this was opened to close.
+      const claimed = !live;
+      if (claimed) removingWorktrees.add(meta.id);
+      try {
+        // "Cannot tell" counts as unmerged: a null from git means the base ref
+        // is gone, and reading that as merged would discard work nobody else
+        // has.
+        const unmerged = meta.git
+          ? (await worktreeBranchMerged(meta.worktree?.repo ?? meta.folder, meta.git.branch, meta.git.base)) !== true
+          : false;
+        // What is in the worktree, which commits do not answer: an INTERRUPTED
+        // run never had its closing commit, so everything the crew wrote is
+        // uncommitted, its branch is level with its base and `commits` is
+        // undefined. Asked of the worktree itself, and `null` — git would not
+        // say — reaches the guard as the unknown it is.
+        const dirty = meta.worktree?.path
+          ? await uncommittedState(meta.worktree.path) ?? undefined
+          : undefined;
+        const d = worktreeRemoval({
+          path: meta.worktree?.path ?? null, foremanHome: store.root, live,
+          commits: meta.git?.commits, unmerged, dirty,
+        });
+        if (!d.ok) return json(res, 409, { error: d.reason, code: live ? 'live' : 'blocked' });
+        // `would-discard`, not `unmerged`: since the guard learned about
+        // uncommitted work this warning is usually not about commits at all.
+        if (d.warn && force !== true) return json(res, 409, { error: d.warn, code: 'would-discard' });
+        const wt = meta.worktree!;
+        const failed = await removeMissionWorktree(wt.repo, wt.path);
+        if (failed) return json(res, 500, { error: failed });
+        // Stamped on the record as it is NOW, not on the copy this route read
+        // before it did any of the above: writing that one back would undo
+        // whatever else has been recorded about the run since — the reason a
+        // removal racing a resume was able to mark a running mission
+        // interrupted.
+        const fresh = (await store.readMeta(meta.id).catch(() => null)) ?? meta;
+        if (fresh.worktree) {
+          fresh.worktree.removedAt = Date.now();
+          fresh.worktree.removedBy = 'human';
+        }
+        await store.writeMeta(fresh).catch(() => {});
+        gitInfoCache.delete(wt.path);
+        gitInfoCache.delete(wt.repo);
+        makeEmitter(meta.id, meta.projectId ?? '')('git_note', { text: `Removed this mission's worktree at ${wt.path}, at your request.` });
+        json(res, 200, { ok: true });
+      } finally {
+        if (claimed) removingWorktrees.delete(meta.id);
+      }
+
     } else if (prStateMatch && req.method === 'GET') {
       // What became of the run's pull request. A final answer (merged,
       // closed) is written to the run so it is not asked again; open is.
       const meta = await store.readMeta(prStateMatch[1]).catch(() => null);
       if (!meta?.git?.pr) return json(res, 404, { error: 'no pull request on this run' });
       if (meta.git.prState) return json(res, 200, { url: meta.git.pr, state: meta.git.prState, cached: true });
-      const s = await pullRequestState(meta.folder, meta.git.pr);
+      // Asked from the REPOSITORY for a worktree run, not from the run's own
+      // folder: a removed worktree leaves `meta.folder` naming a directory that
+      // is not there, and `gh` run in a missing cwd fails every time — so the
+      // dashboard would never learn that the PR merged. The repository outlives
+      // the worktree and knows the same pull request.
+      const askFrom = meta.worktree?.repo ?? meta.folder;
+      const s = await pullRequestState(askFrom, meta.git.pr);
       if (s && s.state !== 'open') {
         meta.git = { ...meta.git, prState: s.state };
         await store.writeMeta(meta).catch(() => {});
@@ -3317,6 +4577,8 @@ const server = http.createServer(async (req, res) => {
       const meta = await store.readMeta(prMatch[1]).catch(() => null);
       if (!meta) return json(res, 404, { error: 'unknown run' });
       if (!meta.git) return json(res, 409, { error: 'this run had no branch of its own' });
+      const gone = worktreeGoneReason(meta);
+      if (gone) return json(res, 409, { error: gone, code: 'worktree-removed' });
       const info = await gitInfo(meta.folder);
       if (!info.remote) return json(res, 409, { error: 'the repository has no origin remote to push to' });
       const doc = await readFile(path.join(meta.folder, '.foreman', 'MISSION.md'), 'utf8').catch(() => null);
@@ -3339,6 +4601,10 @@ const server = http.createServer(async (req, res) => {
       if (!meta) return json(res, 404, { error: 'unknown run' });
       if (!meta.git) return json(res, 409, { error: 'this run had no branch of its own' });
       if (meta.status === 'running') return json(res, 409, { error: 'the mission is still running' });
+      {
+        const gone = worktreeGoneReason(meta);
+        if (gone) return json(res, 409, { error: gone, code: 'worktree-removed' });
+      }
       const { title, body } = await readBody(req);
       const t = typeof title === 'string' && title.trim() ? title.trim().slice(0, 200) : null;
       if (!t) return json(res, 400, { error: 'a title is required' });
@@ -3433,23 +4699,62 @@ const server = http.createServer(async (req, res) => {
       if (!meta.directorSessionId) {
         return json(res, 409, { error: 'run has no director session to resume' });
       }
-      if (!meta.projectId || !(await store.getProject(meta.projectId))) {
+      const project = meta.projectId ? await store.getProject(meta.projectId) : null;
+      if (!project) {
         return json(res, 409, { error: 'run has no linked project' });
       }
+      // A worktree that is gone refuses the resume outright rather than
+      // continuing in the project's checkout; the status stays what it was, so
+      // the run can be resumed later once the worktree is back.
+      const noWorktree = await worktreeResumeRefusal(meta);
+      if (noWorktree) return json(res, 409, { error: noWorktree, code: 'worktree-missing' });
+      // A connection the run pinned that is gone or was edited refuses the
+      // resume the same way, and for the same reason: the run would otherwise
+      // continue somewhere — and on a bill — nobody started it on.
+      const { directorChanged: dc, workerChanged: wc } = resumePicks(meta, {
+        directorModel: str(resumeBody.directorModel), directorProviderId: str(resumeBody.directorProviderId),
+        workerModel: str(resumeBody.workerModel), workerProviderId: str(resumeBody.workerProviderId),
+      });
+      const noConnection = await connectionResumeRefusal(meta, { director: dc, worker: wc });
+      if (noConnection) return json(res, 409, { error: noConnection, code: 'connection-refused' });
+      const iso = await isolationFor(project);
       // Reservation is the last step before dispatch — no awaits in between.
-      if (!reserveProject(meta.projectId)) {
-        return json(res, 409, { error: 'this project already has an active mission' });
+      // The workspace is this run's OWN, not the project's as it stands now: a
+      // run recorded before the project was flipped to worktrees still resumes
+      // in the project folder, and only one mission at a time may be there.
+      // Check-and-set with no await in between: the run id is claimed before
+      // anything else can read this record as resumable.
+      if (resuming.has(meta.id) || activeRuns().some((r) => r.meta.id === meta.id)) {
+        return json(res, 409, { error: 'that run is already being resumed' });
+      }
+      // Its worktree is being deleted as we speak: resuming into a checkout
+      // that is halfway through `git worktree remove --force` is worse than
+      // waiting. The removal is quick and the human can resume after it.
+      if (removingWorktrees.has(meta.id)) {
+        return json(res, 409, { error: 'this run\'s worktree is being removed; resume it once that has finished', code: 'worktree-removing' });
+      }
+      resuming.add(meta.id);
+      const reserved = reserveProject(project.id, {
+        ...iso, projectName: project.name,
+        workspace: meta.worktree ? 'worktree' : 'shared',
+      });
+      if ('error' in reserved) {
+        resuming.delete(meta.id);
+        return json(res, 409, { error: reserved.error });
       }
       // "Resume on…": models picked for this resume, ahead of Settings. A
       // model without a provider id means the project's own provider.
-      const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
       const overrides = {
         directorModel: str(resumeBody.directorModel), directorProviderId: str(resumeBody.directorProviderId),
         workerModel: str(resumeBody.workerModel), workerProviderId: str(resumeBody.workerProviderId),
         budgetUsd: typeof resumeBody.budgetUsd === 'number' && Number.isFinite(resumeBody.budgetUsd) && resumeBody.budgetUsd > 0
           ? Math.round(resumeBody.budgetUsd * 100) / 100 : undefined,
       };
-      void resumeRun(meta.projectId, meta, overrides);
+      // The claim is released once the run is attached (or its dispatch has
+      // failed): from then on activeRuns() is what says it is running, and a
+      // second resume is refused by that instead.
+      dispatch(project.id, reserved.ticket,
+        resumeRun(project.id, reserved.ticket, meta, overrides).finally(() => resuming.delete(meta.id)));
       json(res, 200, { ok: true });
 
     } else if (req.method === 'GET' && runEventsMatch) {
@@ -3557,10 +4862,12 @@ const server = http.createServer(async (req, res) => {
         // beforehand: the ceiling governs UNATTENDED spending, and a human
         // pressing a button is by definition not that. The run still carries
         // the scheduleId, so what it costs does count towards the month.
-        if (!reserveProject(s.projectId)) {
-          return json(res, 409, { error: 'this project already has an active mission' });
+        const iso = await isolationFor(project);
+        const reserved = reserveProject(s.projectId, { ...iso, projectName: project.name });
+        if ('error' in reserved) {
+          return json(res, 409, { error: reserved.error });
         }
-        startScheduledRun(s, project, 'human');
+        startScheduledRun(s, reserved.ticket, iso.isolation, project, 'human');
         json(res, 200, { ok: true });
       }
 
@@ -3662,6 +4969,92 @@ if (!reportPreflight(await preflight({ port: PORT, servicesPort: SERVICES_PORT, 
 const swept = await store.sweepOrphans();
 if (swept.length) console.log(`Marked ${swept.length} orphaned run(s) as interrupted:`, swept.join(', '));
 
+/**
+ * Worktrees under `<FOREMAN_HOME>/worktrees` whose run record is gone.
+ *
+ * A run deleted by hand, or a FOREMAN_HOME restored from a backup that predates
+ * the run — each leaves a full checkout of somebody's repository that nothing
+ * will ever look at again, and no surface that lists it. So the server sweeps
+ * them at start. (A crash mid-dispatch is NOT one of these cases: `createRun`
+ * writes the run's directory before `git worktree add` is called, so a worktree
+ * without a run record cannot be made that way.)
+ *
+ * "Orphaned" is decided by the run DIRECTORY, not by listRuns(): that call
+ * answers `[]` when the runs folder cannot be read and drops any run whose
+ * meta.json fails to read or parse, so a transient read failure at boot would
+ * make every worktree look orphaned and delete checkouts holding unmerged
+ * commits. A directory that is simply there is enough to stay the delete, and
+ * the sweep stands down entirely when listRuns() came back empty while
+ * worktrees exist — that shape is far likelier a bad read than a fleet whose
+ * every run was deleted.
+ *
+ * Every removal still goes through worktreeRemoval(): this walks directory
+ * names, and a name is not a reason to delete a tree. Directory names are the
+ * SANITISED ids, so a name that matches no project is treated as a project that
+ * is gone — the worst case is a plain `rm` of a path the guard has already
+ * confirmed is inside Foreman's own worktrees root, instead of git's tidier
+ * removal. Never throws: start-up housekeeping that can fail the boot is worse
+ * than a stale directory.
+ */
+async function pruneOrphanedWorktrees(): Promise<string[]> {
+  const root = path.join(store.root, 'worktrees');
+  const removed: string[] = [];
+  const projectDirs = await readdir(root, { withFileTypes: true }).catch(() => []);
+  if (!projectDirs.length) return removed;
+  const [runs, projects] = await Promise.all([
+    store.listRuns().catch(() => [] as RunMeta[]),
+    store.listProjects().catch(() => [] as Project[]),
+  ]);
+  // There are worktrees but the store lists no runs at all. Either every run
+  // record is genuinely gone — in which case one more boot with these
+  // directories still here costs nothing — or the runs folder could not be
+  // read, in which case sweeping would delete work. Stand down.
+  if (!runs.length) return removed;
+  const folderOf = new Map(projects.map((p) => [p.id, p.folder]));
+  /**
+   * Is this directory name a run whose record is gone? Asked of the filesystem
+   * rather than of the run list, because this is the guard in front of a
+   * recursive delete and the list is allowed to be incomplete. A name that is
+   * not a legal run id could never have a directory, so runDirectory() throwing
+   * is itself the answer.
+   */
+  const recordGone = async (runId: string): Promise<boolean> => {
+    let dir: string;
+    try { dir = store.runDirectory(runId); } catch { return true; }
+    // Only a record git-confirmed ABSENT is an orphan — worktreeOrphaned() owns
+    // that rule. A stat that failed for a permissions or I/O reason used to
+    // read the same as "no such run", and this is the guard in front of an
+    // `rm -rf` of somebody's checkout.
+    try {
+      const st = await stat(dir);
+      return worktreeOrphaned({ isDirectory: st.isDirectory() });
+    } catch (err) {
+      return worktreeOrphaned({ code: (err as NodeJS.ErrnoException).code });
+    }
+  };
+  for (const pd of projectDirs) {
+    if (!pd.isDirectory()) continue;
+    const projectDir = path.join(root, pd.name);
+    const repo = folderOf.get(pd.name);
+    for (const rd of await readdir(projectDir, { withFileTypes: true }).catch(() => [])) {
+      if (!rd.isDirectory() || !await recordGone(rd.name)) continue;
+      const dir = path.join(projectDir, rd.name);
+      if (!worktreeRemoval({ path: dir, foremanHome: store.root, live: false }).ok) continue;
+      const failed = repo ? await removeMissionWorktree(repo, dir).catch((e) => String(e)) : null;
+      if (failed || !repo) await rm(dir, { recursive: true, force: true }).catch(() => {});
+      removed.push(dir);
+    }
+    // An empty project directory is the last trace of a project nobody runs
+    // missions in any more; it goes the same way.
+    const left = await readdir(projectDir).catch(() => ['keep']);
+    if (!left.length) await rm(projectDir, { recursive: true, force: true }).catch(() => {});
+  }
+  return removed;
+}
+void pruneOrphanedWorktrees().then((dirs) => {
+  if (dirs.length) console.log(`Removed ${dirs.length} worktree(s) with no run record:`, dirs.join(', '));
+}).catch(() => {});
+
 // A stored token and a linked chat survive restarts; the channel comes back
 // with the server, without anyone re-linking.
 void reattachTelegram();
@@ -3698,6 +5091,11 @@ void store.listRuns().then((runs) => {
   for (const r of runs) for (const s of (r as { services?: Array<{ port: number; label: string; pid?: number }> }).services ?? []) services.register(r.id, s.port, s.label, s.pid);
 }).catch(() => {});
 
+// Connection health, kept warm in the background so the connections list and
+// the model pickers read a cache instead of probing on a page load. Its timer
+// is unref'd and it never throws; see connection-health.ts.
+startHealthLoop(store.root);
+
 if (BIND === 'all') {
   server.listen(PORT, () => console.log(`Foreman listening on http://0.0.0.0:${PORT} (FOREMAN_BIND=all) · services on http://0.0.0.0:${SERVICES_PORT}`));
   servicesServer.listen(SERVICES_PORT);
@@ -3726,6 +5124,7 @@ if (BIND === 'all') {
 // loopback ports. Both signals a terminal or a supervisor sends are handled.
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
+    stopHealthLoop();
     stopGateways();
     process.exit(0);
   });

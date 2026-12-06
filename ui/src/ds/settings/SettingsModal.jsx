@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Modal, ModalFooter } from '../overlay/Modal';
 import { Button } from '../core/Button';
 import { IconButton } from '../core/IconButton';
@@ -9,7 +9,8 @@ import { TextInput } from '../forms/TextInput';
 import { Textarea } from '../forms/Textarea';
 import { Field } from '../forms/Field';
 import { ModelSelect } from '../forms/ModelSelect';
-import { ProviderPicker } from './ProviderPicker';
+import { ConnectionSelect } from '../forms/ConnectionSelect';
+import { ConnectionsPanel } from './ConnectionsPanel';
 import { Empty } from '../core/Empty';
 import { NotifyPanel } from './NotifyPanel';
 
@@ -17,7 +18,11 @@ export const SETTINGS_SECTIONS = [
   // Provider leads because it decides what every other section can offer: the
   // model list is scoped to it, and it names who pays. It was buried under
   // Projects, where nobody found it — including its author, twice.
-  { id: 'provider', label: 'Provider', icon: 'provider' },
+  //
+  // Labelled Connections since the connections list replaced the per-project
+  // provider form (docs/connections.md §7). The id stays `provider`: it is
+  // what every "open Settings at…" link in the app passes.
+  { id: 'provider', label: 'Connections', icon: 'provider' },
   { id: 'models', label: 'Models', icon: 'model' },
   // Crew sits under Models because it is the same question one level up: not
   // which model a role runs on, but which roles a mission gets at all.
@@ -64,8 +69,23 @@ export const DEFAULT_SETTINGS = {
   theme: 'light', textSize: 'default', density: 'comfortable', showTimestamps: true,
   notifyNeedsYou: true, notifyDone: true, notifyBudget: true, sound: false,
   gitBranchPerMission: true,
+  // A shared checkout is one folder, so one mission at a time; worktrees are
+  // what make a second one safe, and two is as many as most machines and most
+  // humans can actually follow.
+  //
+  // These two are sent back verbatim on every Save, so each must be exactly
+  // what the server would have used had the key been absent: 'shared' is
+  // isolationChoice's fallback, and 2 is DEFAULT_WORKTREE_CONCURRENCY in
+  // src/isolation.ts. A 1 here would mean that merely switching a project to
+  // worktrees — changing nothing else — persisted a limit of one mission, the
+  // opposite of what the switch is for. A shared project is pinned to 1 by the
+  // server whatever this says, so nothing is lost by defaulting it to 2.
+  isolation: 'shared', maxConcurrentMissions: 2,
   projectsRoot: '~/Projects', missionDir: '.foreman', showHidden: false,
 };
+
+const ISOLATION = [{ value: 'shared', label: 'Shared checkout' }, { value: 'worktree', label: 'A worktree per mission' }];
+const MAX_CONCURRENT = 5;
 
 const POLICY = [{ value: 'allow', label: 'Allow' }, { value: 'ask', label: 'Ask' }, { value: 'deny', label: 'Deny' }];
 const GUARDED = ['Bash', 'Write', 'Edit', 'WebFetch', 'spawn_worker'];
@@ -74,61 +94,7 @@ const GUARDED = ['Bash', 'Write', 'Edit', 'WebFetch', 'spawn_worker'];
  * Global settings with an optional per-project overlay. In project scope every row shows whether it inherits or overrides;
  * overrides can be reset to global. Nothing persists until Save.
  */
-/**
- * What this machine can serve, in global scope.
- *
- * A provider is a per-project choice, so there is nothing to set here — but
- * this is the panel someone reaches from the fleet, and an empty one reads as
- * broken. Listing what Foreman can already see turns a dead end into the
- * answer to "what are my options", and says where to go to use them.
- */
-function ServerProviders({ instances = [], ollama, codex }) {
-  const found = [
-    ...instances.map((i) => ({
-      icon: 'orchestration',
-      name: 'Claude Code',
-      detail: i.configDir,
-      note: i.hasStoredLogin ? 'signed in' : 'no stored login',
-    })),
-    ...(ollama ? [{
-      icon: 'model', name: 'Ollama', detail: ollama.host,
-      note: `${ollama.models.length} model${ollama.models.length === 1 ? '' : 's'}`,
-    }] : []),
-    ...(codex ? [{
-      icon: 'provider', name: 'Codex', detail: codex.home,
-      note: codex.signedIn ? 'signed in' : 'not signed in',
-    }] : []),
-  ];
-
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--sp-3)' }}>
-      <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--ink-1)', lineHeight: 'var(--lh-prose)' }}>
-        A provider is chosen per project — open one and its tab appears beside
-        <b style={{ color: 'var(--ink-0)' }}> Global</b> above. These are what this machine can offer.
-      </div>
-      {found.length === 0 && (
-        <Empty>Nothing detected. An Anthropic API key or any OpenAI-compatible endpoint still works.</Empty>
-      )}
-      {found.map((f, i) => (
-        <div key={i} style={{
-          display: 'flex', alignItems: 'center', gap: 'var(--sp-2)',
-          padding: 'var(--sp-2) var(--sp-3)', background: 'var(--bg-inset)',
-          border: '1px solid var(--line)', borderRadius: 'var(--r-sm)',
-        }}>
-          <Icon name={f.icon} size={14} color="var(--ink-2)" />
-          <span style={{ fontSize: 'var(--fs-sm)', fontWeight: 'var(--fw-medium)' }}>{f.name}</span>
-          <span style={{
-            fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-xs)', color: 'var(--ink-2)',
-            overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-          }}>{f.detail}</span>
-          <span style={{ marginLeft: 'auto', fontSize: 'var(--fs-xs)', color: 'var(--ink-2)' }}>{f.note}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-export function SettingsModal({ global, project, projectName, models, modelsLoading, modelsNote, provider, providerInstances, providerOllama, providerCodex, providerHasKey, providerKeyBusy, providerKeyError, onStoreProviderKey, onClearProviderKey, notify, scope: scopeProp, onScope, section: sectionProp, onSection, onSave, onClose, onUnlink, style }) {
+export function SettingsModal({ global, project, projectName, projectIsRepo, projectGitRoot, projectFolder, saveError, models, modelsLoading, modelsNote, projectConnectionId, provider, connections, connectionsLoading, connectionsError, connectionActions, connectionModels, notify, scope: scopeProp, onScope, section: sectionProp, onSection, onSave, onClose, onUnlink, style }) {
   const [localScope, setLocalScope] = useState(scopeProp ?? 'global');
   const [localSection, setLocalSection] = useState(sectionProp ?? 'models');
   const scope = onScope ? scopeProp : localScope;
@@ -137,26 +103,120 @@ export function SettingsModal({ global, project, projectName, models, modelsLoad
   const setSection = onSection ?? setLocalSection;
   const [g, setG] = useState({ ...DEFAULT_SETTINGS, ...global });
   const [p, setP] = useState({ ...project });
-  // The provider pin isn't a settings key — it's saved through PATCH
-  // /projects/:id, not PUT /settings — so it gets its own bit of state and
-  // its own dirty check, then rides along in onSave for the caller to route.
-  const [prov, setProv] = useState(provider ?? null);
-  const providerDirty = JSON.stringify(prov) !== JSON.stringify(provider ?? null);
-  const dirty = JSON.stringify(g) !== JSON.stringify({ ...DEFAULT_SETTINGS, ...global }) || JSON.stringify(p) !== JSON.stringify({ ...project }) || providerDirty;
+  // The project's default connection isn't a settings key — it's saved
+  // through PATCH /projects/:id, not PUT /settings — so it gets its own bit of
+  // state and its own dirty check, then rides along in onSave for the caller
+  // to route. A project still on a legacy provider blob (no connection id)
+  // starts on the LEGACY marker: shown as what it is, never converted.
+  const initialConn = projectConnectionId || (provider ? LEGACY : '');
+  const [conn, setConn] = useState(initialConn);
+  const connDirty = conn !== initialConn;
+  const dirty = JSON.stringify(g) !== JSON.stringify({ ...DEFAULT_SETTINGS, ...global }) || JSON.stringify(p) !== JSON.stringify({ ...project }) || connDirty;
   const isProject = scope === 'project';
+  // Why a role's model was just cleared, per role (or preset id) — shown on
+  // the control until the next pick, so no reset happens out of sight.
+  const [resetNote, setResetNote] = useState({});
 
   const get = (k) => (isProject && k in p ? p[k] : g[k]);
   const set = (k, v) => (isProject ? setP((s) => ({ ...s, [k]: v })) : setG((s) => ({ ...s, [k]: v })));
+  // Several keys at once; `undefined` removes a key rather than storing it.
+  const setMany = (patch) => {
+    const apply = (s) => {
+      const n = { ...s };
+      for (const [k, v] of Object.entries(patch)) { if (v === undefined) delete n[k]; else n[k] = v; }
+      return n;
+    };
+    return isProject ? setP(apply) : setG(apply);
+  };
   const overridden = (k) => isProject && k in p;
-  const reset = (k) => setP((s) => { const n = { ...s }; delete n[k]; return n; });
+  const reset = (k) => setP((s) => {
+    const n = { ...s }; delete n[k];
+    if (k.endsWith('Model')) { delete n[k.replace(/Model$/, 'ProviderId')]; delete n[k.replace(/Model$/, 'ConnectionId')]; }
+    return n;
+  });
+  const connectionName = (id) => (connections ?? []).find((c) => c.id === id)?.name ?? id;
+  // Every connection a row on screen is pointed at, so its model list is
+  // fetched once and kept for as long as the modal is open.
+  const wantedConnections = [
+    ...ROLES.map((r) => get(`${r.role}ConnectionId`)),
+    ...(get('crewPresets') || []).map((c) => c.connectionId),
+  ].filter((id) => typeof id === 'string' && id);
+  const connModels = useConnectionModels(connectionModels, wantedConnections);
+  // Unknown means the caller has not said (the fleet's global scope, where
+  // there is no folder to judge): allow the choice, and let the server refuse.
+  const isRepo = projectIsRepo !== false;
+  // A folder can be inside a repository without being its top level, and
+  // `git worktree add` would check out the whole repository rather than that
+  // folder — so the server refuses it exactly as it refuses a plain folder.
+  // Same comparison it makes (isolationAllowed in src/isolation.ts, called with
+  // the resolved work-tree root against the project's folder); without both
+  // paths we do not know, and the choice stays open.
+  const isRepoRoot = !(isRepo && projectGitRoot && projectFolder
+    && trimSlash(projectGitRoot) !== trimSlash(projectFolder));
+  const canWorktree = isRepo && isRepoRoot;
+  const worktreeLock = !isRepo
+    ? 'only a git repository can run missions in worktrees'
+    : 'only the root of a git repository can run missions in worktrees';
+  const isolation = get('isolation') === 'worktree' ? 'worktree' : 'shared';
+  const worktreeIsolation = canWorktree && isolation === 'worktree';
   const row = (k, label, hint, control) => <Row label={label} hint={hint} overridden={overridden(k)} inherits={isProject && !overridden(k)} onReset={() => reset(k)}>{control}</Row>;
 
   const body = {
     models: <>
-      {row('directorModel', 'Director', 'Plans, delegates, verifies. Opus by default; Fable for long-horizon work.', <ModelSelect align="right" allowDefault={false} models={models} loading={modelsLoading} note={modelsNote} value={get('directorModel')} onChange={(v, m) => { set('directorModel', v); set('directorProviderId', m?.providerId); }} />)}
-      {row('workerModel', 'Workers', 'Implement scoped tasks. Cheaper models cut cost sharply.', <ModelSelect align="right" allowDefault={false} models={models} loading={modelsLoading} note={modelsNote} value={get('workerModel')} onChange={(v, m) => { set('workerModel', v); set('workerProviderId', m?.providerId); }} />)}
-      {row('plannerModel', 'Planner', 'Talks the next mission through with you and reads the project. Conversation, not deep reasoning; Sonnet by default.', <ModelSelect align="right" allowDefault={false} models={models} loading={modelsLoading} note={modelsNote} value={get('plannerModel')} onChange={(v) => set('plannerModel', v)} />)}
-      {!isProject && row('fleetPlannerModel', 'Fleet planner', 'The front desk on your phone: knows every project, opens planning, proposes, steers. Fast tool calls matter more than depth; follows the planner when unset.', <ModelSelect align="right" allowDefault={false} models={models} loading={modelsLoading} note={modelsNote} value={get('fleetPlannerModel') || get('plannerModel')} onChange={(v) => set('fleetPlannerModel', v)} />)}
+      <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--ink-1)', lineHeight: 'var(--lh-prose)', paddingBottom: 'var(--sp-2)' }}>
+        Each role names a connection and a model on it. <b style={{ color: 'var(--ink-0)' }}>Default</b> connection
+        means the project’s own; changing a role’s connection resets only that role’s model.
+      </div>
+      {ROLES.filter((r) => !r.globalOnly || !isProject).map((r) => {
+        const modelKey = `${r.role}Model`;
+        const connKey = `${r.role}ConnectionId`;
+        const provKey = `${r.role}ProviderId`;
+        const connId = get(connKey) || '';
+        const scoped = connId ? connModels[connId] : null;
+        const fleetFollows = r.role === 'fleetPlanner' && !get('fleetPlannerModel');
+        const pointAt = (id) => {
+          const had = get(modelKey);
+          setMany({
+            // Project scope: Default is an override too — "this project's own
+            // connection" even where the global row names another.
+            [connKey]: id || (isProject ? '' : undefined),
+            [modelKey]: '',
+            [provKey]: isProject ? '' : undefined,
+          });
+          setResetNote((n) => ({ ...n, [r.role]: had ? `Model reset to Default for ${id ? connectionName(id) : 'the default connection'}.` : null }));
+        };
+        const note = resetNote[r.role]
+          ?? (r.role === 'fleetPlanner' && connId && fleetFollows ? 'Pick a model — without one the fleet planner follows the planner’s connection.' : null);
+        return (
+          <Row key={r.role} label={r.label} hint={r.hint}
+            overridden={isProject && [modelKey, connKey, provKey].some((k) => k in p)}
+            inherits={isProject && ![modelKey, connKey, provKey].some((k) => k in p)}
+            onReset={() => { reset(modelKey); setResetNote((n) => ({ ...n, [r.role]: null })); }}>
+            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4 }}>
+              <div style={{ display: 'flex', gap: 'var(--sp-2)', alignItems: 'center' }}>
+                <ConnectionSelect align="right" value={connId} connections={connections}
+                  defaultNote={isProject ? 'This project’s default connection' : 'Each project’s default connection'}
+                  onChange={(id) => pointAt(id)} />
+                {connId ? (
+                  <ModelSelect align="right" allowDefault={true} inheritNote="the connection’s own default model"
+                    models={scoped?.models ?? []} loading={!scoped || scoped.loading} note={scoped?.note}
+                    value={get(modelKey) || ''}
+                    onChange={(v) => { setMany({ [modelKey]: v }); setResetNote((n) => ({ ...n, [r.role]: null })); }} />
+                ) : (
+                  <ModelSelect align="right" allowDefault={true} inheritNote="Uses the project provider; global roles use Claude Code"
+                    models={models} loading={modelsLoading} note={modelsNote}
+                    value={r.role === 'fleetPlanner' ? get('fleetPlannerModel') || get('plannerModel') : get(modelKey)}
+                    onChange={(v, m) => {
+                      setMany({ [modelKey]: v, [provKey]: r.anthropicFallback ? (v ? m?.providerId || 'anthropic' : '') : m?.providerId });
+                      setResetNote((n) => ({ ...n, [r.role]: null }));
+                    }} />
+                )}
+              </div>
+              {note && <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--status-warning)' }}>{note}</span>}
+            </div>
+          </Row>
+        );
+      })}
     </>,
     crew: <>
       <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--ink-1)', lineHeight: 'var(--lh-prose)', paddingBottom: 'var(--sp-2)' }}>
@@ -168,7 +228,8 @@ export function SettingsModal({ global, project, projectName, models, modelsLoad
       <Row label="Presets" hint="Offered in the composer, in this order. Nothing here runs on its own."
         overridden={overridden('crewPresets')} inherits={isProject && !overridden('crewPresets')} onReset={() => reset('crewPresets')} stacked>
         <CrewPresets value={get('crewPresets') || BUILT_IN_PRESETS} onChange={(v) => set('crewPresets', v)}
-          models={models} modelsLoading={modelsLoading} modelsNote={modelsNote} />
+          models={models} modelsLoading={modelsLoading} modelsNote={modelsNote}
+          connections={connections} connModels={connModels} />
       </Row>
     </>,
     budget: <>
@@ -208,26 +269,54 @@ export function SettingsModal({ global, project, projectName, models, modelsLoad
       {!isProject && notify && <NotifyPanel {...notify} />}
     </>,
     provider: isProject ? (
-      <Row label="Provider"
-        hint="Which engine runs this project's agents, who pays, and where requests go. Clearing it returns to the server default."
-        stacked>
-        <ProviderPicker
-          value={prov} onChange={setProv}
-          instances={providerInstances} ollama={providerOllama}
-          hasKey={providerHasKey} keyBusy={providerKeyBusy} keyError={providerKeyError}
-          onStoreKey={onStoreProviderKey} onClearKey={onClearProviderKey} />
-      </Row>
+      <>
+        <Row label="Default connection"
+          hint={conn === LEGACY
+            ? 'Set before connections existed, and still what this project runs on. Pick a connection to replace it; Server default clears it.'
+            : 'What this project’s roles run on unless one picks its own under Models. Server default is this machine’s Claude Code.'}>
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4 }}>
+            <ConnectionSelect align="right" value={conn} connections={connections} defaultLabel="Server default"
+              defaultNote="This machine’s Claude Code, as the server runs it"
+              extra={provider && !projectConnectionId
+                ? { value: LEGACY, label: `Legacy provider: ${LEGACY_KIND[provider.kind] ?? provider.kind}`, note: 'Not a connection — pick one to replace it' }
+                : undefined}
+              onChange={(id) => setConn(id)} />
+            <button type="button" onClick={() => setScope('global')} style={linkStyle}>Manage connections</button>
+          </div>
+        </Row>
+      </>
     ) : (
-      // Global scope cannot set a provider — it is a per-project choice — but
-      // it is where someone arrives from the fleet, so it says what this
-      // machine can offer rather than showing an empty panel.
-      <ServerProviders instances={providerInstances} ollama={providerOllama} codex={providerCodex} />
+      <ConnectionsPanel connections={connections ?? null} loading={connectionsLoading} error={connectionsError}
+        onCreate={connectionActions?.create} onUpdate={connectionActions?.update} onRemove={connectionActions?.remove}
+        onTest={connectionActions?.test} onStoreKey={connectionActions?.storeKey} onClearKey={connectionActions?.clearKey} />
     ),
     projects: <>
       {!isProject && row('projectsRoot', 'Projects root', 'Where the folder picker opens.', <TextInput mono width={260} value={get('projectsRoot')} onChange={(v) => set('projectsRoot', v)} />)}
       {row('missionDir', 'Mission folder', 'Relative to the project. Holds MISSION.md and run history.', <TextInput mono width={160} value={get('missionDir')} onChange={(v) => set('missionDir', v)} />)}
       {row('allowWorktreeParent', 'Worktree parent', 'A mission in a git worktree may use the repository it was made from without asking. Sibling worktrees stay closed.',
         <Switch checked={get('allowWorktreeParent') !== false} onChange={(v) => set('allowWorktreeParent', v)} />)}
+      {/* Isolation and how many at once are one decision read top to bottom:
+          a shared checkout is one folder, so it is always one mission. Only a
+          repository can be given worktrees, and the control says so rather
+          than letting someone pick a mode the server will refuse. */}
+      {row('isolation', 'Isolation',
+        canWorktree
+          ? 'A worktree project runs each mission in a checkout of its own under Foreman’s home, so the project folder is never moved and more than one mission can run at once. A fresh worktree has no dependencies installed — the crew installs what it needs.'
+          : !isRepo
+            ? 'Only a git repository can run missions in worktrees. This folder is not one, so its missions share the checkout, one at a time.'
+            : 'Only the root of a git repository can run missions in worktrees. This folder is inside one, and a worktree would give the mission the whole repository instead of this folder — so its missions share the checkout, one at a time.',
+        <Locked locked={!canWorktree} reason={worktreeLock}>
+          <Tabs size="sm" tabs={ISOLATION} value={canWorktree ? isolation : 'shared'} onChange={(v) => set('isolation', v)} />
+        </Locked>)}
+      {row('maxConcurrentMissions', 'Missions at once',
+        worktreeIsolation
+          ? `How many missions may run here at the same time, each in a worktree of its own. At most ${MAX_CONCURRENT}.`
+          : 'A shared checkout runs one mission at a time — two directors editing one folder is not something Foreman will arrange. Give each mission a worktree above to raise it.',
+        <Locked locked={!worktreeIsolation} reason="a shared checkout runs one mission at a time">
+          <TextInput type="number" min={1} max={MAX_CONCURRENT} step={1} width={80}
+            value={worktreeIsolation ? (get('maxConcurrentMissions') ?? DEFAULT_SETTINGS.maxConcurrentMissions) : 1}
+            onChange={(v) => set('maxConcurrentMissions', Math.min(MAX_CONCURRENT, Math.max(1, Number(v) || 1)))} />
+        </Locked>)}
       {row('gitBranchPerMission', 'Each mission on its own branch', 'In a git repository: Foreman creates foreman/<mission> from what is checked out, commits the work on it at the end, and never merges or pushes. Off: missions edit the current branch.', <Switch checked={get('gitBranchPerMission') !== false} onChange={(v) => set('gitBranchPerMission', v)} />)}
       {!isProject && row('showHidden', 'Show hidden folders in picker', null, <Switch checked={get('showHidden')} onChange={(v) => set('showHidden', v)} />)}
       {isProject && (
@@ -250,7 +339,7 @@ export function SettingsModal({ global, project, projectName, models, modelsLoad
       </div>
       <div style={{ flex: 1, minHeight: 0, display: 'grid', gridTemplateColumns: '11.25rem 1fr' }}>
         <nav style={{ background: 'var(--bg-inset)', borderRight: '1px solid var(--line)', padding: 'var(--sp-2)', display: 'flex', flexDirection: 'column', gap: 2 }}>
-          {SETTINGS_SECTIONS.map((s) => <NavItem key={s.id} s={s} selected={s.id === section} dot={isProject && (sectionHasOverride(s.id, p) || (s.id === 'provider' && !!prov))} onClick={() => setSection(s.id)} />)}
+          {SETTINGS_SECTIONS.map((s) => <NavItem key={s.id} s={s} selected={s.id === section} dot={isProject && (sectionHasOverride(s.id, p) || (s.id === 'provider' && !!conn))} onClick={() => setSection(s.id)} />)}
         </nav>
         <div style={{ minHeight: 0, overflowY: 'auto', padding: 'var(--sp-3) var(--sp-5)' }}>
           <div style={{ display: 'flex', alignItems: 'baseline', gap: 'var(--sp-2)', marginBottom: 'var(--sp-2)' }}>
@@ -261,10 +350,16 @@ export function SettingsModal({ global, project, projectName, models, modelsLoad
         </div>
       </div>
       <ModalFooter>
-        <span style={{ fontSize: 'var(--fs-xs)', color: dirty ? 'var(--status-warning)' : 'var(--ink-2)' }}>{dirty ? 'Unsaved changes' : 'Nothing to save'}</span>
+        {/* The server's own sentence when it refused the save, in the place
+            that otherwise says whether there is anything to save — the edits
+            are still on screen and still unsaved, which is the truth. */}
+        <span style={{
+          fontSize: 'var(--fs-xs)', minWidth: 0,
+          color: saveError ? 'var(--status-critical)' : dirty ? 'var(--status-warning)' : 'var(--ink-2)',
+        }}>{saveError ? `Not saved — ${saveError}` : dirty ? 'Unsaved changes' : 'Nothing to save'}</span>
         <span style={{ marginLeft: 'auto', display: 'flex', gap: 'var(--sp-2)' }}>
           <Button onClick={onClose}>Cancel</Button>
-          <Button variant="primary" disabled={!dirty} onClick={() => onSave?.({ global: g, project: p, provider: providerDirty ? prov : undefined })}>Save</Button>
+          <Button variant="primary" disabled={!dirty} onClick={() => onSave?.({ global: g, project: p, connectionId: connDirty && conn !== LEGACY ? conn || null : undefined })}>Save</Button>
         </span>
       </ModalFooter>
     </Modal>
@@ -272,12 +367,59 @@ export function SettingsModal({ global, project, projectName, models, modelsLoad
 }
 
 const SECTION_KEYS = {
-  models: ['directorModel', 'workerModel', 'plannerModel', 'fleetPlannerModel', 'directorProviderId', 'workerProviderId'], budget: ['budgetCap', 'budgetWarnAt', 'budgetHardStop', 'scheduledMonthlyCapUsd'],
+  models: ['directorModel', 'workerModel', 'plannerModel', 'fleetPlannerModel', 'directorProviderId', 'workerProviderId', 'plannerProviderId', 'fleetPlannerProviderId',
+    'directorConnectionId', 'workerConnectionId', 'plannerConnectionId', 'fleetPlannerConnectionId'], budget: ['budgetCap', 'budgetWarnAt', 'budgetHardStop', 'scheduledMonthlyCapUsd'],
   crew: ['crewPresets'],
   approvals: ['autoAllowReadOnly', 'alwaysSurvivesResume', 'toolPolicy'], appearance: ['theme', 'density', 'showTimestamps'],
-  notifications: ['notifyNeedsYou', 'notifyDone', 'notifyBudget', 'sound'], projects: ['missionDir', 'gitBranchPerMission'],
+  notifications: ['notifyNeedsYou', 'notifyDone', 'notifyBudget', 'sound'],
+  projects: ['missionDir', 'gitBranchPerMission', 'isolation', 'maxConcurrentMissions'],
 };
 function sectionHasOverride(id, p) { return (SECTION_KEYS[id] || []).some((k) => k in p); }
+
+/** A project on a provider blob from before connections: shown, never converted. */
+const LEGACY = '__legacy__';
+const LEGACY_KIND = { 'claude-code': 'Claude Code', 'anthropic-api': 'Anthropic API', codex: 'Codex', 'openai-compatible': 'custom endpoint' };
+
+/**
+ * The model roles, each a connection + a model. `anthropicFallback` keeps the
+ * planners' old rule for the Default case: a picked model with no provider is
+ * Anthropic's, written as such.
+ */
+const ROLES = [
+  { role: 'director', label: 'Director', hint: 'Plans, delegates, verifies. Opus by default; Fable for long-horizon work.' },
+  { role: 'worker', label: 'Workers', hint: 'Implement scoped tasks. Cheaper models cut cost sharply.' },
+  { role: 'planner', label: 'Planner', hint: 'Talks the next mission through with you and reads the project. Conversation, not deep reasoning; Sonnet by default.', anthropicFallback: true },
+  { role: 'fleetPlanner', label: 'Fleet planner', hint: 'The front desk on your phone: knows every project, opens planning, proposes, steers. Fast tool calls matter more than depth; follows the planner when unset.', anthropicFallback: true, globalOnly: true },
+];
+
+const linkStyle = {
+  background: 'none', border: 0, padding: 0, font: 'inherit', fontSize: 'var(--fs-xs)', color: 'var(--ink-2)',
+  cursor: 'pointer', textDecoration: 'underline', textUnderlineOffset: 2,
+};
+
+/**
+ * Model lists for the connections rows on screen point at, one fetch per
+ * connection for the life of the modal. `load` answers `{models, note}`.
+ */
+function useConnectionModels(load, ids) {
+  const [cache, setCache] = useState({});
+  const asked = useRef(new Set());
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const key = [...new Set(ids)].sort().join('|');
+  useEffect(() => {
+    if (!loadRef.current) return;
+    for (const id of key ? key.split('|') : []) {
+      if (asked.current.has(id)) continue;
+      asked.current.add(id);
+      setCache((c) => ({ ...c, [id]: { models: null, loading: true } }));
+      Promise.resolve(loadRef.current(id))
+        .then((r) => setCache((c) => ({ ...c, [id]: { models: r?.models ?? [], note: r?.note, loading: false } })))
+        .catch(() => setCache((c) => ({ ...c, [id]: { models: [], note: 'Could not load this connection’s models.', loading: false } })));
+    }
+  }, [key]);
+  return cache;
+}
 
 const KINDS = [{ value: 'reviewer', label: 'Reviewer' }, { value: 'specialist', label: 'Specialist' }];
 const PRESET_TOOLS = [{ value: 'read-only', label: 'Read-only' }, { value: 'default', label: 'Default' }];
@@ -299,10 +441,16 @@ function presetId(name, taken) {
  * `onChange` gets the whole array back on every keystroke, because that is what
  * the settings key is — an override replaces the list, it never merges into it.
  */
-function CrewPresets({ value, onChange, models, modelsLoading, modelsNote }) {
+function CrewPresets({ value, onChange, models, modelsLoading, modelsNote, connections, connModels }) {
   const [open, setOpen] = useState(null);
+  // Why a preset's model was just cleared, by preset id — on the control.
+  const [resetNote, setResetNote] = useState({});
   const patch = (i, k, v) => onChange(value.map((c, j) => (j === i ? { ...c, [k]: v } : c)));
-  const modelLabel = (id) => (models || []).find((m) => m.id === id)?.label || id || 'Default';
+  const modelLabel = (c) => {
+    const list = c.connectionId ? connModels?.[c.connectionId]?.models : models;
+    return (list || []).find((m) => m.id === c.model)?.label || c.model || 'Default';
+  };
+  const connName = (id) => (connections ?? []).find((x) => x.id === id)?.name ?? id;
   const add = () => {
     const id = presetId('preset', value.map((c) => c.id));
     onChange([...value, { id, name: 'New preset', kind: 'reviewer', model: 'opus', toolPolicy: 'read-only', requiredForDone: false, brief: '' }]);
@@ -336,7 +484,9 @@ function CrewPresets({ value, onChange, models, modelsLoading, modelsNote }) {
                 <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={14} color="var(--ink-2)" />
                 <span style={{ fontWeight: 'var(--fw-medium)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.name}</span>
                 <Tag>{c.kind}</Tag>
-                <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-xs)', color: 'var(--ink-2)' }}>{modelLabel(c.model)}</span>
+                <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-xs)', color: 'var(--ink-2)' }}>
+                  {c.connectionId ? `${connName(c.connectionId)} · ` : ''}{modelLabel(c)}
+                </span>
                 {c.kind === 'reviewer' && c.requiredForDone && <Tag brand>required</Tag>}
               </button>
               <IconButton icon="close" size="sm" label={`Remove ${c.name}`} onClick={() => onChange(value.filter((_, j) => j !== i))} />
@@ -357,9 +507,30 @@ function CrewPresets({ value, onChange, models, modelsLoading, modelsNote }) {
                         ? { ...x, kind: v, requiredForDone: v === 'reviewer' ? x.requiredForDone : false }
                         : x)))} />
                   </Field>
+                  <Field label="Connection" layout="stacked" hint={resetNote[c.id] ?? undefined}>
+                    {/* `providerId` is written beside `connectionId` because it
+                        is what a run reads off a frozen preset; the server
+                        prefers connectionId when both are present. */}
+                    <ConnectionSelect value={c.connectionId || ''} connections={connections}
+                      defaultNote="The project’s default connection"
+                      onChange={(id) => {
+                        onChange(value.map((x, j) => (j === i ? { ...x, connectionId: id || undefined, providerId: id || undefined, model: '' } : x)));
+                        setResetNote((n) => ({ ...n, [c.id]: c.model ? 'Model reset to Default.' : null }));
+                      }} />
+                  </Field>
                   <Field label="Model" layout="stacked">
-                    <ModelSelect allowDefault={false} models={models} loading={modelsLoading} note={modelsNote}
-                      value={c.model || ''} onChange={(v, m) => onChange(value.map((x, j) => (j === i ? { ...x, model: v, providerId: m?.providerId } : x)))} />
+                    {c.connectionId ? (
+                      <ModelSelect allowDefault={true} inheritNote="the connection’s own default model"
+                        models={connModels?.[c.connectionId]?.models ?? []} loading={!connModels?.[c.connectionId] || connModels[c.connectionId].loading}
+                        note={connModels?.[c.connectionId]?.note}
+                        value={c.model || ''} onChange={(v, m) => {
+                          onChange(value.map((x, j) => (j === i ? { ...x, model: v, providerId: m?.providerId ?? x.connectionId } : x)));
+                          setResetNote((n) => ({ ...n, [c.id]: null }));
+                        }} />
+                    ) : (
+                      <ModelSelect allowDefault={true} inheritNote="Uses the project provider; global roles use Claude Code" models={models} loading={modelsLoading} note={modelsNote}
+                        value={c.model || ''} onChange={(v, m) => onChange(value.map((x, j) => (j === i ? { ...x, model: v, providerId: m?.providerId } : x)))} />
+                    )}
                   </Field>
                 </div>
                 {/* No grabber: it is the one native-styled control in a modal
@@ -428,6 +599,24 @@ function Row({ label, hint, children, overridden, inherits, onReset, stacked, da
     </div>
   );
 }
+
+/**
+ * A control that cannot be used here, shown rather than hidden: the choice
+ * exists, and what is missing is the folder or the mode that would earn it.
+ * The reason is on the control itself as well as in the row's hint, because a
+ * greyed thing with the explanation two lines away is a thing people click.
+ */
+function Locked({ locked, reason, children }) {
+  if (!locked) return children;
+  return (
+    <span aria-disabled title={reason} style={{ pointerEvents: 'none', opacity: 0.5, display: 'inline-flex' }}>
+      {children}
+    </span>
+  );
+}
+
+/** Two paths compare equal when only a trailing separator differs. */
+function trimSlash(p) { return String(p).replace(/[\\/]+$/, ''); }
 
 function Tag({ children, brand }) {
   return <span style={{ fontSize: 'var(--fs-xs)', letterSpacing: '0.06em', textTransform: 'uppercase', padding: '1px 6px', borderRadius: 'var(--r-pill)', background: brand ? 'var(--brand-wash-strong)' : 'var(--bg-inset)', color: brand ? 'var(--brand)' : 'var(--ink-2)', border: `1px solid ${brand ? 'transparent' : 'var(--line)'}` }}>{children}</span>;

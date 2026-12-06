@@ -8,6 +8,7 @@
 //    The same applyWire() path renders replay and live identically.
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { onConnection, onSse, type Envelope } from './sse';
+import type { ModelInfo } from './ds/forms/ModelSelect';
 
 export type Status = 'idle' | 'running' | 'done' | 'error' | 'interrupted';
 
@@ -58,6 +59,14 @@ export type Entry = {
 };
 
 /**
+ * One preset chosen for one mission: which it is, and whether its PASS holds
+ * this run. `required` absent means the preset's own `requiredForDone` — the
+ * composer sends an answer, older stored selections and older clients send
+ * only ids, and both shapes are read wherever a choice is loaded.
+ */
+export type CrewChoice = { id: string; required?: boolean };
+
+/**
  * A crew preset frozen onto a run at dispatch. Standing configuration — the
  * mission opts in, Settings edits it, no run surface may change it.
  */
@@ -102,7 +111,11 @@ export type Approval = {
 
 /** `options` when the director offered choices — rendered as buttons; typing still works. */
 export type Question = { id: string; question: string; options?: string[]; since?: number };
-export type AgentInfo = { id: string; status: Status; task?: string };
+export type AgentInfo = {
+  id: string; status: Status; task?: string;
+  /** When this worker is a crew preset: its name and the model it runs on. */
+  crewName?: string; crewModel?: string;
+};
 
 /** '' inherits; otherwise an id from GET /models or a full claude-* id. */
 export type ModelChoice = string;
@@ -126,7 +139,44 @@ export type ProviderRef =
   | { kind: 'claude-code'; configDir?: string; executable?: string; ownLogin?: boolean }
   | { kind: 'anthropic-api'; id?: string; apiKeyEnv: string; model?: string }
   | { kind: 'codex'; id?: string; codexHome?: string; upstreamUrl?: string; model?: string }
-  | { kind: 'openai-compatible'; id?: string; baseUrl: string; apiKeyEnv?: string; label?: string; model?: string };
+  | { kind: 'openai-compatible'; id?: string; baseUrl: string; apiKeyEnv?: string; label?: string; model?: string; needsKey?: boolean };
+
+/**
+ * Whether a connection can run a mission right now, as the server last saw it.
+ * Mirrors `ConnectionHealth` in src/types.ts.
+ */
+export type ConnectionHealth = {
+  state: 'ok' | 'stale-login' | 'unreachable' | 'no-key' | 'broken-gateway';
+  /** One line, safe to show. */
+  detail: string;
+  models?: number;
+  checkedAt: number;
+};
+
+/**
+ * One row of `GET /connections`: a named, stored ProviderRef (docs/connections.md
+ * §2), its last known health (`null` until the background probe has answered),
+ * and — where it takes a stored key — whether one is on file, with its last
+ * four characters. Never the key.
+ */
+export type ConnectionRow = {
+  id: string;
+  name: string;
+  ref: ProviderRef;
+  revision: number;
+  family: 'device' | 'added';
+  createdAt?: number;
+  health: ConnectionHealth | null;
+  keyHint: { hasKey: boolean; last4?: string } | null;
+};
+
+/** A project's default connection on the fleet payload. */
+export type ProjectConnection =
+  | { id: string; name: string; kind: ProviderRef['kind']; health: ConnectionHealth | null; missing?: undefined }
+  | { id: string; missing: true; health: null; name?: undefined; kind?: undefined };
+
+/** `GET /models?connectionId=…` — one connection's models. */
+export type ConnectionModels = { models: unknown[] | null; note?: string };
 
 /** Where this project's agents run, for the "via …" line and the billing source. */
 export function providerHome(p?: ProviderRef): string | undefined {
@@ -167,6 +217,19 @@ export type RunSummary = {
   /** The schedule that started this run, when one did; the header names it. */
   scheduleId?: string;
   startedBy?: 'human' | 'phone' | 'schedule' | 'mcp';
+  /**
+   * The git worktree this mission ran in, when the project is set to isolate
+   * missions: `path` is the checkout Foreman made under its own home, `repo`
+   * the project folder it was made from, `base` the commit it started at. A
+   * shared-checkout run has none, and that is how the UI tells them apart.
+   */
+  worktree?: {
+    path: string; repo: string; base: string;
+    /** When Foreman removed it, if it has — the UI stops offering to remove it. */
+    removedAt?: number;
+    /** Who removed it: Foreman tidying an empty mission, or the human, asked. */
+    removedBy?: 'foreman' | 'human';
+  };
   /** The crew presets this mission opted into, frozen at dispatch. */
   crew?: CrewPreset[];
   /** Verdicts in the order they landed; read through {@link reviewedBy}. */
@@ -253,12 +316,45 @@ export type ScheduleInput = {
 export type ProjectSummary = {
   id: string; name: string; folder: string; createdAt: number;
   provider?: ProviderRef;
+  /** The project's default connection, by id (docs/connections.md §3). Wins over `provider` when set. */
+  connectionId?: string;
+  /**
+   * That connection as the fleet poll saw it: name, kind and cached health, or
+   * `missing` when the id names nothing in the list. Absent when `connectionId`
+   * is — a project on the server default or a legacy blob.
+   */
+  connection?: ProjectConnection;
   /** What this project will actually bill; can differ from the server's mode. */
   billingMode?: AuthMode;
-  /** What git says about the folder: branch, dirty, remote. `repo: false` for a plain folder. */
-  git?: { repo: boolean; branch?: string; dirty?: boolean; head?: string | null; remote?: string };
+  /**
+   * What git says about the folder: branch, dirty, remote. `repo: false` for a
+   * plain folder. `root` is the work tree's top level — a folder can be inside
+   * a repository without being its root, and only the root can run missions in
+   * worktrees.
+   */
+  git?: { repo: boolean; branch?: string; dirty?: boolean; head?: string | null; remote?: string; root?: string };
   defaultBudgetUsd: number;
   activeRun: RunSummary | null;
+  /**
+   * Every live run here, newest first. A project isolating its missions in
+   * worktrees can have several at once, and `activeRun` — kept as
+   * `activeRuns[0] ?? null` so an older client still reads — cannot say so.
+   * Optional because a server mid-upgrade does not send it yet; read it as
+   * `p.activeRuns ?? (p.activeRun ? [p.activeRun] : [])` everywhere.
+   */
+  activeRuns?: RunSummary[];
+  /**
+   * How this project keeps its missions apart: `worktree` gives each one a git
+   * checkout of its own, `shared` runs them in the project folder. Optional
+   * because a server mid-upgrade does not send it; absent reads as shared.
+   */
+  isolation?: 'shared' | 'worktree';
+  /**
+   * How many missions may run here at once — 1 for a project that shares its
+   * checkout, since two agents editing one folder is not a thing to offer.
+   * Absent means 1, which is what every project did before isolation existed.
+   */
+  missionLimit?: number;
   lastRun: {
     id?: string;
     mission: string; title?: string; status: Status; createdAt?: number; costUsd?: number;
@@ -628,7 +724,14 @@ function applyWire(s: RunView, e: WireEvent): RunView {
       return {
         ...s,
         entries: [...s.entries, {
-          id: ++seq, ts, agent: 'system', kind: (e.event === 'git_committed' && d.error) || e.event === 'git_note' ? 'error' : 'system',
+          // `git_note` used to mean only "git would not do what was asked", so
+          // every one of them was painted as an error. Since worktrees it also
+          // carries plain reports — a worktree removed, a worktree kept for a
+          // resume — and those read as four failures at the end of a mission
+          // that had none. The emitter says which it is; only a note that
+          // actually failed is an error.
+          id: ++seq, ts, agent: 'system',
+          kind: ((e.event === 'git_committed' || e.event === 'git_note') && d.error) ? 'error' : 'system',
           title: e.event === 'git_branch' ? `branch · ${String(d.branch ?? '')}` : e.event === 'git_committed' ? 'branch closed' : e.event === 'run_note' ? 'note' : 'git',
           body: String(d.text ?? ''),
         }],
@@ -649,7 +752,12 @@ function applyWire(s: RunView, e: WireEvent): RunView {
       const prev = s.agents.find((x) => x.id === d.id);
       return {
         ...s,
-        agents: [...rest, { id: d.id, status: 'running', task: d.task ?? prev?.task }],
+        agents: [...rest, {
+          id: d.id, status: 'running', task: d.task ?? prev?.task,
+          // A reviewer is a worker with a name: kept on the agent so the crew
+          // strip and the transcript can say which one it is.
+          crewName: d.crewName ?? prev?.crewName, crewModel: d.model ?? prev?.crewModel,
+        }],
         entries: [...s.entries, {
           id: ++seq, ts, agent: d.id, kind: 'system',
           title: d.resumed ? 'resumed' : 'spawned', body: d.task ?? '',
@@ -880,7 +988,7 @@ function activityLine(event: string, d: any): string | null {
     }
     return null;
   }
-  if (event === 'worker_started') return `${d.id} ${d.resumed ? 'resumed' : 'spawned'}`;
+  if (event === 'worker_started') return `${d.crewName ? `${d.crewName} (${d.id})` : d.id} ${d.resumed ? 'resumed' : 'spawned'}`;
   if (event === 'worker_finished') return `${d.id} ${d.status}`;
   if (event === 'worker_progress') return `${d.id}: ${d.blocked ? `BLOCKED — ${d.blocked}` : d.status}`;
   if (event === 'steer') return `you → ${d.to}: ${d.text}`;
@@ -1034,7 +1142,7 @@ export type MissionProposal = {
   /** The planner's one line on why those two, shown beside the pickers. */
   modelRationale?: string;
   /** Crew preset ids the planner suggests; the card's toggles start there. */
-  crew?: string[];
+  crew?: (string | CrewChoice)[];
   createdAt: number;
 };
 
@@ -1049,7 +1157,14 @@ export type ChatQuestion = {
 export type ChatAsk = { id: string; questions: ChatQuestion[]; askedAt?: number };
 
 /** Who is answering in this conversation — the thing the chat never showed. */
-export type ChatWho = { model: string; provider: string; costBasis: CostBasis };
+/**
+ * The connection the planner answers on, as the server resolved it, with its
+ * cached health. Absent when the planner runs on a legacy provider blob or the
+ * server default — those footers read exactly as they always did.
+ */
+export type ChatConnection = { id: string; name: string; health: ConnectionHealth | null };
+
+export type ChatWho = { model: string; provider: string; costBasis: CostBasis; connection?: ChatConnection };
 
 export type ChatView = {
   entries: Entry[];
@@ -1067,10 +1182,16 @@ export type ChatView = {
   question: ChatAsk | null;
   /** Model and provider serving the planner, shown in the bar's footer. */
   who: ChatWho | null;
+  /**
+   * Why the planner cannot be routed at all — the server's refusal sentence
+   * (a planner pointed at a connection that is gone), said before anything is
+   * typed. Cleared by the next turn that resolves.
+   */
+  refused: string | null;
 };
 
 const emptyChat: ChatView = {
-  entries: [], costUsd: 0, proposal: null, thinking: false, question: null, who: null,
+  entries: [], costUsd: 0, proposal: null, thinking: false, question: null, who: null, refused: null,
 };
 
 /** "Stack → plain HTML · Imagery → stock photos": what the human chose, for the transcript. */
@@ -1121,8 +1242,12 @@ function applyChatWire(s: ChatView, e: WireEvent): ChatView {
         // Said on every turn so a change of Settings mid-conversation shows
         // up on the next reply, not after a reload.
         who: typeof d.model === 'string' && typeof d.provider === 'string'
-          ? { model: d.model, provider: d.provider, costBasis: basisOf(d) }
+          ? {
+            model: d.model, provider: d.provider, costBasis: basisOf(d),
+            ...(d.connection && typeof d.connection.id === 'string' ? { connection: d.connection as ChatConnection } : {}),
+          }
           : s.who,
+        refused: typeof d.model === 'string' ? null : s.refused,
       };
     case 'chat_question':
       // The planner is parked on this until answered. Nothing is appended to
@@ -1233,6 +1358,12 @@ export function useChat(projectId: string | null): ChatView & {
   dismissProposal: () => void;
 } {
   const [state, dispatch] = useReducer(chatReducer, emptyChat);
+  const [settingsRevision, setSettingsRevision] = useState(0);
+  useEffect(() => {
+    const refresh = () => setSettingsRevision(n => n + 1);
+    window.addEventListener('foreman-settings-saved', refresh);
+    return () => window.removeEventListener('foreman-settings-saved', refresh);
+  }, []);
   const buffer = useRef<WireEvent[] | null>(null);
 
   const load = useCallback(async (id: string) => {
@@ -1240,7 +1371,7 @@ export function useChat(projectId: string | null): ChatView & {
     if (!r?.ok) return null;
     return await r.json() as {
       events: WireEvent[]; costUsd: number; proposal: MissionProposal | null; thinking: boolean;
-      question: ChatAsk | null; who: ChatWho | null;
+      question: ChatAsk | null; who: ChatWho | null; refused?: string;
     };
   }, []);
 
@@ -1271,7 +1402,10 @@ export function useChat(projectId: string | null): ChatView & {
         // gets a picker.
         // Likewise whether a reply is in flight: the log can end mid-turn (a
         // restart), and only the server knows if anything is still running.
-        view = { ...view, question: data.question ?? null, who: data.who ?? view.who, thinking: data.thinking };
+        view = {
+          ...view, question: data.question ?? null, who: data.who ?? view.who, thinking: data.thinking,
+          refused: data.refused ?? null,
+        };
         dispatch({ t: 'load', view });
       }
       // Live frames that arrived during the fetch are applied after it, so a
@@ -1281,7 +1415,7 @@ export function useChat(projectId: string | null): ChatView & {
     })();
 
     return () => { cancelled = true; unsub(); };
-  }, [projectId, load]);
+  }, [projectId, load, settingsRevision]);
 
   const send = useCallback(async (text: string): Promise<string | null> => {
     if (!projectId) return 'no project';
@@ -1392,6 +1526,265 @@ export function useNotify(): {
   };
 }
 
+/** What a connection action answers: the server's sentence when it refused. */
+export type ConnectionResult<T = unknown> = { ok: true; value: T } | { ok: false; error: string };
+
+/**
+ * The connections list and every action on it, for Settings. Fetched when
+ * `open` turns true — a `codex login` in another terminal or an Ollama that
+ * just started should show up the next time Settings opens, not after a reload.
+ *
+ * Health is read from the server's cache; a row it has not checked yet comes
+ * back `null` and the server probes it in the background, so the list is
+ * re-read a few times while any row is still unchecked.
+ */
+export function useConnections(open: boolean): {
+  connections: ConnectionRow[] | null;
+  loading: boolean;
+  error: string;
+  refresh: () => Promise<void>;
+  create: (name: string, ref: ProviderRef) => Promise<ConnectionResult<ConnectionRow>>;
+  update: (id: string, patch: { name?: string; ref?: ProviderRef }) => Promise<ConnectionResult<ConnectionRow>>;
+  remove: (id: string) => Promise<ConnectionResult<null>>;
+  test: (id: string) => Promise<ConnectionResult<ConnectionHealth>>;
+  storeKey: (id: string, key: string) => Promise<ConnectionResult<null>>;
+  clearKey: (id: string) => Promise<ConnectionResult<null>>;
+  modelsFor: (id: string) => Promise<ConnectionModels>;
+} {
+  const [connections, setConnections] = useState<ConnectionRow[] | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const recheck = useRef(0);
+
+  const refresh = useCallback(async () => {
+    setLoading(true);
+    try {
+      const r = await api.connections();
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error ?? `HTTP ${r.status}`);
+      const d = await r.json() as { connections: ConnectionRow[] };
+      setConnections(d.connections);
+      setError('');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    recheck.current = 0;
+    void refresh();
+  }, [open, refresh]);
+
+  // Unchecked rows are being probed now; read again shortly, a bounded number
+  // of times, so the badges fill in without anyone pressing Test.
+  useEffect(() => {
+    if (!open || !connections?.some((c) => !c.health) || recheck.current >= 4) return;
+    const t = setTimeout(() => { recheck.current += 1; void refresh(); }, 2500);
+    return () => clearTimeout(t);
+  }, [open, connections, refresh]);
+
+  const call = useCallback(async <T,>(req: () => Promise<Response>, pick: (d: any) => T): Promise<ConnectionResult<T>> => {
+    try {
+      const r = await req();
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) return { ok: false, error: d.error ?? `HTTP ${r.status}` };
+      return { ok: true, value: pick(d) };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    } finally {
+      void refresh();
+    }
+  }, [refresh]);
+
+  return {
+    connections, loading, error, refresh,
+    create: (name, ref) => call(() => api.createConnection(name, ref), (d) => d.connection as ConnectionRow),
+    update: (id, patch) => call(() => api.updateConnection(id, patch), (d) => d.connection as ConnectionRow),
+    remove: (id) => call(() => api.removeConnection(id), () => null),
+    test: (id) => call(() => api.testConnection(id), (d) => d.health as ConnectionHealth),
+    storeKey: (id, key) => call(() => api.setConnectionKey(id, key), () => null),
+    clearKey: (id) => call(() => api.clearConnectionKey(id), () => null),
+    modelsFor: async (id) => {
+      const r = await api.connectionModels(id).catch(() => null);
+      const d = r ? await r.json().catch(() => null) : null;
+      if (!r?.ok || !d) return { models: null, note: d?.error ?? 'Could not load this connection’s models.' };
+      return { models: d.models ?? [], note: d.note };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Connections, read-only — for the surfaces where a choice is made
+// ---------------------------------------------------------------------------
+
+/**
+ * Kept between mounts, briefly: opening the composer twice in a minute should
+ * not ask twice. A Settings save drops it, since that is where connections
+ * and role choices change.
+ */
+const CONNECTION_LIST_TTL_MS = 30_000;
+let connectionListCache: { at: number; rows: ConnectionRow[] } | null = null;
+const CONNECTION_MODELS_TTL_MS = 60_000;
+const connectionModelsCache = new Map<string, { at: number; revision: number; models: ModelInfo[] }>();
+if (typeof window !== 'undefined') {
+  window.addEventListener('foreman-settings-saved', () => {
+    connectionListCache = null;
+    connectionModelsCache.clear();
+  });
+}
+
+/**
+ * The connections list with each row's cached health, for the composer and
+ * anything else that names a connection without editing it. Read once per
+ * mount (or from a short cache) — no polling. Rows the server has not checked
+ * yet are re-read a bounded few times, so their dots fill in by themselves.
+ */
+export function useConnectionList(enabled = true): ConnectionRow[] | null {
+  const [rows, setRows] = useState<ConnectionRow[] | null>(() => connectionListCache?.rows ?? null);
+  const [rev, setRev] = useState(0);
+  const recheck = useRef(0);
+  useEffect(() => {
+    const on = () => { recheck.current = 0; setRev((n) => n + 1); };
+    window.addEventListener('foreman-settings-saved', on);
+    return () => window.removeEventListener('foreman-settings-saved', on);
+  }, []);
+  useEffect(() => {
+    if (!enabled) return undefined;
+    const cached = connectionListCache;
+    if (cached && Date.now() - cached.at < CONNECTION_LIST_TTL_MS && recheck.current === 0) {
+      setRows(cached.rows);
+      return undefined;
+    }
+    let live = true;
+    void api.connections()
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { connections?: ConnectionRow[] } | null) => {
+        if (!live || !d?.connections) return;
+        connectionListCache = { at: Date.now(), rows: d.connections };
+        setRows(d.connections);
+      })
+      .catch(() => {});
+    return () => { live = false; };
+  }, [enabled, rev]);
+  useEffect(() => {
+    if (!enabled || !rows?.some((c) => !c.health) || recheck.current >= 3) return undefined;
+    const t = setTimeout(() => { recheck.current += 1; setRev((n) => n + 1); }, 2500);
+    return () => clearTimeout(t);
+  }, [enabled, rows]);
+  return rows;
+}
+
+/**
+ * Every connection's models, concatenated in the list's order — each row's
+ * `providerId` is the connection id and its `providerLabel` the connection's
+ * name, which is what `GET /models?connectionId=…` already answers. `null`
+ * until every list has answered, so a picker never shows half a list and then
+ * reshuffles under the cursor. Cached per connection and revision.
+ */
+export function useConnectionModels(rows: ConnectionRow[] | null): ModelInfo[] | null {
+  const key = rows?.map((c) => `${c.id}@${c.revision}`).join('|') ?? '';
+  const [models, setModels] = useState<ModelInfo[] | null>(null);
+  useEffect(() => {
+    if (!rows) { setModels(null); return undefined; }
+    let live = true;
+    const now = Date.now();
+    void Promise.all(rows.map(async (c) => {
+      const hit = connectionModelsCache.get(c.id);
+      if (hit && hit.revision === c.revision && now - hit.at < CONNECTION_MODELS_TTL_MS) return hit.models;
+      const r = await api.connectionModels(c.id).catch(() => null);
+      const d = r?.ok ? await r.json().catch(() => null) : null;
+      const list = (Array.isArray(d?.models) ? d.models : []) as ModelInfo[];
+      // The server already labels each row with the connection; said again
+      // here so a row from an older server cannot slip through unlabelled.
+      const named = list.map((m) => ({ ...m, providerId: c.id, providerLabel: c.name }));
+      if (d) connectionModelsCache.set(c.id, { at: Date.now(), revision: c.revision, models: named });
+      return named;
+    })).then((lists) => { if (live) setModels(lists.flat()); });
+    return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+  return models;
+}
+
+/**
+ * The connection an id names, tolerating ids written before connections
+ * existed — the client's copy of `findConnection` in src/connections.ts:
+ * `ollama-local` is the Ollama device row, and a legacy provider id
+ * (`codex-local`, a `pr-…`) is the row whose ref still carries it.
+ */
+export function findConnectionRow(id: string | undefined, rows: ConnectionRow[] | null): ConnectionRow | undefined {
+  if (!id || !rows) return undefined;
+  const wanted = id === 'ollama-local' ? 'ollama:local' : id;
+  return rows.find((c) => c.id === wanted)
+    ?? rows.find((c) => 'id' in c.ref && c.ref.id === id);
+}
+
+/** Who a role runs on, as far as the client can name it. */
+export type RoleConnection =
+  /** A connection in the list. */
+  | { kind: 'connection'; row: ConnectionRow }
+  /** An id that names nothing in the list — dispatch will refuse it. */
+  | { kind: 'missing'; id: string }
+  /** Not a connection: a legacy provider blob or the server default. */
+  | { kind: 'own' };
+
+const nonEmpty = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+
+/**
+ * The connection a mission role would run on, in the server's order
+ * (startRun + settleRoles/chooseConnection in src/connections.ts):
+ *
+ *  1. the provider id the composer picked with the model, else
+ *  2. the role's Settings choice — the project overlay when it names the
+ *     role's connection or provider, else global (`roleLevel`), the
+ *     `*ConnectionId` key winning over the legacy `*ProviderId` beside it
+ *     (`roleChoiceOf`), else
+ *  3. the project's own provider: its default connection, or — for a project
+ *     on the server default or a legacy blob — `own`.
+ *
+ * A legacy id equal to the project blob's own id is the project's own, as
+ * `chooseConnection` treats it.
+ */
+export function roleConnection(
+  role: 'director' | 'worker',
+  pickedProviderId: string | undefined,
+  settings: { global?: Record<string, unknown>; project?: Record<string, unknown> },
+  project: Pick<ProjectSummary, 'connectionId' | 'provider'>,
+  rows: ConnectionRow[] | null,
+): RoleConnection {
+  const own = (): RoleConnection => {
+    if (!project.connectionId) return { kind: 'own' };
+    const row = findConnectionRow(project.connectionId, rows);
+    return row ? { kind: 'connection', row } : { kind: 'missing', id: project.connectionId };
+  };
+  const resolve = (id: string): RoleConnection => {
+    const row = findConnectionRow(id, rows);
+    return row ? { kind: 'connection', row } : { kind: 'missing', id };
+  };
+  const picked = nonEmpty(pickedProviderId);
+  if (picked) {
+    if (!project.connectionId && project.provider && 'id' in project.provider && project.provider.id === picked) return own();
+    return resolve(picked);
+  }
+  const p = settings.project ?? {};
+  const g = settings.global ?? {};
+  const level = p[`${role}ConnectionId`] != null || p[`${role}ProviderId`] != null ? p : g;
+  const connectionId = nonEmpty(level[`${role}ConnectionId`]);
+  if (connectionId) return resolve(connectionId);
+  const providerId = nonEmpty(level[`${role}ProviderId`]);
+  if (!providerId) return own();
+  const ownRef = project.connectionId ? findConnectionRow(project.connectionId, rows)?.ref : project.provider;
+  if (ownRef && 'id' in ownRef && ownRef.id === providerId) return own();
+  return resolve(providerId);
+}
+
+/** Whether a health verdict is one to warn about. `null` (not checked yet) is not. */
+export function unhealthy(h: ConnectionHealth | null | undefined): boolean {
+  return Boolean(h && h.state !== 'ok');
+}
+
 export type RailTab = 'mission' | 'files' | 'runs';
 
 /** Hash router: '#/' → fleet, '#/p/<projectId>' → project view,
@@ -1470,6 +1863,8 @@ export const api = {
     patch: {
       /** A whole provider, or `null` to clear the pin back to the server default. */
       provider?: ProviderRef | null;
+      /** The project's default connection, or `null` to clear it. */
+      connectionId?: string | null;
       defaultBudgetUsd?: number; name?: string;
     },
   ) =>
@@ -1484,8 +1879,12 @@ export const api = {
     /** Where each role runs, from the picked model. Absent = the project's provider. */
     directorProviderId?: string; workerProviderId?: string;
     browserTools?: boolean;
-    /** Crew preset ids the human toggled on. Absent or empty means no crew. */
-    crew?: string[];
+    /**
+     * The crew the human toggled on, as `{ id, required }` — or bare ids from
+     * a client that predates the per-mission required flag. The server reads
+     * both (frozenCrewFor in src/run-crew.ts).
+     */
+    crew?: (string | CrewChoice)[];
     /** Start even though the checkout has uncommitted changes (see the dirty-checkout refusal). */
     allowDirty?: boolean;
   } = {}) =>
@@ -1535,6 +1934,28 @@ export const api = {
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
       return r.json() as Promise<{ changes: string[] }>;
     }),
+  /** The one list of connections — device rows first, then added ones. */
+  connections: () => fetch('/connections'),
+  createConnection: (name: string, ref: ProviderRef) => post('/connections', { name, ref }),
+  /** Device ids carry a path, so every `:id` segment is encoded. */
+  updateConnection: (id: string, patch: { name?: string; ref?: ProviderRef }) =>
+    fetch(`/connections/${encodeURIComponent(id)}`, {
+      method: 'PATCH', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+  removeConnection: (id: string) => fetch(`/connections/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  /** Probe now; answers `{health}`. */
+  testConnection: (id: string) => post(`/connections/${encodeURIComponent(id)}/test`, {}),
+  /** Write-only, like every key route: answers whether one is stored, never what. */
+  setConnectionKey: (id: string, key: string) =>
+    fetch(`/connections/${encodeURIComponent(id)}/key`, {
+      method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key }),
+    }),
+  clearConnectionKey: (id: string) =>
+    fetch(`/connections/${encodeURIComponent(id)}/key`, { method: 'DELETE' }),
+  /** The models one connection serves, same shape as `GET /models`. */
+  connectionModels: (id: string) => fetch(`/models?connectionId=${encodeURIComponent(id)}`),
   /** Stores a provider's key. There is no read counterpart, by design. */
   setProviderKey: (providerId: string, key: string) =>
     fetch(`/providers/${encodeURIComponent(providerId)}/key`, {
@@ -1543,6 +1964,14 @@ export const api = {
     }),
   clearProviderKey: (providerId: string) =>
     fetch(`/providers/${encodeURIComponent(providerId)}/key`, { method: 'DELETE' }),
+  /**
+   * Removes the worktree a mission ran in. The server refuses (409) while the
+   * run is still going, and refuses a branch holding commits its base does not
+   * have until `force` says the human read the warning — see the run page's
+   * "Remove anyway".
+   */
+  removeWorktree: (runId: string, force = false) =>
+    post(`/runs/${encodeURIComponent(runId)}/worktree/remove`, { force }),
   /** A project's standing instructions, with the month's scheduled spend against its ceiling. */
   schedules: (projectId: string) => fetch(`/projects/${encodeURIComponent(projectId)}/schedules`),
   createSchedule: (projectId: string, input: ScheduleInput) =>

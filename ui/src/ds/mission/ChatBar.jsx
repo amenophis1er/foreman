@@ -2,6 +2,8 @@ import React, { useState, useRef, useEffect } from 'react';
 import { AttachmentChip } from '../forms/AttachmentChip';
 import { Button } from '../core/Button';
 import { Icon } from '../core/Icon';
+import { Banner } from '../status/Banner';
+import { HealthDot, healthSentence } from '../forms/ConnectionSelect';
 
 /**
  * Talking to the planner before a mission exists. Docked under the planning
@@ -13,7 +15,7 @@ const LINE_PX = 22;
 const MIN_ROWS_PX = LINE_PX * 3;
 const MAX_ROWS_PX = LINE_PX * 10;
 
-export function ChatBar({ value, onChange, onSend, onStop, busy, disabled, disabledReason, placeholder, who, onChangeModel, autoFocus, style, hint, busyHint, attach = true }) {
+export function ChatBar({ value, onChange, onSend, onStop, busy, disabled, disabledReason, placeholder, who, refused, onChangeModel, autoFocus, style, hint, busyHint, attach = true }) {
   const [localText, setLocalText] = useState('');
   const [focus, setFocus] = useState(false);
   const [files, setFiles] = useState([]);
@@ -46,7 +48,19 @@ export function ChatBar({ value, onChange, onSend, onStop, busy, disabled, disab
     setFiles([]);
   };
 
+  // The connection the planner would answer on, when it is one. Trouble with
+  // it is said above the input before anything is typed, in the server's own
+  // words — not as a chat_error after the first message.
+  const conn = who?.connection;
+  const trouble = refused || (conn ? healthSentence(conn.name, conn.health) : null);
+
   return (
+    <>
+    {trouble && (
+      <Banner tone={refused ? 'error' : 'caution'} inline style={{ marginBottom: 4 }}>
+        {refused ? trouble : `${trouble}. The planner is likely to fail until that is fixed.`}
+      </Banner>
+    )}
     <div style={{
       flex: '0 0 auto',
       background: dragging ? 'var(--brand-wash)' : 'var(--bg-card)', border: `1px solid ${focus || dragging ? 'var(--brand)' : 'var(--line-strong)'}`,
@@ -90,7 +104,7 @@ export function ChatBar({ value, onChange, onSend, onStop, busy, disabled, disab
             from a local model through a gateway — which decides both the
             quality of the advice and who pays for it. */}
         <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-          title={who ? `${who.model} via ${who.provider}` : undefined}>
+          title={who ? `${who.model} via ${who.provider}${conn ? ` (connection: ${conn.name})` : ''}` : undefined}>
           {who && (
             <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--ink-1)' }}
               role={onChangeModel ? 'button' : undefined}
@@ -98,7 +112,9 @@ export function ChatBar({ value, onChange, onSend, onStop, busy, disabled, disab
               title={onChangeModel ? 'Change the planner model in Settings → Models' : undefined}
               // The one place the planner's model is named is also the way to change it.
               {...(onChangeModel ? { style: { fontFamily: 'var(--font-mono)', color: 'var(--ink-1)', cursor: 'pointer', textDecoration: 'underline dotted', textUnderlineOffset: 3 } } : {})}>
-              {who.model} · {who.provider.split(' · ')[0]}
+              {who.model} · {conn
+                ? <><HealthDot bare health={conn.health} style={{ verticalAlign: 'middle', marginRight: 4 }} />{conn.name}</>
+                : who.provider.split(' · ')[0]}
               {who.costBasis === 'free' ? ' · free' : who.costBasis === 'unpriced' ? ' · unpriced' : ''}
               {' — '}
             </span>
@@ -117,5 +133,6 @@ export function ChatBar({ value, onChange, onSend, onStop, busy, disabled, disab
           : <Button size="sm" icon="send" onClick={send} disabled={!canSend} title="⌘↵">Send</Button>}
       </div>
     </div>
+    </>
   );
 }

@@ -14,9 +14,9 @@
  *  - A key lives in the provider's own Foreman-owned config dir, mode 0600,
  *    and nowhere else. Never in `projects.json`, which is world-readable
  *    ordinary config people copy between machines and paste into issues.
- *  - No route ever returns one. The API answers "is there a key" and nothing
- *    more, so a compromised browser session cannot read out what it can only
- *    replace.
+ *  - No route ever returns one. The API answers "is there a key" and, for a
+ *    long one, its last four characters (see {@link secretHint}) — so a
+ *    compromised browser session cannot read out what it can only replace.
  *  - Nothing here logs, throws with, or embeds a key in an error message.
  */
 import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
@@ -58,6 +58,21 @@ export async function getSecret(root: string, providerId: string): Promise<strin
 /** Whether a key is stored — what the API is allowed to say. */
 export async function hasSecret(root: string, providerId: string): Promise<boolean> {
   return stat(keyFile(root, providerId)).then((st) => st.isFile(), () => false);
+}
+
+/**
+ * Whether a key is stored, and its last four characters — enough to answer
+ * "did I paste the right key" without the API ever carrying the key itself.
+ *
+ * The tail is withheld for a key too short for four characters to be a small
+ * fraction of it: revealing most of a secret is not a hint.
+ */
+export async function secretHint(
+  root: string, providerId: string,
+): Promise<{ hasKey: boolean; last4?: string }> {
+  const key = await getSecret(root, providerId);
+  if (!key) return { hasKey: false };
+  return key.length >= 16 ? { hasKey: true, last4: key.slice(-4) } : { hasKey: true };
 }
 
 /** Forgets a provider's key. Absent is success: the caller wanted it gone. */

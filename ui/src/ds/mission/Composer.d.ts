@@ -1,5 +1,6 @@
 import type { CSSProperties } from 'react';
 import type { ModelInfo } from '../forms/ModelSelect';
+import type { ConnectionRow } from '../settings/ConnectionsPanel';
 
 export interface MissionTemplate {
   id: string;
@@ -30,19 +31,43 @@ export interface CrewPreset {
   /** Model id; absent inherits the project's worker model. */
   model?: string;
   providerId?: string;
+  /** The connection this preset runs on, when Settings pointed it at one. The crew row then reads "name · connection · model". */
+  connectionId?: string;
   brief?: string;
   toolPolicy?: 'read-only' | 'default';
   requiredForDone?: boolean;
 }
 
+/**
+ * One preset chosen for one mission: which it is, and whether its PASS holds
+ * the run. `required` absent means the preset's own `requiredForDone`.
+ */
+export interface CrewChoice {
+  id: string;
+  required?: boolean;
+}
+
 /** The crew row shared by the Composer and the ProposalCard. Renders nothing when `presets` is empty. */
 export interface CrewTogglesProps {
   presets?: CrewPreset[];
-  /** Selected preset ids. */
-  value?: string[];
-  /** The new selection, in `presets` order. */
-  onChange?: (ids: string[]) => void;
+  /** The current selection. Bare ids are accepted — a selection stored before
+   *  a choice could be required reads as "the preset's own setting". */
+  value?: (string | CrewChoice)[];
+  /** The new selection, in `presets` order. Always objects: whether a reviewer
+   *  must sign off is this mission's answer, and the caller stores it. */
+  onChange?: (crew: CrewChoice[]) => void;
+  /** From `GET /connections`, to name a preset's `connectionId` and show its health. */
+  connections?: ConnectionRow[] | null;
   style?: CSSProperties;
+}
+
+/** Where the two roles stand right now — what the caller needs to say where they run. */
+export interface ComposerRoles {
+  directorModel: string;
+  workerModel: string;
+  /** The provider (connection id, or a legacy provider id) the picked model came from. Absent: Settings decides. */
+  directorProviderId?: string;
+  workerProviderId?: string;
 }
 
 /** One action offered beside the error, e.g. "Start anyway" after a refusal the human can override. */
@@ -61,8 +86,9 @@ export interface ComposerResult {
   directorProviderId?: string;
   workerProviderId?: string;
   browserTools?: boolean;
-  /** Ids of the crew presets toggled on, in `crewPresets` order. Empty means no crew. */
-  crew: string[];
+  /** The crew toggled on, in `crewPresets` order, each with its per-mission
+   *  required flag. Empty means no crew. */
+  crew: CrewChoice[];
   /** Files attached via the paperclip, drag-drop onto the editor, or pasting an image. Not persisted with the draft. */
   attachments: File[];
 }
@@ -90,12 +116,25 @@ export interface ComposerProps {
   modelsNote?: string;
   /** What the pickers' Default row inherits from on this provider. */
   modelsInheritNote?: string;
+  /**
+   * From `GET /connections`. The pickers then wear health dots on their
+   * connection group headings and on the chosen provider's tag, and crew
+   * presets pointed at a connection are named by it. Pass `models` as every
+   * connection's list concatenated (providerId = connection id) to group the
+   * pickers by connection.
+   */
+  connections?: ConnectionRow[] | null;
+  /** Every change to either role's model or provider, and once on mount — for a "runs on" line the caller owns. */
+  onRolesChange?: (roles: ComposerRoles) => void;
+  /** Shown above the Start row — e.g. a caution Banner when a chosen connection is unhealthy. Never disables Start. */
+  notice?: import('react').ReactNode;
   /** Crew roles offered as toggles, from Settings. Empty hides the row entirely. */
   crewPresets?: CrewPreset[];
-  /** Initial selection — the caller remembers it per project. */
-  crew?: string[];
+  /** Initial selection — the caller remembers it per project. Bare ids are
+   *  accepted, for a selection stored before the required flag existed. */
+  crew?: (string | CrewChoice)[];
   /** Every change to the selection, so the caller can remember it. */
-  onCrewChange?: (ids: string[]) => void;
+  onCrewChange?: (crew: CrewChoice[]) => void;
   onStart?: (v: ComposerResult) => void;
   style?: CSSProperties;
 }

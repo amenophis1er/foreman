@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { BudgetMeter } from '../status/BudgetMeter';
 import { shortPath } from '../core/path';
 import { formatWait } from './NeedsBoard';
+import { ConnectionAlert } from './OutcomeTile';
 
 /**
  * One running mission on the board. A row, not a card: the running section
@@ -15,7 +16,7 @@ import { formatWait } from './NeedsBoard';
 export function FleetRunRow({
   name, folder, title, mission, activity,
   costUsd, budgetUsd, costBasis, usage, turns,
-  directorModel, workerModel, createdAt, onOpen, style,
+  directorModel, workerModel, createdAt, connection, onOpen, style,
 }) {
   const [hover, setHover] = useState(false);
   const models = [directorModel, workerModel].filter(Boolean);
@@ -73,6 +74,8 @@ export function FleetRunRow({
           </div>
         )}
         {typeof createdAt === 'number' && <div>{formatWait(createdAt)}</div>}
+        {/* The running mission is pinned already; this is about the next one. */}
+        <ConnectionAlert connection={connection} style={{ justifyContent: 'flex-end', maxWidth: '16rem' }} />
       </div>
     </div>
   );

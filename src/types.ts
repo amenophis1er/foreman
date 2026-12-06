@@ -36,6 +36,13 @@ export interface Project {
   provider?: ProviderRef;
   /** @deprecated Pre-provider pin. Read through providerOf(); never written. */
   claudeInstance?: ClaudeInstanceRef;
+  /**
+   * The project's default connection (docs/connections.md §3). When set it
+   * wins over `provider`, which is kept beside it as the legacy record — read
+   * both through connectionOf() in connections.ts. An id that no longer
+   * resolves refuses a dispatch; it never falls back to `provider`.
+   */
+  connectionId?: string;
 }
 
 /**
@@ -155,6 +162,62 @@ export type ProviderRef =
       label?: string;
       model?: string;
     };
+
+/**
+ * A named, stored {@link ProviderRef} — the layer above resolution that gives
+ * a provider an identity people can pick from a list and runs can pin. See
+ * src/connections.ts and docs/connections.md. The ref inside is the existing
+ * union, unchanged, so nothing here can express a combination resolution
+ * would refuse.
+ */
+export interface Connection {
+  /**
+   * Stable. `cn-<hex>` for added connections; deterministic for device ones
+   * (`claude:<configDir>`, `codex:<codexHome>`, `ollama:local`) so the same
+   * row is the same id across restarts and in every project.
+   */
+  id: string;
+  /** What the list shows — "Claude Code", "OpenRouter", "Mac Studio Ollama". */
+  name: string;
+  ref: ProviderRef;
+  /**
+   * Bumped whenever an edit changes what the connection resolves to; runs pin
+   * it so a resume cannot quietly continue on an endpoint nobody started it
+   * on. Always 0 for device rows, which are facts about the machine, not
+   * records anyone edits.
+   */
+  revision: number;
+  /** `device`: discovered on this machine, never stored. `added`: a record in connections.json. */
+  family: 'device' | 'added';
+  /** Added only. */
+  createdAt?: number;
+}
+
+/**
+ * A connection as a run recorded it at dispatch: which one, and at which
+ * revision. A resume re-resolves the id and refuses when it is gone or its
+ * revision moved (docs/connections.md §5). `name` is kept only so the refusal
+ * can still name a connection that has since been removed.
+ */
+export interface ConnectionPin {
+  id: string;
+  revision: number;
+  name?: string;
+}
+
+/**
+ * Whether a connection can run a mission right now, as last observed. Cached
+ * per connection and refreshed in the background (src/connection-health.ts),
+ * so a picker or a footer reads it instead of probing on a page load.
+ */
+export interface ConnectionHealth {
+  state: 'ok' | 'stale-login' | 'unreachable' | 'no-key' | 'broken-gateway';
+  /** One line, safe to show: "run `codex login`", "cannot reach 127.0.0.1:11434". Never a secret. */
+  detail: string;
+  /** Models the endpoint listed in the same probe, where the probe lists any. */
+  models?: number;
+  checkedAt: number;
+}
 
 export type WorkerStatus = 'running' | 'done' | 'error';
 
@@ -360,6 +423,23 @@ export interface RunMeta {
   directorProviderId?: string;
   workerProviderId?: string;
   /**
+   * Set on every run dispatched under connection pinning (docs/connections.md
+   * §5). Absent on runs recorded before it, which resolve exactly as they
+   * always did — through the fields above and `provider` — and are never
+   * retrofitted with pins.
+   */
+  pinsConnections?: boolean;
+  /**
+   * The connection each role was pointed at, at the revision it had when the
+   * role was chosen. Absent on a pinned run for a role that runs on a
+   * provider which is not a connection (a project's legacy inline blob,
+   * frozen whole in `provider`).
+   */
+  directorConnection?: ConnectionPin;
+  workerConnection?: ConnectionPin;
+  /** The project's default connection at dispatch, when it had one; `provider` is its ref. */
+  ownConnection?: ConnectionPin;
+  /**
    * Provider frozen at dispatch, so history and resume agree — and so a later
    * settings change cannot move an in-flight or resumed run to another
    * provider, or another bill.
@@ -388,6 +468,33 @@ export interface RunMeta {
    * `base` at start and commits on it at the end; it never merges or pushes.
    */
   git?: { branch: string; base: string; baseHead: string | null; commits?: number; commit?: string; /** The pull request the human opened from this run, once they did. */ pr?: string; /** Its fate, once known to be final (merged or closed); open is re-asked. */ prState?: 'merged' | 'closed' };
+  /**
+   * The worktree this run was given, when its project runs missions in
+   * isolation. `folder` is this path for such a run; `repo` is the project's
+   * own checkout, which the mission never touches.
+   */
+  worktree?: {
+    path: string; repo: string; base: string;
+    /**
+     * When Foreman removed this worktree, if it has. Recorded rather than
+     * inferred from the directory being absent: the run page and the removal
+     * endpoint both need to tell "Foreman cleaned this up" apart from "the
+     * checkout vanished and a resume must refuse" — see resumeWorktree().
+     */
+    removedAt?: number;
+    /**
+     * Who removed it: Foreman, tidying up a mission that ended with nothing in
+     * it, or the human, who was shown what it held and asked anyway.
+     *
+     * The two are not the same sentence afterwards, and the commit count cannot
+     * stand in for it — a run the human force-removed has no commits either, so
+     * a message derived from that told them the worktree "was removed because
+     * the run ended with no commits" when in fact they had just discarded
+     * uncommitted work on purpose. Absent on records written before this
+     * existed, where the count is the only clue there is.
+     */
+    removedBy?: 'foreman' | 'human';
+  };
   /** Tools the human granted "always allow" for this run (survives resume). */
   allowedTools?: string[];
   /**
@@ -515,6 +622,8 @@ export interface ChatMeta {
   projectId: string;
   /** Claude Code session to resume; absent until the first turn completes. */
   sessionId?: string;
+  /** Session ownership: sessions cannot be resumed from another config profile. */
+  providerKey?: string;
   /** Everything this conversation has cost, for the whole of its life. */
   costUsd: number;
   createdAt: number;

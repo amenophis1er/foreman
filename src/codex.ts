@@ -107,10 +107,42 @@ type FetchLike = typeof fetch;
  * changed between our read and our refresh isn't clobbered by a stale copy.
  * Only `tokens` and `last_refresh` are touched.
  */
-export async function refreshCodexAuth(
+export function refreshCodexAuth(
   home: string,
   auth: CodexAuth,
   fetchImpl: FetchLike = fetch,
+): Promise<CodexAuth | null> {
+  const key = path.resolve(home);
+  const task = (refreshChains.get(key) ?? Promise.resolve()).then(async () => {
+    // Whoever was ahead of us in the chain may already have spent the refresh
+    // token we were handed. Sending it again would fail at best — and a grant
+    // server that treats reuse as theft revokes the whole login. What they
+    // wrote is newer than our copy, so it is the answer.
+    const sent = auth.tokens?.refresh_token;
+    const onDisk = sent ? await readCodexAuth(home) : null;
+    const now = onDisk?.tokens?.refresh_token;
+    if (onDisk && now && now !== sent) return onDisk;
+    return refreshOnce(home, auth, fetchImpl);
+  });
+  refreshChains.set(key, task.catch(() => {}));
+  return task;
+}
+
+/**
+ * Refreshes, one at a time per Codex home. The rotated refresh token is
+ * single-use, and two resolutions racing (a director and its workers resolving
+ * the same Codex connection at dispatch, or a Test click beside a resume) would
+ * otherwise both send the same token: one wins, the other is refused, and with
+ * reuse detection the winner's new token can be revoked too — a dead login
+ * nobody touched. In-process only; Codex's own CLI is a separate writer, which
+ * the re-read in {@link refreshOnce} already tolerates.
+ */
+const refreshChains = new Map<string, Promise<unknown>>();
+
+async function refreshOnce(
+  home: string,
+  auth: CodexAuth,
+  fetchImpl: FetchLike,
 ): Promise<CodexAuth | null> {
   const refreshToken = auth.tokens?.refresh_token;
   if (!refreshToken) return null;
@@ -119,6 +151,9 @@ export async function refreshCodexAuth(
   try {
     const res = await fetchImpl(TOKEN_URL, {
       method: 'POST',
+      // Bounded: a resolution or a health check waits on this, and so does
+      // every other refresh of this home queued behind it.
+      signal: AbortSignal.timeout(10_000),
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         client_id: CLIENT_ID,

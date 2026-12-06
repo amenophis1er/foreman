@@ -1,4 +1,5 @@
 import type { CSSProperties } from 'react';
+import type { ConnectionRow } from '../settings/ConnectionsPanel';
 
 /** One row of `GET /models`. `id` is what the run API accepts; `model` is the exact model string shown in mono. */
 export interface ModelInfo {
@@ -22,6 +23,13 @@ export interface ModelInfo {
 /** Custom listbox picker for an agent role. `''` means "inherit your Claude Code default". */
 export interface ModelSelectProps {
   value?: string;
+  /**
+   * The provider (connection) the current `value` was picked from. With it,
+   * the selection is the (model, provider) pair — the same model id can be
+   * offered by two connections. Without it the first row with that id is
+   * shown, as before.
+   */
+  providerId?: string;
   /** `model` is the full row that was clicked (or the inherit row), so a caller can persist `providerId` alongside `id`. Extra arg — callers that only read `id` keep working unchanged. */
   onChange?: (id: string, model?: ModelInfo) => void;
   /** From `ModelSelect.useModels('/models')`. Omit to use `FALLBACK_MODELS` (fable/opus/sonnet/haiku). */
@@ -34,6 +42,13 @@ export interface ModelSelectProps {
   /** What the "Default" row inherits from, when it is not a Claude Code
    *  install — e.g. `the provider's default model`. */
   inheritNote?: string;
+  /**
+   * From `GET /connections`. When given, a group whose `providerId` is a
+   * connection id wears that connection's HealthDot on its heading, and the
+   * trigger's provider tag carries the dot when the chosen connection is
+   * unhealthy.
+   */
+  connections?: ConnectionRow[] | null;
   /** Include the leading "Default" (inherit) row. Default true. */
   allowDefault?: boolean;
   disabled?: boolean;

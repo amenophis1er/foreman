@@ -3,6 +3,7 @@ import { StatusBadge } from '../status/StatusBadge';
 import { formatTokens } from '../status/BudgetMeter';
 import { Icon } from '../core/Icon';
 import { shortPath } from '../core/path';
+import { HealthDot } from '../forms/ConnectionSelect';
 
 function fmtDate(ms) {
   return new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -22,7 +23,28 @@ function Dot() {
  * server says the basis is `priced`; tokens when the usage is known;
  * nothing otherwise. An absent basis is *not* priced.
  */
-export function OutcomeTile({ name, folder, lastRun, onOpen, onUnlink, style }) {
+/**
+ * The project's default connection, when it is in trouble: dot, word, name.
+ * Nothing at all while it is fine or unchecked — the card is not a health
+ * panel, it says so only when the next mission here would be refused.
+ */
+export function ConnectionAlert({ connection, style }) {
+  if (!connection) return null;
+  const bad = connection.missing || (connection.health && connection.health.state !== 'ok');
+  if (!bad) return null;
+  const label = connection.missing ? connection.id : connection.name;
+  return (
+    <span title={connection.missing
+      ? `This project's default connection (${connection.id}) is not in the connections list — a mission here will be refused.`
+      : `This project's default connection, ${connection.name}: ${connection.health.detail}`}
+      style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', ...style }}>
+      <HealthDot health={connection.health} missing={connection.missing} />
+      <span style={{ fontFamily: 'var(--font-mono)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>{label}</span>
+    </span>
+  );
+}
+
+export function OutcomeTile({ name, folder, lastRun, connection, onOpen, onUnlink, style }) {
   const [hover, setHover] = useState(false);
   const [unlinkHover, setUnlinkHover] = useState(false);
   const tokens = lastRun?.usage
@@ -101,6 +123,10 @@ export function OutcomeTile({ name, folder, lastRun, onOpen, onUnlink, style }) 
 
       {/* Unlinking is rare and mildly destructive: revealed under the cursor,
           in a row that is always laid out so nothing moves when it appears. */}
+      {/* The default connection in trouble, on a line of its own: the bottom
+          row's left edge belongs to the fleet's schedule clock. */}
+      <ConnectionAlert connection={connection} />
+
       <div style={{ display: 'flex', justifyContent: 'flex-end', height: 14, marginTop: -2 }}>
         <button type="button" tabIndex={hover ? 0 : -1}
           onClick={(e) => { e.stopPropagation(); onUnlink?.(); }}
