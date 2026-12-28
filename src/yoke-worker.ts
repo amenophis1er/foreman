@@ -1,28 +1,23 @@
 /**
- * A worker that is Codex itself, run through yoke, in place of Claude Code
- * talking to OpenAI through Foreman's gateway. A trial (Slate FRM-1), on only
- * with FOREMAN_YOKE=1, for the workers, reviewers and retries whose connection
- * is Codex. The director runs the same way, but takes messages while it works:
- * see `codexDirector`. So do the planners and the mission titles: `codexDesk`.
+ * A worker that is Codex itself, run through yoke. The director runs the same
+ * way, but takes messages while it works: see `codexDirector`. So do the
+ * planners and the mission titles: `codexDesk`.
  *
  * What comes out has the shape of the Agent SDK's messages: runWorker, the
  * activity window, the loop watcher, the event log and the dashboard all read
  * that shape, and none of them needs to know which program was behind it.
  *
- * yoke is loaded only when it is used. It is not on npm, so it is not a
- * dependency in package.json, and a Foreman without it runs as before.
+ * yoke is loaded only when it is used. It is not on npm yet, so it is not a
+ * dependency in package.json, and a Foreman without it runs all but Codex.
  */
 import { mkdir, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { WORK_DIR } from './policy.js';
 import { z } from 'zod';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
-import { signInCodex } from './codex-key.js';
+import { CODEX_REROUTING } from './codex-key.js';
 import type { CodexCall, CodexDecision } from './codex-gate.js';
 import type { MessageStream } from './message-stream.js';
-
-/** Whether this Foreman runs its Codex workers through yoke. */
-export const yokeEnabled = (env: NodeJS.ProcessEnv = process.env): boolean => env.FOREMAN_YOKE === '1';
 
 // The part of yoke that is used, stated here so that Foreman still typechecks
 // where yoke is not installed.
@@ -65,40 +60,23 @@ export interface BrowserServer { command: string; args: string[] }
 /** `send` says something to the agent while it works: the message's id, or undefined when the run takes none any more. */
 export interface YokeRun extends AsyncIterable<YokeEvent> { send?(text: string): string | undefined }
 export interface YokeRunner { run(options: YokeRunOptions): YokeRun }
+/** What only the check of an install asks of a runner. */
+type YokeModels = { models(): Promise<{ id: string }[]> };
 export type YokeRunnerFactory = (
   id: 'codex', options: { app: { name: string; title: string }; env: Record<string, string | undefined> },
 ) => YokeRunner;
 
 export interface Yoke {
-  runner: YokeRunnerFactory;
-  detect(options: { env: Record<string, string | undefined> }): Promise<{ id: string; path: string; version: string; testedVersion: string; versionIs: string; can: { gate: string; readOnly?: boolean; mcpServers?: boolean; send?: boolean } }[]>;
+  runner(...args: Parameters<YokeRunnerFactory>): YokeRunner & YokeModels;
+  detect(options: { env: Record<string, string | undefined> }): Promise<{ id: string; path: string; version: string; testedVersion: string; versionIs: string; signedIn: boolean; can: { gate: string; readOnly?: boolean; mcpServers?: boolean; send?: boolean } }[]>;
 }
 
-async function loadYoke(): Promise<Yoke> {
+export async function loadYoke(): Promise<Yoke> {
   const name: string = '@amenophis1er/yoke'; // not a literal in import(), so tsc does not look for it
   try {
     return await import(name) as Yoke;
   } catch (err) {
-    throw new Error(`FOREMAN_YOKE=1 needs yoke, which could not be loaded (it needs Node 22 and is not on npm yet): ${String(err)}`);
-  }
-}
-
-/**
- * Why workers cannot be run through yoke on this machine, or null. Asked
- * before a run starts its first one. With `key`, an OpenAI key, the home is
- * Foreman's own and is signed in with it.
- */
-export async function yokeProblem(codexHome: string, key?: string, load = loadYoke): Promise<string | null> {
-  try {
-    if (key) await mkdir(codexHome, { recursive: true });
-    const codex = (await (await load()).detect({ env: { CODEX_HOME: codexHome } })).find((a) => a.id === 'codex');
-    if (!codex) return 'Codex is not installed';
-    // Not `versionIs`: an early build of the tested version is older, and good enough.
-    if (!codex.can.readOnly || !codex.can.mcpServers || !codex.can.send) return 'this yoke is too old: it needs read-only runs, MCP servers and messages during a run';
-    if (codex.can.gate !== 'every-call') return `Codex ${codex.version} does not ask about every call; yoke needs ${codex.testedVersion}`;
-    return key ? await signInCodex(codex.path, codexHome, key) : null;
-  } catch (err) {
-    return err instanceof Error ? err.message : String(err);
+    throw new Error(`Codex runs through yoke, which could not be loaded (it needs Node 22 and is not on npm yet): ${String(err)}`);
   }
 }
 
@@ -127,7 +105,7 @@ export interface CodexWorkerOptions {
   /** The mission's director, for `codexDirector`: what it is told instead of a worker, and the run once it is there. */
   director?: { onRun(run: YokeRun): void };
   /** For tests. */
-  load?: () => Promise<Pick<Yoke, 'runner'>>;
+  load?: () => Promise<{ runner: YokeRunnerFactory }>;
 }
 
 /** What only a Codex worker has to be told, after the charter every worker gets. */
@@ -164,7 +142,10 @@ YOU ONLY READ. Look at the project with shell commands: rg, cat, git log, git
 show, git diff. No file can be written anywhere, temp folders included, and
 there is no network, so most test suites, builds and shell heredocs fail. That
 is how you were started, not a fault in the work, and asking to run outside the
-sandbox is refused. Do not try to fix anything: report it.
+sandbox is refused. A test that cannot run here because it writes a file, opens
+a port or needs the network (EPERM, EACCES) says nothing about the change: name
+it as not run, judge the code by reading it, and never make it a finding or a
+reason for a FAIL. Do not try to fix anything: report it.
 The tool this charter calls mcp__foreman__report_progress is listed for you as
 report_progress.
 `;
@@ -242,6 +223,7 @@ export function codexWorker(o: CodexWorkerOptions): WorkerQuery {
     }
     const env: Record<string, string | undefined> = {
       ...Object.fromEntries(o.withhold.map((name) => [name, undefined])),
+      ...CODEX_REROUTING,
       CODEX_HOME: o.codexHome,
       ...(!o.readOnly && {
         // The machine's temp folders are closed to it, so it gets one in the mission's.

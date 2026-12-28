@@ -20,7 +20,7 @@ import { constants } from 'node:fs';
 import { defaultInstance, describeInstance, effectiveConfigDir } from './instance.js';
 import { discoverOllama, ollamaHost } from './ollama.js';
 import { serveHint, tailnetUrl, type Tailnet } from './tailscale.js';
-import { codexHome, codexModels, readCodexAuth } from './codex.js';
+import { codexHome, codexHomeUsed, codexStatusSoon } from './codex.js';
 import { browserCheck } from './browser.js';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -183,35 +183,27 @@ async function checkOllama(): Promise<Check | null> {
 }
 
 /**
- * A Codex install, if there is one.
+ * Codex, if it has been set up here.
  *
- * Silent when Codex is not installed, for the same reason as Ollama. But an
- * install with no login IS worth a warning rather than silence: the operator
- * put Codex there on purpose, so a project pinned to it will fail, and the fix
- * is one command.
+ * Silent when it has not, for the same reason as Ollama. But one that cannot
+ * be used IS worth a warning rather than silence: the operator put it there on
+ * purpose, so a project on it will fail, and the fix is usually one command.
  */
 async function checkCodex(): Promise<Check | null> {
   const home = codexHome();
-  const auth = await readCodexAuth(home).catch(() => null);
-  const installed = await exists(path.join(home, 'auth.json'))
-    || await exists(path.join(home, 'config.toml'));
-  if (!installed) return null;
-
-  if (!auth) {
-    return {
-      name: 'Codex',
-      status: 'warn',
-      detail: `${home} — installed, not signed in`,
-      fix: 'codex login   (Foreman reads that login; it never mints its own token)',
-    };
+  if (!await codexHomeUsed(home)) return null;
+  // Not an old answer: this list is read to see whether a login just done took.
+  const { state, detail, models } = await codexStatusSoon(home, { maxAgeMs: 15_000, waitMs: 3000 });
+  if (state !== 'ok') {
+    return { name: 'Codex', status: 'warn', detail: detail ?? 'cannot be used', ...(state === 'stale-login' && { fix: 'codex login' }) };
   }
-  const models = await codexModels(home);
-  const how = auth.OPENAI_API_KEY ? 'API key' : 'ChatGPT subscription';
-  return {
-    name: 'Codex',
-    status: 'ok',
-    detail: `${home} — ${how}${models.length ? ` · ${models.length} models` : ''}`,
-  };
+  return { name: 'Codex', status: 'ok', detail: `${home} — signed in${models.length ? ` · ${models.length} models` : ''}` };
+}
+
+/** Said only when it is too old. */
+function checkNode(): Check | null {
+  if (Number(process.versions.node.split('.')[0]) >= 22) return null;
+  return { name: 'Node', status: 'error', detail: `${process.versions.node} is too old`, fix: 'Install Node 22 or later' };
 }
 
 async function checkPort(port: number, envVar: 'PORT' | 'FOREMAN_SERVICES_PORT' = 'PORT'): Promise<Check> {
@@ -301,6 +293,7 @@ export async function preflight(opts: {
 }): Promise<Check[]> {
   const checks = await Promise.all([
     Promise.resolve(checkTailnet(opts.tailnet ?? null, opts.port)),
+    checkNode(),
     checkAuth(),
     checkInstance(),
     checkOllama(),

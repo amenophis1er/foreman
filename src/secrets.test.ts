@@ -132,7 +132,7 @@ test('an endpoint that needs a key and has none reports it without naming one', 
 
 test('a keyless endpoint still needs no key at all', async (t) => {
   // A local Ollama: `needsKey` absent and no env var named. It gets the
-  // placeholder that satisfies the gateway invariant, not a missing-key error.
+  // placeholder that stands in for a key, not a missing-key error.
   const root = await tmpRoot();
   t.after(() => rm(root, { recursive: true, force: true }));
 

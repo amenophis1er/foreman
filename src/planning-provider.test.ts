@@ -25,10 +25,10 @@ test('an Anthropic role preserves the project API billing account', () => {
 test('custom endpoints retain their configured model without discovery', () => {
   assert.equal(planningChoice({ kind: 'openai-compatible', id: 'c', baseUrl: 'http://localhost:1234', model: 'custom' }, 'sonnet', undefined, [], 'sonnet').model, 'custom');
 });
-test('an empty gateway catalog requires a model rather than guessing an Anthropic alias', () => {
+test('an empty catalog requires a model rather than guessing an Anthropic alias', () => {
   assert.throws(() => planningChoice({ kind: 'codex', id: 'c' }, undefined, undefined, [], 'sonnet'), /No model/);
 });
-test('gateway authentication errors do not instruct users to log in to Claude', () => {
+test('another server\'s authentication errors do not instruct users to log in to Claude', () => {
   assert.match(planningError('Not logged in · Please run /login', { kind: 'codex', id: 'c' }), /not a request to log in to Claude/);
   assert.equal(planningError('Connection refused', { kind: 'codex', id: 'c' }), 'Connection refused');
 });

@@ -117,7 +117,6 @@ import {
   directSettings, normalizeOpenAiBaseUrl, providerEnv, providerOf, providerProblem, resolveProvider, roleCost,
   withRoleModel,
 } from './provider.js';
-import { ensureGateway, gatewayStatus, gatewayUsage, releaseGateways, stopGateways } from './gateway.js';
 import { discoverOllama, ollamaHost, ollamaProvider } from './ollama.js';
 import { deleteSecret, getSecret, hasSecret, putSecret, secretHint } from './secrets.js';
 import { NotifyHub } from './notify.js';
@@ -125,12 +124,12 @@ import { handleDeckRoute } from './deck.js';
 import { TelegramBot, getMe, linkCode, telegramStartLink, telegramTransport, setBotCommands } from './notify/telegram.js';
 import QRCode from 'qrcode';
 import { ANTHROPIC_MODELS } from './anthropic-models.js';
-import { codexHome, codexModels, readCodexAuth } from './codex.js';
+import { codexHome, codexHomeUsed, codexStatus, codexStatusSoon } from './codex.js';
+import { codexShellProblem } from './codex-gate.js';
 import { costRank, describeModel, type EndpointModel } from './models.js';
 import { isOpenAiHost, openaiPrice, openaiPriceNote, openaiWritesText } from './openai-prices.js';
 import type { ResolvedProvider } from './provider.js';
 import { claudeFormatProblem } from './claude-format.js';
-import { yokeEnabled, yokeProblem } from './yoke-worker.js';
 import { priceUsage, type ModelPrice } from './prices.js';
 import {
   dirHasCredentials, detectAuth, hasKeychainCredentials, readAccount, type AuthMode,
@@ -161,7 +160,8 @@ async function projectBilling(p: Project, serverMode: AuthMode): Promise<Billing
   // refused, so nothing is billed either.
   if (!ref) return 'none';
   const resolved = await resolveProvider(ref, store.root);
-  // A gateway provider bills its own upstream, never the server's Anthropic
+  if (resolved.wire === 'codex') return providerProblem(resolved) ? 'none' : 'provider';
+  // A direct provider bills its own server, never the server's Anthropic
   // credential — reporting the server's mode there would name the wrong payer.
   if (resolved.wire !== 'anthropic-native') {
     if (!resolved.apiKey) return 'none';
@@ -306,13 +306,12 @@ async function availableModels(project: Project | null): Promise<{
 
   // A signed-in Codex install.
   const home = codexHome();
-  const codexAuth = await readCodexAuth(home).catch(() => null);
-  if (codexAuth) {
-    for (const id of await codexModels(home)) {
+  if (await codexHomeUsed(home)) {
+    for (const id of (await codexStatusSoon(home)).models) {
       out.push({
         id, label: id, model: id,
         providerId: 'codex-local', providerLabel: 'Codex',
-        cost: 2, note: 'Runs on your ChatGPT subscription.',
+        cost: 2, note: 'Runs on your Codex sign-in.',
         // A plan being drawn down, not a free lunch.
         ...basisOf('unpriced'),
       });
@@ -404,14 +403,17 @@ async function connectionModels(c: Connection): Promise<{
     for (const m of MODELS) out.push({ ...m, providerId: c.id, providerLabel: c.name, costBasis: 'priced', metered: true });
   } else if (ref.kind === 'codex') {
     const home = ref.codexHome ?? codexHome();
-    const signedIn = await readCodexAuth(home).catch(() => null);
-    for (const id of signedIn ? await codexModels(home).catch(() => []) : []) {
+    const codex = await codexStatusSoon(home);
+    for (const id of codex.models) {
       out.push({
         id, label: id, model: id, providerId: c.id, providerLabel: c.name,
-        cost: 2, note: 'Runs on your ChatGPT subscription.', ...basisOf('unpriced'),
+        cost: 2, note: 'Runs on your Codex sign-in.', ...basisOf('unpriced'),
       });
     }
-    if (!signedIn) note = 'Codex is not signed in — run `codex login`.';
+    if (codex.state !== 'ok') note = `${codex.detail}.`;
+    else if (!codex.models.length) note = 'Codex did not list its models. Try again in a moment.';
+    // Not "it has no such model": a role set to one must not be moved to another payer.
+    reachable = codex.models.length > 0;
   } else {
     const resolved = await resolveProvider(ref, store.root);
     endpoint = resolved.upstreamUrl ?? normalizeOpenAiBaseUrl(ref.baseUrl);
@@ -490,7 +492,7 @@ async function planningRoute(
   const own = chosen.ref;
   const picked = planningChoice(own, requested, role === 'anthropic' ? role : undefined, models, fallback);
   const resolved = withRoleModel(await resolveProvider(picked.provider, store.root), picked.model);
-  // The same catalogue-model-on-a-gateway refusal dispatch makes, said in the
+  // The same Claude-model-on-another-server refusal dispatch makes, said in the
   // chat footer before a turn is spent on the upstream's 400.
   const foreign = foreignModelProblem(who, picked.model, resolved.wire, resolved.label);
   if (foreign) throw new ConnectionRefusedError(foreign);
@@ -534,14 +536,15 @@ function routeRefusal(err: unknown): string | null {
 }
 
 /**
- * The one provider problem `resolveProvider` cannot see: a Claude Code
- * provider whose install is not signed in. Resolution only names the config
+ * The one provider problem `resolveProvider` cannot see: an installed agent,
+ * Claude Code or Codex, that is not signed in. Resolution only names the config
  * dir; whether anything is logged into it is a fact about the machine, read
  * fresh here so a login done a minute ago counts. Said in Foreman's words,
  * because the SDK's own — "Not logged in · Please run /login" — reads like a
  * Foreman slash command and names nothing the person can do from here.
  */
 async function signedInProblem(resolved: ResolvedProvider): Promise<string | null> {
+  if (resolved.kind === 'codex') return (await codexStatus(codexHome(resolved.codexHome))).detail ?? null;
   if (resolved.kind !== 'claude-code') return null;
   const signedIn = resolved.ownLogin
     ? await dirHasCredentials(resolved.configDir)
@@ -549,7 +552,7 @@ async function signedInProblem(resolved: ResolvedProvider): Promise<string | nul
   if (signedIn) return null;
   return 'Claude Code is not signed in on this machine, so nothing can run on it yet. ' +
     'Sign in — run `claude` in a terminal, then `/login` — and restart Foreman; ' +
-    'or give this project a provider of its own (an Anthropic API key, Codex, or an OpenAI-compatible endpoint) in Settings → Provider.';
+    'or give this project a provider of its own (an Anthropic API key, Codex, or a server that accepts Claude’s API format) in Settings → Provider.';
 }
 
 /** Kinds whose credential is a key Foreman stores, rather than a login a CLI keeps. */
@@ -959,83 +962,25 @@ function scheduleNotice(projectId: string) {
   };
 }
 
+/** How old an answer about Codex may be when a mission starts: one start asks once for all its agents. */
+const DISPATCH_AGE_MS = 15_000;
+
 /**
- * Everything an agent needs to authenticate, including starting the provider's
- * gateway if it has one.
- *
- * Both dispatch paths (missions and planning turns) go through here, so a
- * gateway can never be skipped on one of them — which would leave the agent
- * pointed at a closed port with a real credential in hand.
+ * Everything an agent needs to run and authenticate, for missions and planning
+ * turns alike. Throws with the reason when its connection cannot be used now.
  */
-async function agentEnvFor(
-  resolved: ResolvedProvider, holder?: string, ledgerKey?: string,
-): Promise<ReturnType<typeof providerEnv>> {
+async function agentEnvFor(resolved: ResolvedProvider, codexAgeMs?: number): Promise<ReturnType<typeof providerEnv>> {
+  if (resolved.wire === 'codex') {
+    const env = providerEnv(resolved);
+    const status = await codexStatus(env.codex!.home, { key: resolved.codexKey, maxAgeMs: codexAgeMs });
+    if (status.state !== 'ok') throw new ConnectionRefusedError(status.detail ?? 'Codex cannot be used');
+    return env;
+  }
   await mkdir(resolved.configDir, { recursive: true }).catch(() => {});
   if (resolved.wire === 'anthropic-native') return providerEnv(resolved);
-  if (resolved.wire === 'anthropic-direct') {
-    const problem = resolved.upstreamUrl ? await claudeFormatProblem(resolved.upstreamUrl, resolved.apiKey) : null;
-    if (problem) throw new Error(problem.detail);
-    return { ...providerEnv(resolved), settings: await directSettings(resolved) };
-  }
-  // `holder` keeps the gateway alive for as long as this run needs it — see
-  // the reaper in gateway.ts.
-  const url = await ensureGateway(resolved, holder);
-  // The run key rides on the path, which the Agent SDK preserves (measured:
-  // it sends `POST /run/<key>/v1/messages`). That is what lets one gateway
-  // serving several runs still say which one spent what.
-  return providerEnv(resolved, ledgerKey ? `${url}/run/${encodeURIComponent(ledgerKey)}` : url);
-}
-
-/**
- * Gives each env of a run whose connection is Codex its way to run as Codex
- * itself, through yoke, when this Foreman was started for that trial and the
- * machine allows it. Where it does not, the run says so once per Codex home
- * and those agents go through the gateway as they always did.
- */
-function codexRoutes(emit: (event: string, data: unknown) => void) {
-  const problems = new Map<string, Promise<string | null>>();
-  return async (env: ReturnType<typeof providerEnv>, p: ResolvedProvider): Promise<ReturnType<typeof providerEnv>> => {
-    const home = p.codexHome;
-    if (!yokeEnabled() || !home) return env;
-    if (!problems.has(home)) {
-      problems.set(home, yokeProblem(home, p.codexKey).then((problem) => {
-        emit('run_note', {
-          text: problem
-            ? `Codex agents run through the gateway, not through yoke: ${problem}.`
-            : 'On Codex, agents run as Codex itself, through yoke.',
-        });
-        return problem;
-      }));
-    }
-    return await problems.get(home) ? env : { ...env, codex: { home, model: p.model } };
-  };
-}
-
-/** Codex homes found usable, until when: asking takes two seconds, too long for every message of a chat. */
-const usableCodex = new Map<string, number>();
-
-/**
- * What a planning turn runs with. On Codex that is Codex itself where this
- * Foreman runs it, and then no gateway is started for the turn.
- *
- * `shell` is the project's rule for commands, for a planner that would read
- * with one. Where they are denied or asked about it stays on Claude Code, as
- * reviewers do: that one reads without a shell.
- */
-async function planningEnvFor(
-  resolved: ResolvedProvider, holder: string, emit: (event: string, data: unknown) => void, shell?: ToolPolicy[string],
-): ReturnType<typeof agentEnvFor> {
-  const home = resolved.codexHome;
-  if (yokeEnabled() && home && (shell === undefined || shell === 'allow')) {
-    const known = `${home}\n${resolved.codexKey ?? ''}`;
-    const problem = (usableCodex.get(known) ?? 0) > Date.now() ? null : await yokeProblem(home, resolved.codexKey);
-    if (!problem) {
-      usableCodex.set(known, Date.now() + 10 * 60_000);
-      return { env: {}, codex: { home, model: resolved.model } };
-    }
-    emit('run_note', { text: `Codex runs through the gateway, not through yoke: ${problem}.` });
-  }
-  return agentEnvFor(resolved, holder);
+  const problem = resolved.upstreamUrl ? await claudeFormatProblem(resolved.upstreamUrl, resolved.apiKey) : null;
+  if (problem) throw new ConnectionRefusedError(problem.detail);
+  return { ...providerEnv(resolved), settings: await directSettings(resolved) };
 }
 
 /**
@@ -1069,8 +1014,7 @@ async function turnCost(resolved: ResolvedProvider, model: string | undefined, t
  *
  * Each preset's env carries the preset's own model for the same reason the two
  * roles do — the SDK's aliases have to resolve to something this provider's
- * gateway serves — and shares the run's ledger key, since the reviewer's
- * tokens are accounted to the worker role. See the `env` comment in
+ * server serves. See the `env` comment in
  * orchestrator.ts's requestReviewTool for why that approximation is chosen.
  */
 /**
@@ -1079,8 +1023,8 @@ async function turnCost(resolved: ResolvedProvider, model: string | undefined, t
  * other than the worker role.
  *
  * The run needs this to count a review's spend honestly. A reviewer pinned to
- * a paid provider beside workers on a free gateway had its dollars discarded,
- * because cost was attributed to the worker role and a gateway role's figures
+ * a paid provider beside free workers had its dollars discarded,
+ * because cost was attributed to the worker role and a free role's figures
  * are dropped by design. Whether money is real is the provider's answer, not
  * the role's.
  */
@@ -1123,7 +1067,7 @@ async function crewBasesFor(
     out[preset.id] = {
       ...(await roleCost(withRoleModel(resolved, model), model)),
       // Whether the SDK's dollar figure for this preset IS the bill, or
-      // whether it is a gateway that reports through the run's ledger.
+      // whether it is counted from its tokens.
       native: resolved.wire === 'anthropic-native',
     };
   }
@@ -1131,12 +1075,12 @@ async function crewBasesFor(
 }
 
 async function crewEnvsFor(
-  meta: RunMeta, ledgerKey: string, withCodex: ReturnType<typeof codexRoutes>, pinned?: Map<string, ProviderRef>,
+  meta: RunMeta, pinned?: Map<string, ProviderRef>,
 ): Promise<Record<string, ReturnType<typeof providerEnv>> | undefined> {
   const wanted = pinned ? (meta.crew ?? []).filter((p) => pinned.has(p.id)) : (meta.crew ?? []).filter((p) => p.providerId);
   if (!wanted.length) return undefined;
   // One resolution per distinct provider, not per preset: two reviewers on the
-  // same endpoint are one credential and one gateway.
+  // same endpoint are one credential.
   const bases = new Map<string, ResolvedProvider | null>();
   const out: Record<string, ReturnType<typeof providerEnv>> = {};
   for (const preset of wanted) {
@@ -1154,7 +1098,7 @@ async function crewEnvsFor(
         { crew: preset.name }, preset.model ?? meta.workerModel, withModel.wire, withModel.label,
       );
       if (foreign) throw new ConnectionRefusedError(foreign);
-      out[preset.id] = await withCodex(await agentEnvFor(withModel, meta.id, ledgerKey), withModel);
+      out[preset.id] = await agentEnvFor(withModel, DISPATCH_AGE_MS);
       continue;
     }
     const id = preset.providerId as string;
@@ -1173,25 +1117,12 @@ async function crewEnvsFor(
     if (!base) continue;
     const withModel = withRoleModel(base, preset.model ?? meta.workerModel);
     if (providerProblem(withModel)) continue;
-    // A gateway that will not start is the same kind of nothing: the reviewer
-    // falls back rather than the run failing.
-    const env = await agentEnvFor(withModel, meta.id, ledgerKey).catch(() => null);
-    if (env) out[preset.id] = await withCodex(env, withModel);
+    // A server or a Codex that cannot be used is the same kind of nothing: the
+    // reviewer falls back rather than the run failing.
+    const env = await agentEnvFor(withModel, DISPATCH_AGE_MS).catch(() => null);
+    if (env) out[preset.id] = env;
   }
   return Object.keys(out).length ? out : undefined;
-}
-
-/**
- * The ledger bucket for this attempt at a run.
- *
- * The attempt number is part of the key on purpose. A gateway can outlive the
- * run that started it, so a resumed run whose earlier tokens are already
- * persisted in `meta.usage` would otherwise read them back out of the ledger
- * and count them twice. A fresh bucket per attempt makes "persisted total plus
- * what this attempt has spent" exactly right.
- */
-function ledgerKeyFor(meta: RunMeta): string {
-  return `${meta.id}.${meta.resumes ?? 0}`;
 }
 
 /**
@@ -1733,8 +1664,8 @@ async function driveFleetTurn(text: string, via: 'telegram' | 'http'): Promise<{
     // The first turn ever looks back two hours; every later one looks back
     // to the end of the previous turn.
     const since = meta.sessionId ? meta.updatedAt : Date.now() - 2 * 3_600_000;
-    const agentEnv = await planningEnvFor(resolved, `chat:${FLEET_CHAT_ID}`, emit);
-    const session = await planningSession(meta, resolved, agentEnv.codex?.home);
+    const agentEnv = await agentEnvFor(resolved);
+    const session = await planningSession(meta, resolved);
     const result = await runFleetTurn({
       sessionId: session.sessionId, sessionTotal: meta.sessionTotal, text: session.history + text, model, cwd, host: fleetHost, via,
       news: fleetNews(since), sinceMs: Date.now() - since,
@@ -1962,9 +1893,9 @@ async function chatMetaOf(projectId: string): Promise<ChatMeta> {
     ?? { projectId, costUsd: 0, createdAt: now, updatedAt: now };
 }
 
-async function planningSession(meta: ChatMeta, resolved: ResolvedProvider, codexHome?: string) {
+async function planningSession(meta: ChatMeta, resolved: ResolvedProvider) {
   // A session of Codex itself and one of Claude Code cannot continue each other.
-  const providerKey = JSON.stringify([resolved.kind, resolved.configDir, resolved.useDefaultConfig, resolved.upstreamUrl, resolved.executable, ...(codexHome ? ['codex', codexHome] : [])]);
+  const providerKey = JSON.stringify([resolved.kind, resolved.configDir, resolved.useDefaultConfig, resolved.upstreamUrl, resolved.executable, ...(resolved.wire === 'codex' ? ['codex', resolved.codexHome] : [])]);
   if (!meta.sessionId || meta.providerKey === providerKey) return { sessionId: meta.sessionId, providerKey, history: '' };
   const history = planningHistory(await store.readChatEvents(meta.projectId));
   return { sessionId: undefined, providerKey, history: history ? `Previous planning conversation (context only):\n${history}\n\nCurrent request:\n` : '' };
@@ -2014,10 +1945,11 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
     // Who is answering, said on every turn. A planning conversation had no
     // visible model or provider at all — the human was talking to "foreman"
     // and could not tell whether that meant Sonnet on their subscription or a
-    // local model through a gateway, which decides both the quality of the
+    // local model, which decides both the quality of the
     // advice and who is paying for it.
     emit('chat_turn', { state: 'thinking', ...whoOf(route) });
-    const problem = providerProblem(resolved) ?? await signedInProblem(resolved);
+    const problem = providerProblem(resolved) ?? await signedInProblem(resolved)
+      ?? (resolved.wire === 'codex' ? codexShellProblem(settings.toolPolicy?.Bash, true) : null);
     if (problem) {
       emit('chat_error', { error: `provider unavailable — ${problem}` });
       return;
@@ -2027,8 +1959,8 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
     // since the last message changes the answer.
     const abort = new AbortController();
     chatAborts.set(project.id, abort);
-    const agentEnv = await planningEnvFor(resolved, `chat:${project.id}`, emit, settings.toolPolicy?.Bash);
-    const session = await planningSession(meta, resolved, agentEnv.codex?.home);
+    const agentEnv = await agentEnvFor(resolved);
+    const session = await planningSession(meta, resolved);
     const result = await runPlanningTurn({
       projectId: project.id,
       models: models.map((m) => ({
@@ -2197,7 +2129,9 @@ async function driveRun(
   // A run that cannot resolve a credential must not start: dispatching anyway
   // would fall back to whatever the environment happens to hold.
   const resolved = await resolveProvider(providerOf(meta), store.root);
-  const problem = providerProblem(resolved) ?? await signedInProblem(resolved);
+  // Codex is asked about below, for the roles that run on it: here it may be
+  // the default of a run that no longer uses it.
+  const problem = resolved.kind === 'codex' ? null : providerProblem(resolved) ?? await signedInProblem(resolved);
   if (problem) {
     meta.status = 'error';
     meta.endedAt = Date.now();
@@ -2263,7 +2197,6 @@ async function driveRun(
   let roleBasis = resolved.costBasis;
   let prices: { director?: ModelPrice; worker?: ModelPrice } = {};
   let roleBases: { director: CostBasis; worker: CostBasis; crew?: Record<string, { basis: CostBasis; native: boolean; price?: ModelPrice }> } | undefined;
-  let gatewayRoles: { director: boolean; worker: boolean; crew?: boolean } = { director: false, worker: false };
   try {
     // A run dispatched under connection pinning settles every role against
     // the connections as they stand now: a new role is pinned, a pinned one
@@ -2276,9 +2209,8 @@ async function driveRun(
       settled = settleRoles(meta, await listConnections(store.root));
       await store.writeMeta(meta).catch(() => {});
     }
-    // Resolved per role. Where both roles share a provider this resolves once
-    // and starts one gateway; where they differ, the supervisor already runs a
-    // process per provider.
+    // Resolved per role. Where both roles share a provider this
+    // resolves once.
     let directorBase: ResolvedProvider;
     let workerBase: ResolvedProvider;
     if (settled) {
@@ -2296,19 +2228,18 @@ async function driveRun(
         : await resolveProvider(providerForRole(meta, meta.workerProviderId), store.root);
     }
     // Each role's provider carries the model that role will run, so the
-    // SDK's aliases (haiku/sonnet/opus) resolve to something its gateway
+    // SDK's aliases (haiku/sonnet/opus) resolve to something its server
     // actually serves. Without this, the one call that still used an alias
     // — the run title, on haiku — went upstream as a literal claude-* id and
-    // 404'd four times on a kimi gateway while the mission itself ran fine.
-    // Two roles on one provider with different models become two objects;
-    // they still share a gateway, since the gateway is keyed by upstream.
+    // 404'd four times on a kimi server while the mission itself ran fine.
+    // Two roles on one provider with different models become two objects.
     const directorProvider = withRoleModel(directorBase, meta.directorModel);
     const workerProvider = withRoleModel(workerBase, meta.workerModel);
     for (const p of new Set([directorProvider, workerProvider])) {
       const roleProblem = providerProblem(p);
       if (roleProblem) throw new Error(roleProblem);
     }
-    // An Anthropic catalogue model on a gateway role dies as the upstream's
+    // An Anthropic catalogue model on another server dies as that server's
     // own 400 two turns in; refused here instead, with what to pick.
     for (const [role, p, model] of [
       ['director', directorProvider, meta.directorModel],
@@ -2317,27 +2248,24 @@ async function driveRun(
       const foreign = foreignModelProblem(role, model, p.wire, p.label);
       if (foreign) throw new ConnectionRefusedError(foreign);
     }
-    const key = ledgerKeyFor(meta);
-    const withCodex = codexRoutes(emit);
     agentEnv = {
-      director: await withCodex(await agentEnvFor(directorProvider, meta.id, key), directorProvider),
-      worker: await withCodex(await agentEnvFor(workerProvider, meta.id, key), workerProvider),
-      crew: await crewEnvsFor(meta, key, withCodex, settled?.crew),
+      director: await agentEnvFor(directorProvider, DISPATCH_AGE_MS),
+      worker: await agentEnvFor(workerProvider, DISPATCH_AGE_MS),
+      crew: await crewEnvsFor(meta, settled?.crew),
     };
-    // Only roles that actually go through a gateway are counted there; a
-    // native role's tokens arrive on the SDK's own result message, and adding
-    // both would double every one of them.
-    // Resolved once: this reads every crew preset's provider off disk, and
-    // both the ledger-polling question and the run's per-preset bases are
-    // asked of the same answer.
+    // Before anything is spent: an agent on Codex that the project's own rules
+    // leave no way to work.
+    const bash = meta.toolPolicy?.Bash;
+    for (const [who, env, reads] of [
+      ['the director', agentEnv.director, false],
+      ['the workers', agentEnv.worker, false],
+      // An optional one is refused if it is asked for, and does not stop the mission.
+      ...(meta.crew ?? []).filter((c) => c.requiredForDone).map((c) => [`the ${c.name} reviewer`, agentEnv!.crew?.[c.id] ?? agentEnv!.worker, c.toolPolicy !== 'default'] as const),
+    ] as const) {
+      const shell = env.codex ? codexShellProblem(bash, reads) : null;
+      if (shell) throw new Error(`${who} cannot run on Codex — ${shell}`);
+    }
     const crewBases = await crewBasesFor(meta, settled?.crew);
-    gatewayRoles = {
-      // A crew preset on a gateway sends its tokens to the same ledger, so
-      // polling has to run even when both ordinary roles are native.
-      crew: Object.values(crewBases ?? {}).some((c) => !c.native),
-      director: directorProvider.wire !== 'anthropic-native',
-      worker: workerProvider.wire !== 'anthropic-native',
-    };
     const directorCost = await roleCost(directorProvider, meta.directorModel);
     const workerCost = directorProvider === workerProvider && meta.directorModel === meta.workerModel
       ? directorCost
@@ -2380,9 +2308,7 @@ async function driveRun(
   // Written in step so a run started here still reads correctly if it is ever
   // handled by a build from before the split.
   meta.metered = roleBasis === 'priced';
-  const run = new MissionRun(meta, emit, (m) => void store.writeMeta(m), agentEnv, prices, {
-    key: ledgerKeyFor(meta), roles: gatewayRoles, read: gatewayUsage,
-  }, roleBases, {
+  const run = new MissionRun(meta, emit, (m) => void store.writeMeta(m), agentEnv, prices, roleBases, {
     // A dev server behind Foreman's address. Declared ports only, and only
     // ones something is listening on — an agent cannot reserve a path for a
     // server it has not started.
@@ -2425,8 +2351,6 @@ async function driveRun(
     meta.endedAt = Date.now();
     await store.writeMeta(meta).catch(() => {});
   } finally {
-    // However the run ended, it no longer needs its gateways.
-    releaseGateways(meta.id);
     drivingRuns.delete(meta.id);
     try {
       // Freeze the record: the mission doc and the deck as they stand at this
@@ -3611,20 +3535,19 @@ const server = http.createServer(async (req, res) => {
       // Computed fresh each time — the point is to reflect a login or an
       // install the person just did. The port and dashboard checks are left
       // out: whoever is reading this in the dashboard already knows both.
-      const [checks, auth, ollama, codexAuth, notify] = await Promise.all([
+      const [checks, auth, ollama, codex, notify] = await Promise.all([
         preflight({ port: PORT, servicesPort: SERVICES_PORT, foremanHome: store.root, distDir: DIST_DIR, tailnet }),
         detectAuth(),
         discoverOllama(1200),
-        readCodexAuth(codexHome()).catch(() => null),
+        codexHomeUsed(codexHome()).then((used) => used ? codexStatusSoon(codexHome(), { maxAgeMs: 15_000, waitMs: 3000 }) : null),
         notifySettings().catch(() => null),
       ]);
-      const codexCount = codexAuth ? (await codexModels(codexHome()).catch(() => [])).length : 0;
       json(res, 200, {
         checks: checks.filter((c) => !c.name.startsWith('Port') && c.name !== 'Dashboard'),
         // The same facts, shaped for the first-run pages: one object per step.
         auth: { mode: auth.mode, source: auth.source, account: auth.account ?? null },
         ollama: ollama ? { host: ollamaHost(), models: ollama.length, local: ollama.filter((m) => !m.remote).length } : null,
-        codex: codexAuth ? { models: codexCount } : null,
+        codex: codex?.state === 'ok' ? { models: codex.models.length } : null,
         tailnet: tailnet ? { dnsName: tailnet.dnsName ?? null, ip: tailnet.ip, url: tailnetUrl(tailnet, PORT), https: Boolean(tailnet.httpsPort) } : null,
         phone: notify?.telegramChatId ? { label: notify.telegramChatLabel ?? 'linked', bot: notify.telegramBot ?? null } : notify?.telegramBot ? { label: null, bot: notify.telegramBot } : null,
         browser: checks.find((c) => c.name === 'Browser') ?? null,
@@ -3957,9 +3880,6 @@ const server = http.createServer(async (req, res) => {
         authMode: auth.mode,
         authAccount: auth.account ?? null,
         keychainLogin: keychain,
-        // Gateways currently up, so "what is Foreman actually using" is one
-        // request rather than a guess. Routes only — never a credential.
-        gateways: gatewayStatus(),
         // A running local Ollama is offered with no configuration at all; the
         // absence of this key is what "none detected" looks like.
         ollama: await discoverOllama().then((models) =>
@@ -3967,10 +3887,7 @@ const server = http.createServer(async (req, res) => {
         // Presence and sign-in state only — never the token.
         codex: await (async () => {
           const home = codexHome();
-          const auth = await readCodexAuth(home).catch(() => null);
-          const installed = await stat(path.join(home, 'auth.json')).then(() => true, () => false)
-            || await stat(path.join(home, 'config.toml')).then(() => true, () => false);
-          return installed ? { home, signedIn: Boolean(auth) } : null;
+          return await codexHomeUsed(home) ? { home, signedIn: (await codexStatusSoon(home)).state === 'ok' } : null;
         })(),
         instances,
       });
@@ -5254,12 +5171,10 @@ if (BIND === 'all') {
   }
 }
 
-// Gateways are children of this process; a hard exit would orphan them holding
-// loopback ports. Both signals a terminal or a supervisor sends are handled.
+// Both signals a terminal or a supervisor sends are handled.
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
     stopHealthLoop();
-    stopGateways();
     process.exit(0);
   });
 }

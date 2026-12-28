@@ -35,7 +35,7 @@ export function discoverOllama(timeoutMs = 1500): Promise<EndpointModel[] | null
  *
  * `apiKeyEnv` is deliberately absent: a daemon needs no credential — including
  * for `:cloud` models, which it signs for itself with its own key — and the
- * placeholder that satisfies the gateway invariant comes from
+ * placeholder that stands in for a key comes from
  * resolveProvider() rather than being invented here.
  */
 export function ollamaProvider(model?: string, host?: string): Extract<ProviderRef, { kind: 'openai-compatible' }> {

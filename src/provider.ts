@@ -10,16 +10,15 @@
  * environment has to name a credential for one to be used.
  *
  * `ANTHROPIC_BASE_URL` is honoured whatever credential the harness ends up
- * using. Put those two facts together and redirecting the base URL at a
- * translating gateway, while an ambient login is still reachable, sends a real
- * subscription token to whatever we proxy to. That is exfiltration, not a
- * failed request.
+ * using. Put those two facts together and pointing the base URL at another
+ * server, while an ambient login is still reachable, sends that server a real
+ * subscription token. That is exfiltration, not a failed request.
  *
  * So provider, credential and wire are ONE choice — a discriminated union, so
  * that "subscription login" and "custom base URL" cannot both be expressed —
  * and {@link providerEnv} enforces the invariant that makes the combination
- * safe: any non-native wire ships an explicit credential that outranks
- * anything ambient. See {@link GATEWAY_INVARIANT}.
+ * safe: an agent on a server that is not Anthropic's ships an explicit
+ * credential that outranks anything ambient. See {@link DIRECT_INVARIANT}.
  */
 import os from 'node:os';
 import path from 'node:path';
@@ -27,7 +26,7 @@ import crypto from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { defaultInstance } from './instance.js';
 import { ANTHROPIC_MODELS } from './anthropic-models.js';
-import { codexHome, isStale, readCodexAuth, refreshCodexAuth } from './codex.js';
+import { codexHome } from './codex.js';
 import { getSecret } from './secrets.js';
 import { discoverModels } from './models.js';
 import type { ModelPrice } from './prices.js';
@@ -36,30 +35,23 @@ import { isOpenAiHost, openaiPrice } from './openai-prices.js';
 import type { CostBasis, ProviderRef, ClaudeInstanceRef } from './types.js';
 
 /**
- * Anthropic's real endpoint. Set explicitly on gateway providers so a reused
- * environment (or a base URL inherited from the launching shell) can never
- * leave a native call pointed at a gateway, or the reverse.
+ * Anthropic's real endpoint. Set explicitly beside an Anthropic key, so a base
+ * URL inherited from the launching shell cannot send that key elsewhere.
  */
 export const ANTHROPIC_NATIVE_BASE_URL = 'https://api.anthropic.com';
-
-/**
- * Gateways bind a port the OS chooses, one process per active provider — see
- * gateway.ts. Deliberately not a fixed port: the value this was ported from is
- * 11434, which on a user's machine is Ollama's, and colliding with the thing
- * you proxy to is a poor first bug.
- */
 
 /** How an agent's requests reach a model. */
 export type Wire =
   | 'anthropic-native'
   /** Claude's format, straight to a server that is not Anthropic's: Ollama, OpenRouter, … */
   | 'anthropic-direct'
-  | 'gateway-openai' | 'gateway-codex';
+  /** The installed Codex, through yoke: Claude Code has no part in it. */
+  | 'codex';
 
 /**
  * Credentials Claude Code would find on its own, in precedence order. A
- * gateway provider must override every one of them: leaving any unset lets an
- * ambient login win and travel to the gateway's upstream.
+ * direct provider must override every one of them: leaving any unset lets an
+ * ambient login win and travel to that provider's server.
  *
  * `CLAUDE_CODE_OAUTH_TOKEN` and the API key vars are environment-level;
  * the config-dir store and the macOS Keychain are not, which is why the
@@ -85,8 +77,8 @@ const REROUTING_VARS = [
 /**
  * The one rule this module exists to keep, stated so a test can name it:
  *
- *   A non-native wire MUST carry an explicit, non-empty ANTHROPIC_API_KEY and
- *   an ANTHROPIC_BASE_URL pointing at the local gateway.
+ *   An agent on a server that is not Anthropic's MUST carry an explicit,
+ *   non-empty key for it, and the address it belongs to.
  *
  * Deleting the ambient variables is not sufficient. On macOS a Claude Code
  * subscription lives in a machine-wide Keychain item that no CLAUDE_CONFIG_DIR
@@ -94,8 +86,7 @@ const REROUTING_VARS = [
  * explicit key outranks it — which is exactly the mechanism `own-login` exists
  * to work around, used here in the opposite direction.
  */
-export const GATEWAY_INVARIANT =
-  'a gateway wire must set an explicit ANTHROPIC_API_KEY and point ANTHROPIC_BASE_URL at the gateway';
+export const DIRECT_INVARIANT = 'a direct connection needs a key and an address';
 
 /** A provider resolved against the environment and ready to dispatch. */
 export interface ResolvedProvider {
@@ -110,26 +101,16 @@ export interface ResolvedProvider {
   useDefaultConfig?: boolean;
   /** Claude Code executable; the SDK's bundled one when absent. */
   executable?: string;
-  /** The server that serves the model: what the gateway forwards to, or where a direct agent goes. Absent on the native wire. */
+  /** The server that serves the model: where a direct agent goes, and whose list of models and prices is read. Absent for Claude Code and a Codex login. */
   upstreamUrl?: string;
   /**
-   * The credential to hand the agent. Present for every wire except a
-   * `claude-code` provider using its own stored login, which is the one case
-   * where ambient resolution is the intent.
+   * The credential Foreman holds for it. Absent where the installed agent uses
+   * its own stored login: Claude Code's, or Codex's.
    */
   apiKey?: string;
   /** Concrete model id, where the provider pins one. */
   model?: string;
-  /**
-   * Codex only: the ChatGPT account the login belongs to. The gateway reads it
-   * from the token's own claims per request; this is the fallback for a token
-   * that carries none.
-   */
-  accountId?: string;
-  /**
-   * Codex only: the home a Codex of its own can be started in. Absent when the
-   * connection names an upstream, which only the gateway can send requests to.
-   */
+  /** On the `codex` wire: the home Codex is started in, whose sign-in pays. */
   codexHome?: string;
   /** An OpenAI key to sign {@link codexHome} in with, when that home is Foreman's own (see codex-key.ts). */
   codexKey?: string;
@@ -141,7 +122,7 @@ export interface ResolvedProvider {
   /**
    * What spending on this provider *is* — see {@link CostBasis}.
    *
-   * The SDK prices every response with Anthropic's table. Through a gateway
+   * The SDK prices every response with Anthropic's table. On another server
    * the token counts are real but the prices are not, so a dollar cap would be
    * enforced against fiction — and it does not merely mislead, it terminates
    * working runs. Anything but `priced` caps on turns and wall-clock instead.
@@ -257,47 +238,39 @@ export async function resolveProvider(ref: ProviderRef, root: string): Promise<R
     }
 
     case 'codex': {
+      // Whether it is installed and signed in is Codex's to say, and takes a
+      // moment to ask: codexStatus() does, where a run or a check needs it.
       const home = codexHome(ref.codexHome);
-      // Refresh here rather than at dispatch: a token that expires mid-mission
-      // fails every remaining turn, and the rotated refresh token is
-      // single-use, so the write has to happen where it can be persisted.
-      let auth = await readCodexAuth(home);
-      if (auth && isStale(auth)) auth = (await refreshCodexAuth(home, auth)) ?? auth;
-      const token = auth?.OPENAI_API_KEY || auth?.tokens?.access_token;
-      const problem = auth
-        ? (token ? undefined : `${home}/auth.json holds no usable credential — run \`codex login\``)
-        : `no Codex login at ${home}/auth.json — run \`codex login\``;
       return {
         kind: ref.kind,
-        wire: 'gateway-codex',
+        wire: 'codex',
         ...basis('unpriced'),
         label: `Codex · ${home}`,
         configDir: ownedConfigDir(root, ref.id),
-        upstreamUrl: ref.upstreamUrl ?? 'https://chatgpt.com/backend-api',
-        apiKey: token,
-        accountId: auth?.tokens?.account_id,
-        codexHome: ref.upstreamUrl ? undefined : home,
+        codexHome: home,
         model: ref.model,
-        problem,
+        problem: ref.upstreamUrl
+          ? `this Codex connection names a server of its own (${ref.upstreamUrl}), which is no longer supported — use the Codex connection found on this machine`
+          : undefined,
       };
     }
 
     case 'openai-compatible': {
-      // A local Ollama needs no credential at all; the gateway still requires
-      // a non-empty key downstream (see GATEWAY_INVARIANT), so a placeholder
+      // A local Ollama needs no credential at all; the agent still requires a
+      // non-empty one (see DIRECT_INVARIANT), so a placeholder
       // stands in. It is never sent as a real secret — the upstream ignores it.
       const key = ref.apiKeyEnv || ref.needsKey
         ? await providerKey(root, ref.id, ref.apiKeyEnv)
         : 'no-key-required';
       const upstreamUrl = normalizeOpenAiBaseUrl(ref.baseUrl);
-      // OpenAI does not accept Claude's format. Codex takes its key instead;
-      // the gateway serves the roles that do not run as Codex yet.
+      // OpenAI does not accept Claude's format. Codex takes its key instead,
+      // and Codex talks to api.openai.com only, not to a regional address.
       const openAi = isOpenAiHost(upstreamUrl);
+      const regional = openAi && new URL(upstreamUrl).hostname !== 'api.openai.com';
       return {
         kind: ref.kind,
-        wire: openAi ? 'gateway-openai' : 'anthropic-direct',
-        // Codex talks to api.openai.com and nowhere else, so not to a regional address.
-        ...(openAi && key && new URL(upstreamUrl).hostname === 'api.openai.com'
+        wire: openAi ? 'codex' : 'anthropic-direct',
+        ...(openAi && key && !regional
           ? { codexHome: keyCodexHome(root, ref.id), codexKey: key } : {}),
         // An endpoint on this machine is the operator's own hardware and
         // costs nothing per token. Anything reachable only over the network
@@ -310,7 +283,8 @@ export async function resolveProvider(ref: ProviderRef, root: string): Promise<R
         upstreamUrl,
         apiKey: key,
         model: ref.model,
-        problem: key ? undefined : missingKey(ref.apiKeyEnv),
+        problem: !key ? missingKey(ref.apiKeyEnv)
+          : regional ? `${new URL(upstreamUrl).hostname} cannot be used: Codex, which runs OpenAI's models here, reaches only api.openai.com` : undefined,
       };
     }
   }
@@ -341,10 +315,10 @@ function missingKey(apiKeyEnv?: string): string {
 }
 
 /**
- * Normalises a user-supplied OpenAI-compatible base URL to the host root the
- * gateway appends `/v1/...` to. Tolerates a pasted `/v1` suffix, trailing
+ * Normalises a user-supplied base URL to the host root that `/v1/...` is
+ * appended to. Tolerates a pasted `/v1` suffix, trailing
  * slashes, and a scheme-less paste (which would otherwise throw inside the
- * gateway's `new URL()` and take the agent down on its first call).
+ * `new URL()` and take the agent down on its first call).
  */
 export function normalizeOpenAiBaseUrl(url: string): string {
   let base = url.trim();
@@ -453,9 +427,8 @@ export interface AgentEnv {
   env?: Record<string, string | undefined>;
   pathToClaudeCodeExecutable?: string;
   /**
-   * Set when this connection is Codex and this machine can run Codex itself,
-   * through yoke (see yoke-worker.ts). Not an option of `query()`: take it off
-   * with {@link queryEnv} there.
+   * Set when this connection is Codex: the agent is then Codex itself, run
+   * through yoke (see yoke-worker.ts), and never `query()`.
    */
   codex?: CodexRoute;
   /**
@@ -492,7 +465,7 @@ export function queryEnv({ codex: _, direct: __, ...options }: AgentEnv): Omit<A
  * process.env is spread first: dropping it would strip PATH and HOME along
  * with the credentials.
  *
- * @throws if the result would violate {@link GATEWAY_INVARIANT}. That is a
+ * @throws if the result would violate {@link DIRECT_INVARIANT}. That is a
  * programming error rather than a user error, and the failure mode it guards
  * against is a leaked token, so it fails loudly instead of degrading.
  */
@@ -509,7 +482,12 @@ export const SERVER_ONLY_VARS = [
   'FOREMAN_AUTH_MODE', 'FOREMAN_CLAUDE_CONFIG_DIR', 'FOREMAN_CLAUDE_EXECUTABLE', 'FOREMAN_NO_TELEGRAM', 'FOREMAN_LOG',
 ];
 
-export function providerEnv(p: ResolvedProvider, gatewayUrl?: string): AgentEnv {
+export function providerEnv(p: ResolvedProvider): AgentEnv {
+  if (p.wire === 'codex') {
+    if (!p.codexHome) throw new Error(p.problem ?? 'this connection has no Codex to run in');
+    // No environment: an agent started as Claude Code by mistake would not find its way to anything.
+    return { env: {}, codex: { home: p.codexHome, model: p.model } };
+  }
   const env: Record<string, string | undefined> = { ...process.env };
   for (const v of SERVER_ONLY_VARS) delete env[v];
   if (p.kind === 'claude-code' && p.useDefaultConfig) delete env.CLAUDE_CONFIG_DIR;
@@ -528,11 +506,11 @@ export function providerEnv(p: ResolvedProvider, gatewayUrl?: string): AgentEnv 
       delete env.CLAUDE_CODE_OAUTH_TOKEN;
       env.ANTHROPIC_BASE_URL = ANTHROPIC_NATIVE_BASE_URL;
     }
-  } else if (p.wire === 'anthropic-direct') {
-    // The same rule as a gateway's, with the key as a bearer token: that is
-    // what Ollama and OpenRouter read. A token outranks a stored login, and
+  } else {
+    // See DIRECT_INVARIANT. The key goes as a bearer token: that is what
+    // Ollama and OpenRouter read. A token outranks a stored login, and
     // the API key is blank rather than absent so that nothing fills it in.
-    if (!p.apiKey || !p.upstreamUrl) throw new Error(`a direct connection needs a key and an address (provider: ${p.kind})`);
+    if (!p.apiKey || !p.upstreamUrl) throw new Error(`${DIRECT_INVARIANT} (provider: ${p.kind})`);
     for (const v of [...AMBIENT_CREDENTIAL_VARS, ...REROUTING_VARS]) delete env[v];
     env.ANTHROPIC_AUTH_TOKEN = p.apiKey;
     env.ANTHROPIC_API_KEY = '';
@@ -541,19 +519,6 @@ export function providerEnv(p: ResolvedProvider, gatewayUrl?: string): AgentEnv 
     // name in Foreman, and the server bills the call.
     env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE = '1';
     pinAliases(env, p.model);
-  } else {
-    // Gateway wires. Every ambient credential is displaced by an explicit one
-    // — see GATEWAY_INVARIANT for why deleting them is not enough.
-    for (const v of AMBIENT_CREDENTIAL_VARS) delete env[v];
-    env.ANTHROPIC_API_KEY = p.apiKey;
-    env.ANTHROPIC_BASE_URL = gatewayUrl;
-
-    pinAliases(env, p.model);
-    if (p.model) env.LLM_GATEWAY_DEFAULT_MODEL = p.model;
-
-    if (!env.ANTHROPIC_API_KEY || !gatewayUrl) {
-      throw new Error(`${GATEWAY_INVARIANT} (provider: ${p.kind})`);
-    }
   }
 
   const out: AgentEnv = { env, ...(p.wire === 'anthropic-direct' && { direct: true as const }) };
@@ -599,7 +564,7 @@ function pinAliases(env: Record<string, string | undefined>, model: string | und
  */
 export function providerProblem(p: ResolvedProvider): string | null {
   if (p.problem) return p.problem;
-  if (p.wire !== 'anthropic-native' && !p.apiKey) return GATEWAY_INVARIANT;
+  if (p.wire === 'anthropic-direct' && !p.apiKey) return DIRECT_INVARIANT;
   return null;
 }
 
@@ -607,14 +572,14 @@ export function providerProblem(p: ResolvedProvider): string | null {
  * A role's resolved provider, carrying the model the role will actually run.
  *
  * `providerEnv()` pins the SDK's three aliases — haiku, sonnet, opus — to the
- * provider's `model`, because through a gateway an alias would otherwise go
- * upstream as a literal `claude-*` id the endpoint has never heard of. A
+ * provider's `model`, because on another server an alias would otherwise go
+ * out as a literal `claude-*` id the endpoint has never heard of. A
  * per-role provider (the machine's own Ollama, or Codex) arrives with no
  * `model` of its own: the choice lives on the run, per role. So the aliases
  * were left unpinned, and the one call that still used one — the run title,
  * on the haiku alias — went out as `claude-haiku-4-5-…` and 404'd four times
  * while the mission itself ran fine. The role's model is the right value for
- * every alias on that role's gateway; an empty choice ("inherit") leaves the
+ * every alias on that role's server; an empty choice ("inherit") leaves the
  * provider as it was.
  */
 export function withRoleModel(p: ResolvedProvider, roleModel?: string): ResolvedProvider {

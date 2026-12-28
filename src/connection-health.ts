@@ -9,10 +9,9 @@
  * and keeps the answer, so a list, a picker or a footer reads a cache.
  *
  * The probes are not new. Each is the check that already existed somewhere —
- * `dirHasCredentials` and `detectAuth` for Claude Code, `readCodexAuth` and
- * `isStale` for Codex, `resolveProvider`'s `problem` for a missing key,
- * `discoverModels` for an endpoint, `gatewayStatus().broken` for a crash-looping
- * gateway — relocated behind one verdict. Nothing here resolves a provider
+ * `dirHasCredentials` and `detectAuth` for Claude Code, `codexStatus` for
+ * Codex, `resolveProvider`'s `problem` for a missing key, `discoverModels` for
+ * an endpoint — relocated behind one verdict. Nothing here resolves a provider
  * differently from dispatch: a health check that disagreed with the run path
  * would be worse than none.
  *
@@ -22,9 +21,8 @@
  */
 import { createHash } from 'node:crypto';
 import { claudeFormatProblem } from './claude-format.js';
-import { codexHome, codexModels, isStale, readCodexAuth, refreshCodexAuth } from './codex.js';
+import { codexHome, codexStatus, type CodexStatusOptions } from './codex.js';
 import { listConnections } from './connections.js';
-import { gatewayStatus } from './gateway.js';
 import { discoverModels, type EndpointModel } from './models.js';
 import { detectAuth, dirHasCredentials, readAccount } from './preflight.js';
 import { normalizeOpenAiBaseUrl, providerProblem, resolveProvider, type ResolvedProvider } from './provider.js';
@@ -54,15 +52,10 @@ const ok = (detail: string, models?: number): Verdict =>
 // ---------------------------------------------------------------------------
 
 export interface CheckOptions {
-  /**
-   * An explicit Test, not the background loop. The one difference: a stale
-   * Codex token is refreshed now, which spends its single-use refresh token
-   * and rewrites Codex's own `auth.json`. The loop never does that — a token
-   * rotated underneath a `codex` session the operator has open in a terminal
-   * logs that session out — so in the loop a stale token is reported as
-   * "refreshes on next use", which is exactly what resolution will do.
-   */
+  /** An explicit Test, not the background loop: Codex is asked now, rather than its last answer read. */
   active?: boolean;
+  /** For tests: the yoke Codex is asked through. */
+  load?: CodexStatusOptions['load'];
 }
 
 /**
@@ -91,7 +84,7 @@ async function probe(c: Connection, root: string, opts: CheckOptions): Promise<V
     case 'claude-code':
       return claudeVerdict(await resolveProvider(ref, root));
     case 'codex':
-      return codexVerdict(ref, opts);
+      return codexVerdict(ref, root, opts);
     case 'anthropic-api': {
       const resolved = await resolveProvider(ref, root);
       const problem = providerProblem(resolved);
@@ -104,9 +97,12 @@ async function probe(c: Connection, root: string, opts: CheckOptions): Promise<V
     case 'openai-compatible': {
       const resolved = await resolveProvider(ref, root);
       const problem = providerProblem(resolved);
-      if (problem) return { state: 'no-key', detail: problem };
-      const broken = brokenGateway('openai', resolved.upstreamUrl);
-      if (broken) return { state: 'broken-gateway', detail: broken };
+      if (problem) return { state: resolved.apiKey ? 'unsupported' : 'no-key', detail: problem };
+      if (resolved.wire === 'codex') {
+        // The key is used by the installed Codex. Signing it in waits for a run.
+        const codex = await codexStatus(codexHome(), asking(opts));
+        if (codex.state === 'no-codex') return { state: 'no-codex', detail: codex.detail ?? 'Codex cannot be used' };
+      }
       const upstream = resolved.upstreamUrl ?? normalizeOpenAiBaseUrl(ref.baseUrl);
       const [models, format] = await Promise.all([
         probeEndpoint(ref, resolved, PROBE_TIMEOUT_MS, c.id),
@@ -161,40 +157,15 @@ async function accountLine(configDir: string): Promise<string> {
   return acct.email ? `signed in as ${acct.email} · subscription pays` : 'signed in · subscription pays';
 }
 
-async function codexVerdict(ref: Extract<ProviderRef, { kind: 'codex' }>, opts: CheckOptions): Promise<Verdict> {
-  const home = codexHome(ref.codexHome);
-  let auth = await readCodexAuth(home);
-  if (!auth) return { state: 'stale-login', detail: `no Codex login at ${home}/auth.json — run \`codex login\`` };
-  const models = (await codexModels(home).catch(() => [])).length || undefined;
+const asking = ({ active, load }: CheckOptions): CodexStatusOptions =>
+  ({ ...(active && { maxAgeMs: 0 }), ...(load && { load }) });
 
-  let detail: string;
-  if (auth.OPENAI_API_KEY) {
-    detail = 'API key';
-  } else if (!isStale(auth)) {
-    detail = 'signed in · ChatGPT plan';
-  } else if (!auth.tokens?.refresh_token) {
-    return { state: 'stale-login', detail: 'the login has expired and holds no refresh token — run `codex login`' };
-  } else if (opts.active) {
-    // Serialized per home in codex.ts, so this cannot race a dispatch.
-    const fresh = await refreshCodexAuth(home, auth);
-    if (!fresh) return { state: 'stale-login', detail: 'the login could not be refreshed — run `codex login`' };
-    auth = fresh;
-    detail = 'signed in · ChatGPT plan · token refreshed';
-  } else {
-    detail = 'signed in · ChatGPT plan · token refreshes on next use';
-  }
-
-  const broken = brokenGateway('codex', ref.upstreamUrl ?? 'https://chatgpt.com/backend-api');
-  if (broken) return { state: 'broken-gateway', detail: broken };
-  return ok(models ? `${detail} · ${models} models` : detail, models);
-}
-
-/** The reason a crash-looping gateway serving this upstream gave, if one is. */
-function brokenGateway(mode: 'openai' | 'codex', upstream: string | undefined): string | null {
-  if (!upstream) return null;
-  const want = normalizeOpenAiBaseUrl(upstream);
-  const g = gatewayStatus().find((x) => x.broken && x.mode === mode && normalizeOpenAiBaseUrl(x.upstream) === want);
-  return g?.broken ?? null;
+async function codexVerdict(ref: Extract<ProviderRef, { kind: 'codex' }>, root: string, opts: CheckOptions): Promise<Verdict> {
+  const resolved = await resolveProvider(ref, root);
+  if (resolved.problem) return { state: 'unsupported', detail: resolved.problem };
+  const { state, detail, models } = await codexStatus(codexHome(ref.codexHome), asking(opts));
+  if (state !== 'ok') return { state, detail: detail ?? 'Codex cannot be used' };
+  return ok(`signed in${models.length ? ` · ${models.length} models` : ''}`, models.length || undefined);
 }
 
 function hostOf(url: string): string {
@@ -378,7 +349,7 @@ let ticking = false;
 
 /**
  * Starts the background refresh: once now, then every `intervalMs`. The timer
- * is unref'd, like the gateway reaper, so it never holds the process open.
+ * is unref'd, so it never holds the process open.
  * A tick that would overlap a slow previous one is skipped rather than queued.
  */
 export function startHealthLoop(root: string, intervalMs = 60_000): void {
@@ -397,7 +368,7 @@ export function startHealthLoop(root: string, intervalMs = 60_000): void {
   loop.unref();
 }
 
-/** Stops the background refresh. Called at shutdown beside stopGateways(). */
+/** Stops the background refresh. Called at shutdown. */
 export function stopHealthLoop(): void {
   if (loop) {
     clearInterval(loop);

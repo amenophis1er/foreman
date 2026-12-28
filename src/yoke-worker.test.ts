@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readdir, realpath, stat, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { codexWorker, sdkUsage, yokeProblem, type CodexWorkerOptions, type YokeEvent, type YokeRunOptions } from './yoke-worker.js';
+import { codexWorker, sdkUsage, type CodexWorkerOptions, type YokeEvent, type YokeRunOptions } from './yoke-worker.js';
 import { MissionRun, normalizeUsage } from './orchestrator.js';
 import { REVIEWER_TOOL_POLICY } from './crew.js';
 import type { RunMeta } from './types.js';
@@ -67,7 +67,7 @@ test('it is started inside the sandbox agreed on, with the project\'s instructio
   assert.deepEqual(seen.options?.sandbox, { network: true, write: [granted], temp: false });
   assert.equal(seen.options?.session, 's0');
   assert.match(seen.options?.systemPrompt ?? '', /^CHARTER[\s\S]*do not commit[\s\S]*from CLAUDE\.md:\n\nUse tabs\./);
-  assert.deepEqual(seen.env, { PORT: undefined, CODEX_HOME: '/codex', TMPDIR: `${dir}/.foreman/work/tmp`, npm_config_cache: `${dir}/.foreman/work/npm-cache` });
+  assert.deepEqual(seen.env, { PORT: undefined, OPENAI_BASE_URL: undefined, CODEX_API_KEY: undefined, CODEX_ACCESS_TOKEN: undefined, CODEX_HOME: '/codex', TMPDIR: `${dir}/.foreman/work/tmp`, npm_config_cache: `${dir}/.foreman/work/npm-cache` });
   assert.ok('PORT' in seen.env!);
   assert.ok((await stat(seen.env!.TMPDIR!)).isDirectory());
 });
@@ -109,17 +109,6 @@ test('interrupt aborts the run', async () => {
   });
   setTimeout(() => void q.interrupt(), 5);
   assert.equal((await all(q)).at(-1).is_error, true);
-});
-
-test('a machine that cannot run it says why before a worker is started', async () => {
-  assert.match(await yokeProblem('/codex', undefined, async () => { throw new Error('no yoke'); }) ?? '', /no yoke/);
-  const having = (...found: { id: string; path: string; version: string; testedVersion: string; versionIs: string; can: { gate: string; readOnly?: boolean; mcpServers?: boolean; send?: boolean } }[]) =>
-    yokeProblem('/codex', undefined, async () => ({ runner: () => { throw new Error('not run'); }, detect: async () => found }));
-  assert.match(await having() ?? '', /not installed/);
-  const old = { id: 'codex', path: '/none', version: '0.1', testedVersion: '0.2', versionIs: 'older', can: { gate: 'partial', readOnly: true, mcpServers: true, send: true } };
-  assert.match(await having(old) ?? '', /every call/);
-  assert.equal(await having({ ...old, version: '0.2-alpha.1', can: { ...old.can, gate: 'every-call' } }), null);
-  assert.match(await having({ ...old, can: { gate: 'every-call' } }) ?? '', /too old/);
 });
 
 type Scripted = {
@@ -187,27 +176,21 @@ test('runWorker drives it: model, gate, progress, continuation, follow-up and us
   assert.match(run.gitLine(), /workers cannot commit/);
 });
 
-test('each agent runs the way of the connection it is on', () => {
-  const make = (worker?: string, toolPolicy?: RunMeta['toolPolicy']) => new MissionRun({
-    id: 'r', projectId: 'p', projectName: 'p', folder: '/p', mission: 'm', budgetUsd: 1, costUsd: 0, status: 'running',
-    startedAt: 0, workers: [], toolPolicy,
-  } as unknown as RunMeta, () => {}, () => {}, { director: {}, worker: worker ? { codex: { home: worker } } : {} }) as unknown as {
-    codexFor(w: { engine?: 'codex' }, resume?: string, overrides?: Record<string, unknown>): { home: string } | undefined;
+test('Codex is not started where the project\'s rule for Bash leaves it no way to work', async () => {
+  const ok = events({ type: 'text', text: 'fine' }, { type: 'done', status: 'success' });
+  const outcome = async (Bash: 'deny' | 'ask' | undefined, overrides?: Record<string, unknown>) => {
+    const { run, runs } = await scripted(ok, { toolPolicy: Bash && { Bash } } as Partial<RunMeta>);
+    const { report, isError } = await run.launchWorker('worker-1', 'x', undefined, overrides).promise;
+    assert.equal(isError, runs.length === 0);
+    return isError ? report : 'ran';
   };
-  const run = make('/codex');
-  const other = { codex: { home: '/other' } };
-  assert.equal(run.codexFor({})?.home, '/codex');
-  assert.equal(run.codexFor({ engine: 'codex' }, 's')?.home, '/codex', 'its own session goes on');
-  assert.equal(run.codexFor({}, 's'), undefined, 'a Claude Code session stays with Claude Code');
-  assert.equal(run.codexFor({}, undefined, { crewPresetId: 'c', toolPolicy: REVIEWER_TOOL_POLICY })?.home, '/codex', 'a reviewer on the workers\' connection');
-  assert.equal(run.codexFor({}, undefined, { env: {} }), undefined, 'a retry or a reviewer that is on Claude');
-  assert.equal(run.codexFor({}, undefined, { env: other })?.home, '/other', 'one on another Codex');
-  assert.equal(make().codexFor({}, undefined, { env: other })?.home, '/other', 'also when the workers are on Claude');
-  assert.equal(run.codexFor({}, undefined, { toolPolicy: { Bash: 'deny' } }), undefined, 'a role without a shell that may edit');
-  assert.equal(make('/codex', { Bash: 'deny' }).codexFor({}, undefined, { toolPolicy: REVIEWER_TOOL_POLICY }), undefined, 'a project without Bash');
-  assert.equal(make('/codex', { Bash: 'ask' }).codexFor({}, undefined, { toolPolicy: REVIEWER_TOOL_POLICY }), undefined, 'a reviewer where Bash is asked about');
-  assert.equal(make('/codex', { Bash: 'ask' }).codexFor({})?.home, '/codex', 'a worker there is asked about');
-  assert.equal(make().codexFor({}), undefined, 'no Codex connection, or the trial is off');
+  const reviewer = { toolPolicy: REVIEWER_TOOL_POLICY };
+  assert.equal(await outcome(undefined, reviewer), 'ran');
+  assert.equal(await outcome('ask'), 'ran', 'a worker there is asked about');
+  assert.match(await outcome('ask', reviewer), /asks about shell commands/);
+  assert.match(await outcome('deny'), /denies shell commands.*choose a connection that is not Codex/);
+  assert.match(await outcome('deny', reviewer), /denies shell commands/);
+  assert.match(await outcome(undefined, { toolPolicy: { Bash: 'deny' } }), /shell commands/, 'a role without a shell that may edit');
 });
 
 /** A run whose Codex is `script`, with what it was asked to run. */
@@ -339,14 +322,16 @@ test('an open call keeps a worker alive, but not for ever, and is not logged', a
   assert.match((await w.promise).report, /STALLED[\s\S]*30 minute/);
 });
 
-test('a Codex session is not handed to Claude Code when the trial is off again', async () => {
-  const run = new MissionRun({
-    id: 'r', projectId: 'p', projectName: 'p', folder: '/p', mission: 'm', budgetUsd: 1, costUsd: 0, status: 'running', startedAt: 0,
-    workers: [{ id: 'worker-1', status: 'done', costUsd: 0, task: 't', sessionId: 's', engine: 'codex' }],
-  } as unknown as RunMeta, () => {}, () => {}, { director: {}, worker: {} }) as unknown as {
-    runWorker(id: string, prompt: string, resume?: string): Promise<{ report: string; isError: boolean }>;
-  };
-  const out = await run.runWorker('worker-1', 'go on', 's');
-  assert.equal(out.isError, true);
-  assert.match(out.report, /cannot be continued/);
+test('a session is not handed to the other program when its connection changed', async () => {
+  for (const [engine, worker, now] of [['codex', {}, 'Claude Code'], [undefined, { codex: { home: '/codex' } }, 'Codex']] as const) {
+    const run = new MissionRun({
+      id: 'r', projectId: 'p', projectName: 'p', folder: '/p', mission: 'm', budgetUsd: 1, costUsd: 0, status: 'running', startedAt: 0,
+      workers: [{ id: 'worker-1', status: 'done', costUsd: 0, task: 't', sessionId: 's', engine }],
+    } as unknown as RunMeta, () => {}, () => {}, { director: {}, worker }) as unknown as {
+      runWorker(id: string, prompt: string, resume?: string): Promise<{ report: string; isError: boolean }>;
+    };
+    const out = await run.runWorker('worker-1', 'go on', 's');
+    assert.equal(out.isError, true);
+    assert.match(out.report, new RegExp(`now runs as ${now}, so it cannot be continued`));
+  }
 });

@@ -11,6 +11,12 @@ import { createHash } from 'node:crypto';
 import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
+/**
+ * Variables that would have Codex use another server or another sign-in than
+ * its home's: a key must reach only the server it belongs to.
+ */
+export const CODEX_REROUTING: Readonly<Record<string, undefined>> = { OPENAI_BASE_URL: undefined, CODEX_API_KEY: undefined, CODEX_ACCESS_TOKEN: undefined };
+
 const MARK = 'signed-in-by-foreman';
 const markOf = (key: string) => createHash('sha256').update(key).digest('hex');
 
@@ -33,7 +39,7 @@ async function signIn(codexPath: string, home: string, key: string): Promise<str
     await chmod(home, 0o700);
     const code = await new Promise<number | null>((resolve, reject) => {
       const child = spawn(codexPath, ['login', '--with-api-key'], {
-        env: { ...process.env, CODEX_HOME: home }, stdio: ['pipe', 'ignore', 'ignore'], timeout: 30_000,
+        env: { ...process.env, ...CODEX_REROUTING, CODEX_HOME: home }, stdio: ['pipe', 'ignore', 'ignore'], timeout: 30_000,
       });
       child.on('error', reject);
       child.on('close', resolve);

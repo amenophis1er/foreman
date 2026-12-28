@@ -36,10 +36,10 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "scripts": {
-    "test": "node --import tsx --test src/*.test.ts src/gateway/*.test.ts src/notify/*.test.ts",
+    "test": "node --import tsx --test src/*.test.ts src/notify/*.test.ts",
     "start": "tsx src/server.ts",
     "dev": "node scripts/dev.mjs",
     "ui:dev": "npm --prefix ui run dev",

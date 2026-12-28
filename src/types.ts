@@ -137,11 +137,11 @@ export type ProviderRef =
       id: string;
       /** CODEX_HOME; `~/.codex` when absent. */
       codexHome?: string;
-      /** Codex inference backend; the public one when absent. */
+      /** A backend of its own. No longer supported: a record that names one is refused with that reason. */
       upstreamUrl?: string;
       model?: string;
     }
-  /** Anything speaking OpenAI Chat Completions: Ollama, OpenRouter, vLLM, … */
+  /** A server with an address: Ollama, OpenRouter and others that accept Claude's API format, or OpenAI. */
   | {
       kind: 'openai-compatible';
       id: string;
@@ -212,8 +212,10 @@ export interface ConnectionPin {
  * so a picker or a footer reads it instead of probing on a page load.
  */
 export interface ConnectionHealth {
-  state: 'ok' | 'stale-login' | 'unreachable' | 'no-key' | 'broken-gateway'
-    /** The server answers, but not in Claude's API format, so no agent can run on it. */
+  state: 'ok' | 'stale-login' | 'unreachable' | 'no-key'
+    /** Codex is missing here, or is one that cannot be used. */
+    | 'no-codex'
+    /** No agent can run on it: the server does not accept Claude's API format, or Codex cannot reach it. */
     | 'unsupported';
   /** One line, safe to show: "run `codex login`", "cannot reach 127.0.0.1:11434". Never a secret. */
   detail: string;
@@ -283,7 +285,7 @@ export function costBasisOf(meta: { costBasis?: CostBasis; metered?: boolean }):
  * `priced` wins outright: if any part of the run bills real dollars, the
  * dollar cap must still arm, because the alternative is an uncapped run
  * spending genuine money. It is not a *precise* figure on a mixed run — the
- * SDK prices the gateway role's tokens with Anthropic's table too, so the
+ * SDK prices another server's tokens with Anthropic's table too, so the
  * total overstates — but overstating a real bill is a safe error in a way
  * that ignoring one is not. A per-role price table is what fixes it properly.
  *
@@ -303,7 +305,7 @@ export function isPriced(meta: { costBasis?: CostBasis; metered?: boolean }): bo
 
 /**
  * Real token usage. `costUsd` is notional on a subscription plan and
- * fictional through a gateway (the SDK prices foreign tokens with
+ * fictional on another server (the SDK prices foreign tokens with
  * Anthropic's rate table) — token counts are what actually moved on any
  * provider, so this is what an unmetered run's meter should show instead of
  * a dollar figure nobody billed.

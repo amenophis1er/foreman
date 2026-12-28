@@ -32,7 +32,7 @@ export interface EndpointModel {
    * Per-token rates, where the endpoint publishes them (OpenRouter does).
    *
    * This is the only price Foreman will ever put a dollar sign on for a
-   * gateway run: it comes from the party that sends the bill. Absent means
+   * run on another server: it comes from the party that sends the bill. Absent means
    * unpriced, and unpriced is left saying so — see prices.ts.
    */
   price?: ModelPrice;

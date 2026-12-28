@@ -101,7 +101,7 @@ export function ChatBar({ value, onChange, onSend, onStop, busy, disabled, disab
       <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--sp-2)' }}>
         {/* Who is answering, always. A conversation with no visible model or
             provider left the human unable to tell Sonnet on their subscription
-            from a local model through a gateway — which decides both the
+            from a local model — which decides both the
             quality of the advice and who pays for it. */}
         <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
           title={who ? `${who.model} via ${who.provider}${conn ? ` (connection: ${conn.name})` : ''}` : undefined}>

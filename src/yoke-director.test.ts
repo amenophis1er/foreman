@@ -251,11 +251,13 @@ test('the account\'s limit pauses the run; it is not a failure', async () => {
   assert.match(events.find((e) => e.event === 'usage_limit')?.data.text, /Codex account/);
 });
 
-test('in a project that denies Bash the director stays with Claude Code', () => {
-  const make = (toolPolicy?: object) => (new MissionRun({ id: 'r', folder: '/f', workers: [], toolPolicy } as never, () => {}, () => {},
-    { director: { codex: { home: '/codex' } }, worker: {} } as never) as unknown as { directorCodex(): unknown }).directorCodex();
-  assert.ok(make());
-  assert.equal(make({ Bash: 'deny' }), undefined);
+test('in a project that denies Bash a Codex director is not started, and the run says why', async () => {
+  const events: { event: string; data: any }[] = [];
+  const meta = { id: 'r', folder: await mkdtemp(path.join(os.tmpdir(), 'foreman-deny-')), mission: 'm', budgetUsd: 1, costUsd: 0, workers: [], toolPolicy: { Bash: 'deny' } } as never;
+  const run = new MissionRun(meta, (event, data) => events.push({ event, data }), () => {}, { director: { codex: { home: '/codex', load: async () => { throw new Error('not started'); } } }, worker: {} } as never);
+  await run.start();
+  assert.equal(run.meta.status, 'error');
+  assert.match(events.find((e) => e.event === 'run_error')?.data.error, /director cannot run on Codex.*denies shell/);
 });
 
 test('for Claude Code a pushed message is handed over at once, and the end comes after what is queued', async () => {

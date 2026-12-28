@@ -28,7 +28,7 @@ const MAX_TITLE_CHARS = 60;
 
 /** A stuck subprocess must not leak; the title is optional, so give up early. */
 // Generous on purpose. Nothing waits on the title, and a slow first call on
-// a cloud gateway (test-4's kimi took 114 s to answer its first turn) is not
+// a cloud server (test-4's kimi took 114 s to answer its first turn) is not
 // a reason to leave a run named by its brief for good.
 const TIMEOUT_MS = 150_000;
 

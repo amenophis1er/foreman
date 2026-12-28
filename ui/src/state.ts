@@ -146,7 +146,7 @@ export type ProviderRef =
  * Mirrors `ConnectionHealth` in src/types.ts.
  */
 export type ConnectionHealth = {
-  state: 'ok' | 'stale-login' | 'unreachable' | 'no-key' | 'broken-gateway' | 'unsupported';
+  state: 'ok' | 'stale-login' | 'unreachable' | 'no-key' | 'no-codex' | 'unsupported';
   /** One line, safe to show. */
   detail: string;
   models?: number;
@@ -391,7 +391,7 @@ export type RunView = {
   runStatus: Status;
   mission: string;
   /**
-   * What this run's spend is. Through a gateway the SDK prices foreign tokens
+   * What this run's spend is. On another server the SDK prices foreign tokens
    * with Anthropic's table, so a dollar figure is fiction and the meter shows
    * what is true instead — tokens and turns. `unpriced` additionally says the
    * spend is real but untracked, which `free` must never be confused with.

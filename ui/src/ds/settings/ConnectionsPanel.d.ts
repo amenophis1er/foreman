@@ -14,7 +14,7 @@ export type ProviderRef =
 
 /** Last observed usability. Mirrors `ConnectionHealth` in src/types.ts. */
 export interface ConnectionHealth {
-  state: 'ok' | 'stale-login' | 'unreachable' | 'no-key' | 'broken-gateway' | 'unsupported';
+  state: 'ok' | 'stale-login' | 'unreachable' | 'no-key' | 'no-codex' | 'unsupported';
   /** One line, safe to show: "run `codex login`", "cannot reach 127.0.0.1:11434". */
   detail: string;
   models?: number;

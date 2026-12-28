@@ -15,10 +15,11 @@ dashboard, or from your phone, or from nowhere at all: every question the crew
 could ask has an unattended default, every run has a budget it cannot cross,
 and every file it touched is on record when you return.
 
-The agents are real [Claude Agent SDK] sessions. The models behind them can be
-Anthropic's, or anything that speaks OpenAI's wire: a local Ollama, Ollama
-Cloud, OpenRouter, vLLM, a Codex login. Foreman never holds a credential it did
-not find already on your machine.
+The agents are real [Claude Agent SDK] sessions, or the Codex installed on your
+machine. The models behind them can be Anthropic's, OpenAI's, or those of any
+server that accepts Claude's API format: a local Ollama, Ollama Cloud,
+OpenRouter, vLLM. Foreman uses the logins already on
+your machine, and stores a key only when you give it one.
 
 Foreman grew out of [claude-golden-eye]'s director mode. Same doctrine —
 one director, scoped workers, independent verification — but the agents are
@@ -42,7 +43,7 @@ that blocks a run sits above the transcript, answerable right there.
 
 ## Install
 
-Node 20 or newer, and a Claude Code login (or an API key) on the machine that
+Node 22 or newer, and a Claude Code login (or an API key) on the machine that
 will run it.
 
 ```sh
@@ -117,13 +118,16 @@ machine:
 |---|---|---|
 | Claude Code | its own login — subscription or `ANTHROPIC_API_KEY` | Anthropic |
 | Anthropic API | a key named by environment variable, never stored | Anthropic |
-| Codex | the `codex login` in `~/.codex` | OpenAI-compatible, through a local gateway |
+| Codex | its own login, which Foreman never opens — run `codex login` once | the installed Codex (0.180 or later) |
 | Custom endpoint | whatever the endpoint wants | Anthropic's format, straight to it: Ollama (local or cloud), OpenRouter, vLLM, LM Studio, … A server that does not accept that format cannot be used |
-| OpenAI API | an OpenAI key | the installed Codex, signed in with it in a home of its own; the director still goes through the local gateway |
+| OpenAI API | an OpenAI key | the installed Codex, signed in with it in a home of its own |
 
 The director and the workers can run on different providers; a mission on
 Sonnet with workers on a local model is one click in the composer, and the
 planner recommends pairings with a reason.
+
+Codex does everything through the shell. In a project whose rules deny `Bash` it
+cannot be used, and where they ask about it, it cannot plan or review.
 
 Settings → Provider chooses the project's default connection. Settings →
 Models can override that connection for a role; the model and its provider
@@ -284,7 +288,7 @@ closed.
 - **It is not an editor or a file manager.** Files shows diffs and artifacts,
   read-only, path-jailed to the project.
 - **It mints no credentials and reimplements no OAuth.** It reads what
-  `claude`, `codex` and your environment already hold. No key is ever
+  `claude` and your environment already hold, and leaves Codex's login to Codex. No key is ever
   returned by an API route or written to a project file.
 - **It never guesses a price**, and it never grants standing permissions
   from a phone.
@@ -307,7 +311,8 @@ src/orchestrator.ts    MissionRun: director, workers, budget, watchdogs, asks
 src/planner.ts         the planning conversation: ask_user, propose_mission, forks
 src/policy.ts          what auto-allows, what is denied, what asks — and the defaults
 src/provider.ts        provider + credential + wire, resolved once per role
-src/gateway/           the OpenAI-compatible gateway and its token ledger
+src/codex.ts           what the installed Codex says of itself · src/codex-gate.ts its rules
+src/yoke-worker.ts     Codex as director, worker, reviewer and planner
 src/notify.ts          the notification hub · src/notify/telegram.ts the bot
 src/deck.ts            baselines, diffs, artifacts · src/services.ts exposed servers
 src/store.ts           ~/.foreman: append-only event logs, atomic meta
@@ -327,7 +332,7 @@ result.
 ```sh
 npm ci && npm run setup      # dependencies, then the dashboard build
 npm start                    # serves http://localhost:4177
-npm test                     # 519 tests, node:test
+npm test                     # node:test
 npm run typecheck            # server and dashboard
 npm run dev                  # API + Vite together
 scripts/dev-restart.sh       # restarts the server only when nothing would be lost

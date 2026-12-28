@@ -1,7 +1,7 @@
 /**
  * What a token actually costs, from the endpoint that will actually bill it.
  *
- * The obvious way to price a gateway run is a table of vendor rates shipped
+ * The obvious way to price a run on another server is a table of vendor rates shipped
  * inside Foreman. This deliberately is not that. A table written from memory
  * is a fabricated number wearing a dollar sign, and the whole reason the cost
  * basis exists is that Foreman had been showing exactly that — Anthropic's

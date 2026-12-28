@@ -5,7 +5,7 @@
  * are picked together in every picker, but they travel separately — through
  * settings files, drafts, older builds and resumes — and once they drift a
  * mission fails on its first turn with an upstream 400 nobody chose: the
- * Claude alias `fable` sent through the Codex gateway, say, which then
+ * Claude alias `fable` sent to Codex, say, which then
  * answers that the model "is not supported when using Codex". Nothing was
  * checking that the provider actually serves the model.
  *

@@ -1,6 +1,5 @@
 /**
- * The mission's rules, for an agent that is Codex itself (run through yoke)
- * rather than Claude Code talking to OpenAI through the gateway.
+ * The mission's rules, for an agent that is Codex itself, run through yoke.
  *
  * policy.ts knows Claude Code's tools: `Write` and `Edit` with a `file_path`,
  * and a Bash whose working directory persists. Codex has neither. Its edits
@@ -27,6 +26,20 @@
 import path from 'node:path';
 import type { CanUseTool } from '@anthropic-ai/claude-agent-sdk';
 import { bashEscape, isClaudeSettings, isTempPath, tempDirDenial, underAnyRoot, WORK_DIR } from './policy.js';
+
+/**
+ * Why Codex cannot be used where the project has this rule for Bash, or null.
+ *
+ * Codex does everything through its shell, reading included. Where the human
+ * denies commands it could not open a file, and that rule is not ours to
+ * relax. Where they are asked about, an agent that only reads would raise a
+ * card for every look, and an "always" there would free the workers' too.
+ */
+export function codexShellProblem(bash: string | undefined, reads: boolean): string | null {
+  if (bash !== 'deny' && !(reads && bash === 'ask')) return null;
+  return `this project ${bash === 'deny' ? 'denies' : 'asks about'} shell commands (Bash), and Codex ${bash === 'deny' ? 'does everything' : 'reads files only'} ` +
+    'through them — allow Bash in the project\'s rules, or choose a connection that is not Codex';
+}
 
 /** A call as yoke's gate is asked about it (its `ToolCall`, the part used here). */
 export interface CodexCall {

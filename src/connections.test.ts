@@ -640,15 +640,15 @@ test('runsHolding: only running, pinned runs hold a connection, through any role
   assert.deepEqual(runsHolding('cn-c', runs), []);
 });
 
-test('foreignModelProblem: a catalogue model on a gateway wire is refused with what to pick', () => {
-  const said = foreignModelProblem('director', 'fable', 'gateway-codex', 'Codex · ~/.codex');
+test('foreignModelProblem: a catalogue model on another wire is refused with what to pick', () => {
+  const said = foreignModelProblem('director', 'fable', 'codex', 'Codex · ~/.codex');
   assert.match(said ?? '', /the director was given 'fable', an Anthropic model/);
   assert.match(said ?? '', /runs on Codex · ~\/.codex/);
   // The concrete id behind the alias is the same mistake.
-  assert.ok(foreignModelProblem('workers', 'claude-fable-5-1', 'gateway-openai', 'Ollama'));
+  assert.ok(foreignModelProblem('workers', 'claude-fable-5-1', 'anthropic-direct', 'Ollama'));
   // Not refused: a native wire, no model, or a model the catalogue does not claim.
   assert.equal(foreignModelProblem('director', 'fable', 'anthropic-native', 'Claude Code'), null);
-  assert.equal(foreignModelProblem('director', undefined, 'gateway-codex', 'Codex'), null);
-  assert.equal(foreignModelProblem('director', 'gpt-6-sol', 'gateway-codex', 'Codex'), null);
-  assert.equal(foreignModelProblem('director', 'someones/claude-tune', 'gateway-openai', 'OpenRouter'), null);
+  assert.equal(foreignModelProblem('director', undefined, 'codex', 'Codex'), null);
+  assert.equal(foreignModelProblem('director', 'gpt-6-sol', 'codex', 'Codex'), null);
+  assert.equal(foreignModelProblem('director', 'someones/claude-tune', 'anthropic-direct', 'OpenRouter'), null);
 });

@@ -36,7 +36,7 @@ import {
 import { BROWSER_OUTPUT, WORK_DIR, makePolicy, policyQueryOptions, type PendingPermission } from './policy.js';
 import { PLAYWRIGHT_MCP_CLI } from './browser.js';
 import { AMBIENT_CREDENTIAL_VARS, SERVER_ONLY_VARS, codexModel, queryEnv, type AgentEnv, type CodexRoute } from './provider.js';
-import { codexGate } from './codex-gate.js';
+import { codexGate, codexShellProblem } from './codex-gate.js';
 import { MessageStream } from './message-stream.js';
 import { CALL_OPEN, USED, codexDirector, codexWorker, yokeTools, type BrowserServer, type WorkerQuery } from './yoke-worker.js';
 import { generateRunTitle } from './title.js';
@@ -63,7 +63,7 @@ function emptyUsage(): TokenUsage {
  * Exported (pure, no `this`) so the accumulation is testable without
  * spinning up the Agent SDK: the shape it defends against is a message that
  * omits `usage` entirely, or reports it with some fields missing — both
- * observed across providers a gateway sits in front of — never a thrown
+ * observed across providers — never a thrown
  * error or a poisoned NaN that a partial sum would otherwise carry forever.
  */
 export function accumulateUsage(current: TokenUsage, raw: unknown): TokenUsage {
@@ -212,7 +212,7 @@ export async function ensureIgnoreLines(file: string, lines: readonly string[]):
 
 /**
  * Caps that hold whatever the provider is. A dollar budget is meaningless on a
- * local model and actively wrong through a gateway (the SDK prices foreign
+ * local model and actively wrong on another server (the SDK prices foreign
  * tokens with Anthropic's table), but "too many turns" and "too long" are true
  * everywhere — and a runaway agent is what a cap exists to stop, not a bill.
  */
@@ -230,7 +230,7 @@ const DEFAULT_MAX_TURNS = 150;
  * and those come apart badly on a free or unpriced run: 150 turns over a large
  * context is millions of tokens that nothing here was watching. It binds only
  * where dollars cannot — a priced run already has a real cap, and this one
- * must never end it first. Sized from the ledger, not from a hunch: cache
+ * must never end it first. Sized from finished runs, not from a hunch: cache
  * reads are most of a director loop's traffic, and finished missions on this
  * machine have run to 8–16M tokens total (a 5M figure was first proposed and
  * would have cut several of them short). 20M is clear of every honest run
@@ -972,10 +972,6 @@ export class MissionRun {
   private usageLimited = false;
   /** Director turns taken, for the cap that applies to every provider. */
   private turns = 0;
-  /** Gateway tokens seen since the last confirmed result. Never persisted. */
-  private interimUsage: TokenUsage = emptyUsage();
-  /** The ledger reading the interim is measured against. */
-  private ledgerBaseline: TokenUsage | null = null;
   /** The piles `meta.costUsd` is the sum of — see RunMeta.costParts. */
   private costParts: { native: number; rated: number };
   /** What each metered agent has used since it was started, all of it in the run's totals already. */
@@ -984,8 +980,6 @@ export class MissionRun {
   private streaming = new Map<string, StreamedAnswer>();
   /** What each metered agent's own subagents are taken to have used, until its result says it exactly. */
   private helping = new Map<string, { answers: Set<string>; usage: TokenUsage; usd: number }>();
-  private rebaseline = false;
-  private ledgerTimer?: ReturnType<typeof setInterval>;
   private capTimer?: ReturnType<typeof setInterval>;
   private hardStopped = false;
   private startedAt = Date.now();
@@ -1022,29 +1016,6 @@ export class MissionRun {
      */
     private readonly prices: { director?: ModelPrice; worker?: ModelPrice } = {},
     /**
-     * Live token counts from the gateway, for the long stretches where the
-     * SDK has nothing to say.
-     *
-     * An OpenAI-compatible endpoint reports usage only on the final chunk of
-     * a stream, and the SDK only surfaces it on the `result` message that
-     * ends a turn — so a director working through one long turn shows zero
-     * tokens for minutes while really having spent a hundred thousand. The
-     * gateway sees every response, so it can answer in the meantime.
-     *
-     * Strictly an INTERIM figure: it is emitted, never persisted, and it is
-     * reset to nothing every time a `result` message arrives with the real
-     * number. The SDK stays the authority on what this run actually spent.
-     */
-    private readonly ledger?: {
-      key: string;
-      roles: {
-        director: boolean; worker: boolean;
-        /** True when any crew preset runs on a gateway of its own — its tokens reach the same ledger. */
-        crew?: boolean;
-      };
-      read: (key: string) => Promise<TokenUsage & { calls: number } | null>;
-    },
-    /**
      * Each role's cost basis, so a mid-run change of provider — a worker
      * retried on the director's — can re-derive the run's basis and say so
      * before another token is spent. Absent means "unknown", which leaves the
@@ -1055,7 +1026,7 @@ export class MissionRun {
       /**
        * A crew preset that runs on a provider of its own, by preset id. Its
        * review is not free just because the run's workers are: a paid
-       * reviewer beside a free gateway worker had its dollars dropped, because
+       * reviewer beside a free worker had its dollars dropped, because
        * cost was attributed to the worker role and that role's figures are
        * discarded. What a provider will bill is decided by the provider, so
        * the preset's own basis is what counts its spend and what folds into
@@ -1327,7 +1298,7 @@ export class MissionRun {
   async start(resume?: { sessionId?: string }): Promise<void> {
     let resumeSessionId = resume?.sessionId;
     const isResume = resume !== undefined;
-    const codex = this.directorCodex();
+    const { codex } = this.agentEnv.director;
     this.directorOnCodex = codex !== undefined;
     const engine = codex ? 'codex' : undefined;
     // Neither program can continue the other's conversation. The mission doc
@@ -1336,13 +1307,6 @@ export class MissionRun {
     if (foreign) {
       resumeSessionId = undefined;
       delete this.meta.directorTotal;
-    }
-    // Only a run with a gatewayed role has anything to poll for. Three
-    // seconds is chosen against what it is for — a person watching a turn
-    // that has been silent for minutes — not against how fast tokens move.
-    if (this.ledger && (this.ledger.roles.director || this.ledger.roles.worker || this.ledger.roles.crew)) {
-      this.ledgerTimer = setInterval(() => void this.pollLedger(), 3000);
-      this.ledgerTimer.unref?.();
     }
     // The backstop for the caps the director cannot check while it is blocked
     // inside a tool call. Deliberately later than the graceful wind-down, so
@@ -1561,10 +1525,6 @@ export class MissionRun {
       this.meta.status = 'error';
       this.emit('run_error', { error: String(err) });
     } finally {
-      // Stop polling before anything else: the run is over, every result is
-      // in, and an interim estimate outliving the real figure would be the
-      // one number here that is not backed by anything.
-      if (this.ledgerTimer) clearInterval(this.ledgerTimer);
       if (this.capTimer) clearInterval(this.capTimer);
       this.cancelAllAsks();
       const open = this.meterUnfinished('director', this.prices.director);
@@ -1573,7 +1533,6 @@ export class MissionRun {
       this.keepTotal.delete('director');
       this.metered.delete('director');
       this.helping.delete('director');
-      this.interimUsage = emptyUsage();
       // "Always allow" makes the SDK write .claude/settings.local.json into the
       // mission folder, which appears only once a grant happens — so this runs
       // after the work, not just before it.
@@ -1985,23 +1944,19 @@ export class MissionRun {
       return;
     }
     // An agent on a provider of its own that is NOT Anthropic-native: a crew
-    // preset behind a gateway. The SDK's dollar figure for it is Anthropic's
+    // preset on another server. The SDK's dollar figure for it is Anthropic's
     // table applied to somebody else's endpoint, and addUsage prices its tokens
     // at that endpoint's own rates — so the figure is dropped here.
     //
     // The role guard below cannot catch this, because it asks about the ROLE
-    // and this agent is not being served by it: a gatewayed reviewer beside
-    // Anthropic-native workers has no rate card and no gateway ledger under
-    // 'worker', so it fell straight through to `costParts.native` and was
+    // and this agent is not being served by it: such a reviewer beside
+    // Anthropic-native workers has no rate card under 'worker', so it fell straight through to `costParts.native` and was
     // counted twice — once as a fiction, once for real — against a cap that
     // then stopped the mission on money nobody spent.
     if (ownProvider) return;
-    // Two cases where the SDK's dollar figure is not a fact about this run:
-    // a role Foreman prices itself, and a role behind a gateway at all. The
-    // second is the one that leaked — Anthropic's table applied to 5.8M
-    // Ollama tokens produced "$30.14" on a fleet card for a run that cost
-    // nothing measurable. Stopped at the source, not hidden at the display.
-    if (this.prices[role] || this.ledger?.roles[role]) return;
+    // A role Foreman prices itself. (One on another server or on Codex never
+    // comes here: it is metered from its tokens as it works.)
+    if (this.prices[role]) return;
     this.costParts.native += usd;
     this.recomputeCost();
     this.saveMeta(this.meta);
@@ -2011,7 +1966,7 @@ export class MissionRun {
 
   /**
    * The one event that carries a run's economics. Emitted whenever either half
-   * changes — dollars OR tokens — because through a gateway the SDK often
+   * changes — dollars OR tokens — because off Anthropic the SDK often
    * reports no cost at all, and a UI told only about dollars would never learn
    * that this run has none to report.
    */
@@ -2019,51 +1974,14 @@ export class MissionRun {
     this.emit('cost', {
       costUsd: this.meta.costUsd,
       budgetUsd: this.meta.budgetUsd,
-      usage: this.liveUsage(),
+      usage: (this.meta.usage ?? emptyUsage()),
       costBasis: costBasisOf(this.meta),
       metered: isPriced(this.meta),
       turns: this.turns,
     });
   }
 
-  /**
-   * Read the gateway's running total and republish the economics.
-   *
-   * The baseline is what the ledger held at the last confirmed result, so
-   * what is shown is only the growth since — added to a persisted total that
-   * already accounts for everything before it. When a result lands, the
-   * interim is dropped to nothing rather than carried, because briefly
-   * under-reporting an estimate is safer than briefly double-counting one.
-   */
-  private async pollLedger(): Promise<void> {
-    if (!this.ledger) return;
-    const now = await this.ledger.read(this.ledger.key).catch(() => null);
-    if (!now) return;
-    if (!this.ledgerBaseline || this.rebaseline) {
-      this.ledgerBaseline = now;
-      this.rebaseline = false;
-      return;
-    }
-    const b = this.ledgerBaseline;
-    const grew = usageSince(b, now);
-    const changed = Object.keys(grew).some(
-      (k) => grew[k as keyof TokenUsage] !== this.interimUsage[k as keyof TokenUsage],
-    );
-    this.interimUsage = grew;
-    if (changed) this.emitEconomics();
-  }
-
-  /** Confirmed usage plus whatever the gateway has seen since. */
-  private liveUsage(): TokenUsage {
-    return sumUsage(this.meta.usage ?? emptyUsage(), this.interimUsage);
-  }
-
   private addUsage(raw: unknown, role: AgentRole = 'director', priced = false, own?: ModelPrice): void {
-    // The real number for this turn just arrived; the estimate standing in
-    // for it is now redundant, and the ledger must be re-baselined so the
-    // same tokens are not offered again as growth.
-    this.interimUsage = emptyUsage();
-    this.rebaseline = true;
     const delta = normalizeUsage(raw);
     this.meta.usage = accumulateUsage(this.meta.usage ?? emptyUsage(), raw);
     this.meta.turns = this.turns;
@@ -2071,8 +1989,8 @@ export class MissionRun {
     // own tokens at its own prices, accumulated per role so a mixed run bills
     // each half correctly instead of applying one table to both.
     // `priced` means this agent runs on a provider of its own: either an
-    // Anthropic-native one whose dollars addCost has already taken, or a
-    // gateway, whose rates come in `own`. Either way the ROLE's rate card is
+    // Anthropic-native one whose dollars addCost has already taken, or
+    // another server, whose rates come in `own`. Either way the ROLE's rate card is
     // the wrong table: it belongs to a different endpoint.
     const price = priced ? own : this.prices[role];
     if (price) { this.costParts.rated += priceUsage(price, delta); this.recomputeCost(); }
@@ -2352,8 +2270,8 @@ export class MissionRun {
     if (elapsed >= maxSeconds) {
       return `TIME CAP REACHED: ${Math.round(elapsed / 60)} minutes.`;
     }
-    // Money only binds where the figure is real. Enforcing it through a
-    // gateway ends working runs over spend that never happened. Where it is
+    // Money only binds where the figure is real. Enforcing it on
+    // another server's ends working runs over spend that never happened. Where it is
     // real it is the cap, full stop: a priced run is never ended by tokens,
     // which would cut a mission the human funded to its dollar figure.
     if (isPriced(this.meta)) {
@@ -2361,8 +2279,7 @@ export class MissionRun {
       return `BUDGET CAP REACHED: $${this.meta.costUsd.toFixed(2)} of $${this.meta.budgetUsd.toFixed(2)}.`;
     }
     // Unpriced or free: tokens are the bound dollars cannot be. Live usage
-    // rather than the persisted total, so a gateway's interim tokens count too.
-    const u = this.liveUsage();
+    const u = (this.meta.usage ?? emptyUsage());
     const total = u.inputTokens + u.outputTokens + u.cacheReadTokens + u.cacheWriteTokens;
     if (total >= (this.meta.maxTokens ?? DEFAULT_MAX_TOKENS)) {
       return `TOKEN CAP REACHED: ${(total / 1e6).toFixed(1)}M tokens.`;
@@ -2421,7 +2338,7 @@ export class MissionRun {
   }
 
   /**
-   * Item 6, decided as "ask": a worker on a gateway provider has stalled or
+   * Item 6, decided as "ask": a worker on another provider has stalled or
    * looped. Rather than letting the director cope alone or retrying somewhere
    * else on its own, the harness asks the human — in the tab and on their
    * phone — with the retry as a button: *continue (the director decides)*,
@@ -2561,7 +2478,7 @@ export class MissionRun {
     this.emit('worker_started', {
       id: workerId, task: prompt.slice(0, 200), resumed: Boolean(resumeSessionId),
       ...(overrides?.reason ? { reason: overrides.reason } : {}),
-      ...(preset ? { crewPresetId: preset.id, crewName: preset.name, model: this.ranOn(preset.model, w, resumeSessionId, overrides) } : {}),
+      ...(preset ? { crewPresetId: preset.id, crewName: preset.name, model: this.ranOn(preset.model, overrides) } : {}),
     });
 
     w.promise = this.runWorker(workerId, prompt, resumeSessionId, overrides)
@@ -2596,14 +2513,18 @@ export class MissionRun {
     const w = this.workers.get(workerId);
     if (!w) throw new Error(`runWorker: no record for ${workerId}; launchWorker creates it`);
 
-    const codex = this.codexFor(w, resumeSessionId, overrides);
-    if (resumeSessionId && w.engine === 'codex' && !codex) {
+    const { codex } = overrides?.env ?? this.agentEnv.worker;
+    if (resumeSessionId && (w.engine === 'codex') !== (codex !== undefined)) {
       return {
         isError: true,
-        report: `${workerId} was a Codex session, and this run no longer starts its workers that way, so it cannot be ` +
-          'continued. Its files are as it left them: spawn a new worker with what is left to do.',
+        report: `${workerId} was a ${w.engine === 'codex' ? 'Codex' : 'Claude Code'} session, and its connection now runs as ` +
+          `${codex ? 'Codex' : 'Claude Code'}, so it cannot be continued. Its files are as it left them: spawn a new worker with what is left to do.`,
       };
     }
+    // Asked when the run started too, but the rules can be changed while it works.
+    const own = overrides?.toolPolicy;
+    const shell = codex && codexShellProblem(!readsOnly(own) && own?.Bash === 'deny' ? 'deny' : this.meta.toolPolicy?.Bash, readsOnly(own));
+    if (shell) return { isError: true, report: `${workerId} was not started: ${shell}. Another worker there would meet the same: tell the human.` };
     if (!resumeSessionId) w.engine = codex ? 'codex' : undefined;
     const readOnly = codex !== undefined && readsOnly(overrides?.toolPolicy);
     const { folder, granted, roots } = this.codexFolders();
@@ -2737,7 +2658,7 @@ export class MissionRun {
           // Same ordering rule as the director loop: the cost event carries
           // usage, so usage has to be current before it is emitted.
           // A worker retried on the director's provider is priced with the
-          // director's rates: the tokens went through that gateway.
+          // director's rates: the tokens went to that provider.
           const own = codex ? undefined : count.own(m);
           if (own) w.sessionTotal = count.record(w.sessionId);
           if (metered) this.meterResult(workerId, own ? own.usage : m.usage, price);
@@ -2792,37 +2713,9 @@ export class MissionRun {
     return { report, isError };
   }
 
-  /**
-   * How to run this worker as Codex itself, or undefined for Claude Code as
-   * always. It follows the connection the worker is on: its own when it has
-   * one (a reviewer's, or the director's for a retry), else the workers'.
-   *
-   * Three stay with Claude Code even on a Codex connection:
-   *
-   *  - in a project that denies Bash: Codex reads files through its shell, so
-   *    it could not open one, and the human's rule is not ours to relax;
-   *  - a reviewer in a project that asks about Bash: every look at a file would
-   *    raise a card, and an "always" there would free the workers' Bash too;
-   *  - a session Claude Code started, which only Claude Code can continue.
-   */
-  private codexFor(w: WorkerRuntime, resumeSessionId?: string, overrides?: WorkerOverrides): CodexRoute | undefined {
-    if (resumeSessionId && w.engine !== 'codex') return undefined;
-    if (this.meta.toolPolicy?.Bash === 'deny') return undefined;
-    // A role that is denied the shell but may edit is neither a reader nor a worker Codex can be.
-    if (overrides?.toolPolicy?.Bash === 'deny' && !readsOnly(overrides.toolPolicy)) return undefined;
-    if (readsOnly(overrides?.toolPolicy) && (this.meta.toolPolicy?.Bash ?? 'allow') !== 'allow') return undefined;
-    return (overrides?.env ?? this.agentEnv.worker).codex;
-  }
-
-  /**
-   * The same for the director. In a project that denies Bash it stays with
-   * Claude Code, for the reason a worker does.
-   */
-  private directorCodex(): CodexRoute | undefined {
-    return this.meta.toolPolicy?.Bash === 'deny' ? undefined : this.agentEnv.director.codex;
-  }
-
   private codexDirectorQuery(codex: CodexRoute, input: MessageStream, session?: string): WorkerQuery {
+    const shell = codexShellProblem(this.meta.toolPolicy?.Bash, false);
+    if (shell) throw new Error(`the director cannot run on Codex — ${shell}`);
     input.follow();
     const { folder, granted, roots } = this.codexFolders();
     return codexDirector({
@@ -3015,10 +2908,9 @@ export class MissionRun {
   }
 
   /** The model an agent really gets: off Claude, a Claude alias in a preset means the connection's own. */
-  private ranOn(wanted: string | undefined, w: WorkerRuntime, resume?: string, overrides?: WorkerOverrides): string | undefined {
-    const codex = this.codexFor(w, resume, overrides);
-    if (codex) return codexModel(wanted, codex);
+  private ranOn(wanted: string | undefined, overrides?: WorkerOverrides): string | undefined {
     const env = overrides?.env ?? this.agentEnv.worker;
+    if (env.codex) return codexModel(wanted, env.codex);
     return (env.direct && wanted && env.env?.[`ANTHROPIC_DEFAULT_${wanted.toUpperCase()}_MODEL`]) || wanted;
   }
 
@@ -3026,7 +2918,7 @@ export class MissionRun {
   private reviewerModel(preset: string | undefined, workerId: string): string | undefined {
     const wanted = preset || this.meta.workerModel;
     const w = this.workers.get(workerId);
-    return w ? this.ranOn(w.overrides?.model ?? wanted, w, undefined, w.overrides) : wanted;
+    return w ? this.ranOn(w.overrides?.model ?? wanted, w.overrides) : wanted;
   }
 
   /** What a worker was launched with, for one whose record outlived the process that launched it. */
@@ -3139,9 +3031,8 @@ export class MissionRun {
       // A preset with an env of its own is served by that provider, so its
       // basis — not the worker role's — decides whether its dollars are real.
       // Only an Anthropic-native endpoint gives the SDK a dollar figure that
-      // IS the bill. A priced gateway publishes rates and reports through the
-      // shared ledger, so counting the SDK's number there as well would charge
-      // the review twice — the very thing the last fix was about.
+      // IS the bill. Another server's tokens are priced at its own rates, so
+      // counting the SDK's number there as well would charge the review twice.
       nativeCost: presetCost?.native === true && presetCost.basis === 'priced',
       // Its tokens go through its own endpoint, so the worker's rate card
       // does not describe them whatever the wire is.
