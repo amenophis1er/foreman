@@ -969,13 +969,39 @@ function codexRoutes(emit: (event: string, data: unknown) => void) {
         emit('run_note', {
           text: problem
             ? `Codex agents run through the gateway, not through yoke: ${problem}.`
-            : 'On Codex, workers and reviewers run as Codex itself, through yoke; the director does not yet.',
+            : 'On Codex, agents run as Codex itself, through yoke, except the director for now.',
         });
         return problem;
       }));
     }
     return await problems.get(home) ? env : { ...env, codex: { home, model: p.model } };
   };
+}
+
+/** Codex homes found usable, until when: asking takes two seconds, too long for every message of a chat. */
+const usableCodex = new Map<string, number>();
+
+/**
+ * What a planning turn runs with. On Codex that is Codex itself where this
+ * Foreman runs it, and then no gateway is started for the turn.
+ *
+ * `shell` is the project's rule for commands, for a planner that would read
+ * with one. Where they are denied or asked about it stays on Claude Code, as
+ * reviewers do: that one reads without a shell.
+ */
+async function planningEnvFor(
+  resolved: ResolvedProvider, holder: string, emit: (event: string, data: unknown) => void, shell?: ToolPolicy[string],
+): ReturnType<typeof agentEnvFor> {
+  const home = resolved.codexHome;
+  if (yokeEnabled() && home && (shell === undefined || shell === 'allow')) {
+    const problem = (usableCodex.get(home) ?? 0) > Date.now() ? null : await yokeProblem(home);
+    if (!problem) {
+      usableCodex.set(home, Date.now() + 10 * 60_000);
+      return { env: {}, codex: { home, model: resolved.model } };
+    }
+    emit('run_note', { text: `Codex runs through the gateway, not through yoke: ${problem}.` });
+  }
+  return agentEnvFor(resolved, holder);
 }
 
 /**
@@ -1661,15 +1687,16 @@ async function driveFleetTurn(text: string, via: 'telegram' | 'http'): Promise<{
     // The first turn ever looks back two hours; every later one looks back
     // to the end of the previous turn.
     const since = meta.sessionId ? meta.updatedAt : Date.now() - 2 * 3_600_000;
-    const session = await planningSession(meta, resolved);
+    const agentEnv = await planningEnvFor(resolved, `chat:${FLEET_CHAT_ID}`, emit);
+    const session = await planningSession(meta, resolved, agentEnv.codex?.home);
     const result = await runFleetTurn({
       sessionId: session.sessionId, text: session.history + text, model, cwd, host: fleetHost, via,
       news: fleetNews(since), sinceMs: Date.now() - since,
       models: models.map((m) => ({ id: m.id, label: m.label, providerId: m.providerId, providerLabel: m.providerLabel, costBasis: m.costBasis, note: m.note, record: m.record })),
-      agentEnv: await agentEnvFor(resolved, `chat:${FLEET_CHAT_ID}`),
+      agentEnv,
       emit, abort,
     });
-    const next: ChatMeta = { ...meta, providerKey: session.providerKey, sessionId: result.sessionId ?? session.sessionId, costUsd: meta.costUsd + result.costUsd, updatedAt: Date.now() };
+    const next: ChatMeta = { ...meta, ...sessionAfter(session, result.sessionId), costUsd: meta.costUsd + result.costUsd, updatedAt: Date.now() };
     await store.writeChatMeta(next);
     emit('chat_cost', { costUsd: next.costUsd, turnUsd: result.costUsd });
     if (result.stopped) emit('chat_error', { error: 'Stopped — the rest of this reply was discarded.' });
@@ -1888,11 +1915,22 @@ async function chatMetaOf(projectId: string): Promise<ChatMeta> {
     ?? { projectId, costUsd: 0, createdAt: now, updatedAt: now };
 }
 
-async function planningSession(meta: ChatMeta, resolved: ResolvedProvider) {
-  const providerKey = JSON.stringify([resolved.kind, resolved.configDir, resolved.useDefaultConfig, resolved.upstreamUrl, resolved.executable]);
+async function planningSession(meta: ChatMeta, resolved: ResolvedProvider, codexHome?: string) {
+  // A session of Codex itself and one of Claude Code cannot continue each other.
+  const providerKey = JSON.stringify([resolved.kind, resolved.configDir, resolved.useDefaultConfig, resolved.upstreamUrl, resolved.executable, ...(codexHome ? ['codex', codexHome] : [])]);
   if (!meta.sessionId || meta.providerKey === providerKey) return { sessionId: meta.sessionId, providerKey, history: '' };
   const history = planningHistory(await store.readChatEvents(meta.projectId));
   return { sessionId: undefined, providerKey, history: history ? `Previous planning conversation (context only):\n${history}\n\nCurrent request:\n` : '' };
+}
+
+/**
+ * What a turn changes of the stored session. Nothing when none was opened: a
+ * new route recorded without one would make the next turn believe there is no
+ * conversation to carry over.
+ */
+function sessionAfter(session: { sessionId?: string; providerKey: string }, opened?: string): Pick<ChatMeta, 'sessionId' | 'providerKey'> {
+  const sessionId = opened ?? session.sessionId;
+  return sessionId ? { sessionId, providerKey: session.providerKey } : {};
 }
 
 /**
@@ -1940,9 +1978,10 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
     // What the machine can run, so a recommendation is a real id. Fetched
     // per turn because it is per turn: a provider that came up or went away
     // since the last message changes the answer.
-    const session = await planningSession(meta, resolved);
     const abort = new AbortController();
     chatAborts.set(project.id, abort);
+    const agentEnv = await planningEnvFor(resolved, `chat:${project.id}`, emit, settings.toolPolicy?.Bash);
+    const session = await planningSession(meta, resolved, agentEnv.codex?.home);
     const result = await runPlanningTurn({
       projectId: project.id,
       models: models.map((m) => ({
@@ -1954,14 +1993,13 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
       folder: project.folder,
       text: session.history + text,
       model,
-      agentEnv: await agentEnvFor(resolved, `chat:${project.id}`),
+      agentEnv,
       emit,
       abort,
     });
     const next: ChatMeta = {
       ...meta,
-      sessionId: result.sessionId ?? session.sessionId,
-      providerKey: session.providerKey,
+      ...sessionAfter(session, result.sessionId),
       costUsd: meta.costUsd + result.costUsd,
       updatedAt: Date.now(),
       // A fresh proposal replaces an older unused one: the conversation moved

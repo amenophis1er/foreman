@@ -2,7 +2,8 @@
  * A worker that is Codex itself, run through yoke, in place of Claude Code
  * talking to OpenAI through Foreman's gateway. A trial (Slate FRM-1), on only
  * with FOREMAN_YOKE=1, for the workers, reviewers and retries whose connection
- * is Codex.
+ * is Codex. The planners and the mission titles run the same way: see
+ * `codexDesk`.
  *
  * What comes out has the shape of the Agent SDK's messages: runWorker, the
  * activity window, the loop watcher, the event log and the dashboard all read
@@ -14,6 +15,8 @@
 import { mkdir, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { WORK_DIR } from './policy.js';
+import { z } from 'zod';
+import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import type { CodexCall, CodexDecision } from './codex-gate.js';
 
 /** Whether this Foreman runs its Codex workers through yoke. */
@@ -33,11 +36,12 @@ export type YokeEvent =
     type: 'done'; status: 'success' | 'waiting_approval' | 'stopped' | 'limit' | 'error';
     error?: string; limitedBy?: 'maxToolCalls' | 'agent'; failure?: { kind: string }; usage?: YokeUsage;
   };
+type YokeToolResult = string | { text: string; isError?: boolean };
 export interface YokeTool {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
-  run(input: Record<string, unknown>): string | { text: string; isError?: boolean };
+  run(input: Record<string, unknown>): YokeToolResult | Promise<YokeToolResult>;
 }
 export interface YokeRunOptions {
   prompt: string; cwd: string; model?: string; systemPrompt?: string; session?: string;
@@ -103,6 +107,8 @@ export interface CodexWorkerOptions {
   readOnly?: boolean;
   /** The browser. It runs outside the sandbox: the gate is all that holds it. Not for a reader. */
   browser?: BrowserServer;
+  /** Not a worker of a mission but a planner or a title: what it is told instead, and the server its tools are shown under. */
+  desk?: { server: string; note: string; instructions: boolean };
   /** For tests. */
   load?: () => Promise<Pick<Yoke, 'runner'>>;
 }
@@ -183,6 +189,9 @@ export interface WorkerQuery extends AsyncIterable<Record<string, unknown>> { in
 export function codexWorker(o: CodexWorkerOptions): WorkerQuery {
   const stop = new AbortController();
   const own = new Set(o.tools.map((t) => t.name));
+  const note = o.desk?.note ?? (o.readOnly ? READ_ONLY_NOTE : CODEX_NOTE);
+  // Advice for the director, who reads a worker's report.
+  const advice = (text: string) => o.desk ? '' : `\n${text}`;
 
   async function* messages(): AsyncGenerator<Record<string, unknown>> {
     const { runner } = await (o.load ?? loadYoke)();
@@ -202,7 +211,7 @@ export function codexWorker(o: CodexWorkerOptions): WorkerQuery {
     };
     const events = runner('codex', { app: { name: 'foreman', title: 'Foreman' }, env }).run({
       prompt: o.prompt, cwd: o.folder, model: o.model, session: o.session,
-      systemPrompt: `${o.charter}${o.readOnly ? READ_ONLY_NOTE : CODEX_NOTE}${await projectInstructions(o.folder)}`,
+      systemPrompt: `${o.charter}${note}${o.desk?.instructions === false ? '' : await projectInstructions(o.folder)}`,
       tools: o.tools, gate: o.gate, signal: stop.signal, maxToolCalls: o.maxToolCalls,
       ...(o.readOnly ? { readOnly: true } : { sandbox: { network: true, write, temp: false }, ...(o.browser && { mcpServers: { playwright: { command: o.browser.command, args: o.browser.args } } }) }),
     });
@@ -225,7 +234,7 @@ export function codexWorker(o: CodexWorkerOptions): WorkerQuery {
           yield assistant({ type: 'thinking', thinking: e.text });
           break;
         case 'tool_call':
-          yield assistant({ type: 'tool_use', id: e.id, name: own.has(e.name) ? `mcp__foreman__${e.name}` : e.name, input: e.input });
+          yield assistant({ type: 'tool_use', id: e.id, name: own.has(e.name) ? `mcp__${o.desk?.server ?? 'foreman'}__${e.name}` : e.name, input: e.input });
           break;
         case 'tool_result':
           yield {
@@ -244,14 +253,15 @@ export function codexWorker(o: CodexWorkerOptions): WorkerQuery {
           // Our cap on calls is one a continuation gets past; the account's own limit is not.
           const capped = e.status === 'limit' && e.limitedBy === 'maxToolCalls';
           const why = e.failure?.kind === 'sign_in' ? `CODEX NEEDS A SIGN-IN: ${e.error}`
-            : e.failure?.kind === 'setup' ? `CODEX COULD NOT BE STARTED AS THIS MISSION NEEDS: ${e.error}\nAnother Codex worker would meet the same: do not spawn one, tell the human.`
+            : e.failure?.kind === 'setup' ? `CODEX COULD NOT BE STARTED AS THIS NEEDS: ${e.error}${advice('Another Codex worker would meet the same: do not spawn one, tell the human.')}`
             : e.status === 'limit' && !capped
-              ? `CODEX ACCOUNT LIMIT: ${e.error}\nAnother Codex worker would meet the same limit: do not spawn one, tell the human.`
+              ? `CODEX ACCOUNT LIMIT: ${e.error}${advice('Another Codex worker would meet the same limit: do not spawn one, tell the human.')}`
               : e.error;
           yield {
             type: 'result', session_id: session, is_error: !ok,
             subtype: ok ? 'success' : capped ? 'error_max_turns' : 'error_during_execution',
-            result: ok ? said : [why ?? `The worker ended early (${e.status}).`, said].filter(Boolean).join('\n\n'),
+            // A director is handed the result alone; a chat has shown what was said.
+            result: ok ? said : [why ?? `${o.desk ? 'Codex' : 'The worker'} ended early (${e.status}).`, o.desk ? '' : said].filter(Boolean).join('\n\n'),
             usage: sdkUsage(e.usage),
           };
           break;
@@ -261,4 +271,68 @@ export function codexWorker(o: CodexWorkerOptions): WorkerQuery {
   }
 
   return { [Symbol.asyncIterator]: messages, interrupt: async () => { stop.abort(); } };
+}
+
+/** Foreman's own tools, as written for Claude Code, given to Codex as plain functions. */
+export function yokeTools(tools: SdkMcpToolDefinition<any>[]): YokeTool[] {
+  return tools.map((t) => {
+    const shape = z.object(t.inputSchema);
+    return {
+      name: t.name,
+      description: t.description,
+      inputSchema: z.toJSONSchema(shape) as Record<string, unknown>,
+      run: async (input) => {
+        const args = shape.safeParse(input);
+        if (!args.success) return { text: z.prettifyError(args.error), isError: true };
+        const { content, isError } = await t.handler(args.data, {});
+        return { text: content.map((c) => c.type === 'text' ? c.text : `[${c.type}]`).join('\n'), isError };
+      },
+    };
+  });
+}
+
+/** What only a project planner has to be told when it is Codex. */
+export const PLANNER_NOTE = `
+HOW YOU READ. You have a shell in place of Read, Grep and Glob: rg, cat, ls, git
+log, git show. No file can be written anywhere and there is no network. That is
+how you were started; nothing asks to leave it.
+The tools this charter calls mcp__foreman__propose_mission and
+mcp__foreman__ask_user are listed for you as propose_mission and ask_user.
+`;
+
+/** The same for the fleet planner. */
+export const FLEET_NOTE = `
+Your tools are the ones listed for the fleet, by the names used above. Every
+other one, the shell included, is refused.
+`;
+
+export interface CodexDeskOptions extends Pick<CodexWorkerOptions, 'prompt' | 'folder' | 'codexHome' | 'withhold' | 'model' | 'session' | 'charter' | 'maxToolCalls' | 'load'> {
+  tools?: SdkMcpToolDefinition<any>[];
+  desk: NonNullable<CodexWorkerOptions['desk']>;
+  /** Whether it may look at files: with the shell, held to reading by the sandbox. Without, every tool but its own is refused. */
+  reads: boolean;
+  signal?: AbortSignal;
+}
+
+/**
+ * One turn of an agent that is not in a mission: a planner, or the naming of a
+ * run. It changes nothing: the sandbox is read-only and the gate below is short.
+ */
+export async function* codexDesk({ tools = [], reads, signal, ...o }: CodexDeskOptions): AsyncGenerator<Record<string, unknown>> {
+  const q = codexWorker({
+    ...o, folder: await realpath(o.folder), readOnly: true, allowedRoots: [], tools: yokeTools(tools),
+    gate: async ({ source, tool, input }) => {
+      if (source === 'app') return { decision: 'allow' };
+      if (reads && ['Bash', 'view_image', 'update_plan'].includes(tool) && input.outsideSandbox !== true) return { decision: 'allow' };
+      return { decision: 'deny', reason: `Denied: ${tool} is not available here. ${reads ? 'You can read the project with the shell; work belongs in a mission.' : 'Use only the tools you were given, if any.'}` };
+    },
+  });
+  const stop = () => { void q.interrupt(); };
+  signal?.addEventListener('abort', stop);
+  if (signal?.aborted) stop();
+  try {
+    for await (const m of q) if (m.type !== CALL_OPEN) yield m;
+  } finally {
+    signal?.removeEventListener('abort', stop);
+  }
 }

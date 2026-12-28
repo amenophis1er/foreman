@@ -27,7 +27,8 @@ import {
   query, tool, createSdkMcpServer,
   type CanUseTool, type PermissionResult, type SDKMessage,
 } from '@anthropic-ai/claude-agent-sdk';
-import type { AgentEnv } from './provider.js';
+import { AMBIENT_CREDENTIAL_VARS, SERVER_ONLY_VARS, codexModel, queryEnv, type AgentEnv } from './provider.js';
+import { codexDesk, PLANNER_NOTE } from './yoke-worker.js';
 import type { MissionProposal } from './types.js';
 import { memorySection, readMemory } from './memory.js';
 import {
@@ -102,6 +103,8 @@ export const DEFAULT_PLANNER_MODEL = 'sonnet';
 
 /** A planning turn that reads half the repo has misunderstood its job. */
 const MAX_TURNS = 20;
+/** The same for Codex, where the calls are counted: several fit in a turn. */
+const MAX_CODEX_CALLS = 60;
 
 const PLANNER_CHARTER = `
 You are the FOREMAN PLANNER. You are the foreman in the site office: the human
@@ -398,7 +401,14 @@ export async function runPlanningTurn(turn: PlanningTurn): Promise<PlanningResul
   let q: ReturnType<typeof query> | undefined;
 
   try {
-    q = query({
+    const charter = PLANNER_CHARTER + modelsSection(turn.models) + (turn.anchor ?? '') + memorySection((await readMemory(turn.folder)).text, 'planner');
+    const { codex } = turn.agentEnv;
+    const messages = codex ? codexDesk({
+      prompt: turn.text, folder: turn.folder, session: turn.sessionId, charter, tools: [proposeMission, askUser],
+      codexHome: codex.home, load: codex.load, model: codexModel(turn.model, codex),
+      withhold: [...SERVER_ONLY_VARS, ...AMBIENT_CREDENTIAL_VARS], maxToolCalls: MAX_CODEX_CALLS, signal: turn.abort?.signal,
+      reads: true, desk: { server: 'foreman', note: PLANNER_NOTE, instructions: true },
+    }) : q = query({
       prompt: turn.text,
       options: {
         cwd: turn.folder,
@@ -412,29 +422,30 @@ export async function runPlanningTurn(turn: PlanningTurn): Promise<PlanningResul
         // thinking about the proposal, not discover it by asking.
         systemPrompt: {
           type: 'preset', preset: 'claude_code',
-          append: PLANNER_CHARTER + modelsSection(turn.models) + (turn.anchor ?? '') + memorySection((await readMemory(turn.folder)).text, 'planner'),
+          append: charter,
         },
         mcpServers: { foreman: createSdkMcpServer({ name: 'foreman', tools: [proposeMission, askUser] }) },
         canUseTool,
         abortController: turn.abort,
-        ...turn.agentEnv,
+        ...queryEnv(turn.agentEnv),
       },
     });
 
-    let failed = false;
-    for await (const msg of q as AsyncIterable<SDKMessage>) {
+    let failed: string | undefined;
+    for await (const msg of messages as AsyncIterable<unknown>) {
       const m = msg as Record<string, unknown>;
       if (typeof m.session_id === 'string') sessionId = m.session_id;
       if (m.type === 'result') {
         // Cumulative across the turn, and a turn is one query() call, so the
         // reported total is this turn's cost outright — no delta to track.
         if (typeof m.total_cost_usd === 'number') costUsd = m.total_cost_usd;
-        failed = Boolean(m.is_error);
+        // Codex says why in the result, and nowhere else.
+        if (m.is_error) failed = codex && typeof m.result === 'string' ? m.result : 'the turn ended with an error';
       }
       turn.emit('message', { agent: 'foreman', msg });
     }
     if (turn.abort?.signal.aborted) return { sessionId, costUsd, proposal, stopped: true };
-    return { sessionId, costUsd, proposal, error: failed ? 'the turn ended with an error' : undefined };
+    return { sessionId, costUsd, proposal, error: failed };
   } catch (err) {
     if (turn.abort?.signal.aborted) return { sessionId, costUsd, proposal, stopped: true };
     return { sessionId, costUsd, proposal, error: String(err) };

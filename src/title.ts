@@ -16,7 +16,8 @@
  */
 import os from 'node:os';
 import { query, type SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import type { AgentEnv } from './provider.js';
+import { AMBIENT_CREDENTIAL_VARS, SERVER_ONLY_VARS, codexModel, queryEnv, type AgentEnv } from './provider.js';
+import { codexDesk } from './yoke-worker.js';
 
 /** Cheapest model in the roster — the whole point of the exercise. */
 const TITLE_MODEL = 'haiku';
@@ -38,6 +39,8 @@ export interface RunTitle {
   title: string;
   /** What the naming call itself cost, for the run's ledger. */
   costUsd: number;
+  /** Its tokens, on Codex: nothing else counts them there. */
+  usage?: unknown;
 }
 
 /** Collapses model output into a single short line, or null if unusable. */
@@ -75,14 +78,21 @@ export async function generateRunTitle(
 
   let q: ReturnType<typeof query> | undefined;
   let timedOut = false;
+  const stop = new AbortController();
   const timer = setTimeout(() => {
     timedOut = true;
+    stop.abort();
     void (q as AsyncGenerator<SDKMessage> | undefined)?.return?.(undefined as never)
       .catch(() => {});
   }, TIMEOUT_MS);
 
   try {
-    q = query({
+    const { codex } = agentEnv;
+    const messages = codex ? codexDesk({
+      prompt, folder: os.tmpdir(), charter: SYSTEM_PROMPT, codexHome: codex.home, load: codex.load,
+      model: codexModel(TITLE_MODEL, codex), withhold: [...SERVER_ONLY_VARS, ...AMBIENT_CREDENTIAL_VARS],
+      maxToolCalls: 1, signal: stop.signal, reads: false, desk: { server: 'foreman', note: '', instructions: false },
+    }) : q = query({
       prompt,
       options: {
         model: TITLE_MODEL,
@@ -105,26 +115,29 @@ export async function generateRunTitle(
         systemPrompt: SYSTEM_PROMPT,
         settingSources: [],
         cwd: os.tmpdir(),
-        ...agentEnv,
+        ...queryEnv(agentEnv),
       },
     });
 
     let text = '';
     let costUsd = 0;
-    for await (const msg of q as AsyncIterable<SDKMessage>) {
+    let usage: unknown;
+    for await (const msg of messages as AsyncIterable<unknown>) {
       const m = msg as Record<string, unknown>;
       if (m.type === 'assistant') {
         const content = (m.message as { content?: Array<Record<string, unknown>> })?.content ?? [];
         for (const b of content) if (b.type === 'text') text += String(b.text ?? '');
       } else if (m.type === 'result') {
         if (typeof m.total_cost_usd === 'number') costUsd = m.total_cost_usd;
+        if (codex) usage = m.usage;
+        if (codex && !m.is_error) text = String(m.result ?? ''); // its last words, without what came before them
         if (m.is_error) { console.warn(`[title] model returned an error: ${String(m.result ?? m.subtype ?? '').slice(0, 200)}`); return null; }
       }
     }
 
     const title = cleanTitle(text);
     if (!title) console.warn(`[title] ${timedOut ? `no answer within ${TIMEOUT_MS / 1000}s` : text.trim() ? `unusable reply: ${JSON.stringify(text.slice(0, 120))}` : 'empty reply'}`);
-    return title ? { title, costUsd } : null;
+    return title ? { title, costUsd, ...(codex && { usage }) } : null;
   } catch (e) {
     // A name is never worth failing a mission over — but a silent failure
     // left a run un-named twice with nothing to go on. Say why, once.

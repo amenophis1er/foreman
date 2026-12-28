@@ -158,8 +158,8 @@ test('runWorker drives it: model, gate, progress, continuation, follow-up and us
       assert.equal((await o.gate({ id: '2', source: 'agent', tool: 'Bash', input: { command: 'ls', cwd: dir } }, { signal })).decision, 'allow');
       assert.equal((await o.gate({ id: '3', source: 'agent', tool: 'Bash', input: { command: `touch ${link}/a`, cwd: dir } }, { signal })).decision, 'allow');
       assert.equal(o.cwd, dir);
-      assert.match(String(o.tools[0].run({ status: 'halfway' })), /Noted/);
-      assert.equal((o.tools[0].run({ status: 3 }) as { isError?: boolean }).isError, true);
+      assert.match((await o.tools[0].run({ status: 'halfway' }) as { text: string }).text, /Noted/);
+      assert.equal((await o.tools[0].run({ status: 3 }) as { isError?: boolean }).isError, true);
       for (let i = 0; i <= 100; i++) yield { type: 'tool_call', id: `c${i}`, name: 'Bash', input: { command: `echo ${i}` } };
       yield { type: 'done', status: 'limit', limitedBy: 'maxToolCalls', error: 'cap', usage: { inputTokens: 10 } };
     } else {

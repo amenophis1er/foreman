@@ -26,7 +26,8 @@ import {
   query, tool, createSdkMcpServer,
   type CanUseTool, type PermissionResult, type SDKMessage,
 } from '@anthropic-ai/claude-agent-sdk';
-import type { AgentEnv } from './provider.js';
+import { AMBIENT_CREDENTIAL_VARS, SERVER_ONLY_VARS, codexModel, queryEnv, type AgentEnv } from './provider.js';
+import { codexDesk, FLEET_NOTE } from './yoke-worker.js';
 import { modelsSection, needsBrowser, pickKnownModel, type PlannerModel } from './planner.js';
 import { describeCadence } from './schedule.js';
 import type { MissionProposal, Schedule } from './types.js';
@@ -47,6 +48,8 @@ export const PHONE_CONTEXT_MS = 30 * 60_000;
 
 /** One tool call's worth of listing is plenty; a front desk that keeps digging has lost the thread. */
 const MAX_TURNS = 12;
+/** The same for Codex, where the calls are counted: several fit in a turn. */
+const MAX_CODEX_CALLS = 30;
 
 /**
  * Where a plain phone message goes. Pure, so the rule is testable: the
@@ -413,7 +416,14 @@ export async function runFleetTurn(turn: FleetTurn): Promise<FleetResult> {
   let q: ReturnType<typeof query> | undefined;
 
   try {
-    q = query({
+    const charter = CHARTER + modelsSection(turn.models) + situation(turn);
+    const { codex } = turn.agentEnv;
+    const messages = codex ? codexDesk({
+      prompt: turn.text, folder: turn.cwd, session: turn.sessionId, charter, tools: tools,
+      codexHome: codex.home, load: codex.load, model: codexModel(turn.model, codex),
+      withhold: [...SERVER_ONLY_VARS, ...AMBIENT_CREDENTIAL_VARS], maxToolCalls: MAX_CODEX_CALLS, signal: turn.abort?.signal,
+      reads: false, desk: { server: 'fleet', note: FLEET_NOTE, instructions: false },
+    }) : q = query({
       prompt: turn.text,
       options: {
         cwd: turn.cwd,
@@ -424,17 +434,17 @@ export async function runFleetTurn(turn: FleetTurn): Promise<FleetResult> {
         permissionMode: 'default',
         systemPrompt: {
           type: 'preset', preset: 'claude_code',
-          append: CHARTER + modelsSection(turn.models) + situation(turn),
+          append: charter,
         },
         mcpServers: { fleet: createSdkMcpServer({ name: 'fleet', tools }) },
         canUseTool,
         abortController: turn.abort,
-        ...turn.agentEnv,
+        ...queryEnv(turn.agentEnv),
       },
     });
 
-    let failed = false;
-    for await (const msg of q as AsyncIterable<SDKMessage>) {
+    let failed: string | undefined;
+    for await (const msg of messages as AsyncIterable<unknown>) {
       const m = msg as Record<string, unknown>;
       if (typeof m.session_id === 'string') sessionId = m.session_id;
       if (m.type === 'assistant') {
@@ -443,14 +453,15 @@ export async function runFleetTurn(turn: FleetTurn): Promise<FleetResult> {
       }
       if (m.type === 'result') {
         if (typeof m.total_cost_usd === 'number') costUsd = m.total_cost_usd;
-        failed = Boolean(m.is_error);
+        // Codex says why in the result, and nowhere else.
+        if (m.is_error) failed = codex && typeof m.result === 'string' ? m.result : 'the turn ended with an error';
       }
       turn.emit('message', { agent: 'fleet', msg });
     }
     if (turn.abort?.signal.aborted) return { sessionId, costUsd, said: '', stopped: true };
     // A card already said it: a proposal's text on the phone plus the same
     // words again from the desk reads as a stutter.
-    return { sessionId, costUsd, said: carded && !said ? '' : said, handedOff, error: failed ? 'the turn ended with an error' : undefined };
+    return { sessionId, costUsd, said: carded && !said ? '' : said, handedOff, error: failed };
   } catch (err) {
     if (turn.abort?.signal.aborted) return { sessionId, costUsd, said: '', stopped: true };
     return { sessionId, costUsd, said, handedOff, error: String(err) };

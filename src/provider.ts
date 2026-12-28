@@ -25,6 +25,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { defaultInstance } from './instance.js';
+import { ANTHROPIC_MODELS } from './anthropic-models.js';
 import { codexHome, isStale, readCodexAuth, refreshCodexAuth } from './codex.js';
 import { getSecret } from './secrets.js';
 import { discoverModels } from './models.js';
@@ -433,6 +434,14 @@ export interface AgentEnv {
 
 /** How to run an agent as Codex itself. `load` is for tests. */
 export interface CodexRoute { home: string; model?: string; load?: () => Promise<{ runner: YokeRunnerFactory }> }
+
+/**
+ * The model a Codex agent is started with. A crew preset, a planner's default
+ * and the titles name Claude aliases; on a Codex connection that has always
+ * meant the connection's own.
+ */
+export const codexModel = (wanted: string | undefined, codex: CodexRoute): string | undefined =>
+  (wanted && !ANTHROPIC_MODELS.some((m) => m.id === wanted || m.model === wanted) ? wanted : codex.model) || undefined;
 
 /** The part of an agent's env that `query()` takes. */
 export function queryEnv({ codex: _, ...options }: AgentEnv): Omit<AgentEnv, 'codex'> {

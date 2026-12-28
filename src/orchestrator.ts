@@ -92,10 +92,9 @@ class MessageStream implements AsyncIterable<SDKUserMessage> {
 }
 import { BROWSER_OUTPUT, BROWSER_QUERY_OPTIONS, WORK_DIR, makePolicy, type PendingPermission } from './policy.js';
 import { PLAYWRIGHT_MCP_CLI } from './browser.js';
-import { AMBIENT_CREDENTIAL_VARS, SERVER_ONLY_VARS, queryEnv, type AgentEnv, type CodexRoute } from './provider.js';
-import { ANTHROPIC_MODELS } from './anthropic-models.js';
+import { AMBIENT_CREDENTIAL_VARS, SERVER_ONLY_VARS, codexModel, queryEnv, type AgentEnv, type CodexRoute } from './provider.js';
 import { codexGate } from './codex-gate.js';
-import { CALL_OPEN, codexWorker, type BrowserServer, type WorkerQuery, type YokeTool } from './yoke-worker.js';
+import { CALL_OPEN, codexWorker, yokeTools, type BrowserServer, type WorkerQuery } from './yoke-worker.js';
 import { generateRunTitle } from './title.js';
 import { combineBasis, costBasisOf, isPriced, type CostBasis } from './types.js';
 import { priceUsage, type ModelPrice } from './prices.js';
@@ -906,13 +905,6 @@ YOU ONLY READ. Read, Glob and Grep are available to you. Write, Edit and Bash
 are denied, and attempting them wastes the run.
 `;
 
-/**
- * The model a Codex agent is started with. A crew preset may name a Claude
- * alias; on a Codex connection that has always meant the connection's own.
- */
-const codexModel = (wanted: string | undefined, codex: CodexRoute): string | undefined =>
-  (wanted && !ANTHROPIC_MODELS.some((m) => m.id === wanted || m.model === wanted) ? wanted : codex.model) || undefined;
-
 /** One worker's outcome, as runWorker hands it back. */
 interface WorkerOutcome {
   report: string;
@@ -1633,10 +1625,11 @@ export class MissionRun {
    */
   private async titleMission(): Promise<void> {
     // Titling rides with the director: same provider, same bill.
-    const named = await generateRunTitle(this.meta.mission, queryEnv(this.agentEnv.director));
+    const named = await generateRunTitle(this.meta.mission, this.agentEnv.director);
     if (!named || this.meta.title) return;
     this.meta.title = named.title;
     this.emit('run_titled', { title: named.title });
+    if (named.usage) this.addUsage(named.usage);
     // addCost persists meta, so the title lands on disk with its own cost.
     if (named.costUsd > 0) this.addCost(named.costUsd);
     else this.saveMeta(this.meta);
@@ -2467,7 +2460,7 @@ export class MissionRun {
       browser: readOnly || overrides?.noBrowser ? undefined : this.browserServers().playwright,
       charter: WORKER_CHARTER,
       withhold: [...SERVER_ONLY_VARS, ...AMBIENT_CREDENTIAL_VARS],
-      tools: [this.reportProgressForCodex(workerId)],
+      tools: yokeTools(this.workerTools(workerId)),
       gate: codexGate({
         folder, allowedRoots: roots,
         // A reader is denied Bash because Claude Code cannot be held to reading
@@ -2496,7 +2489,7 @@ export class MissionRun {
         // Built per worker: the report_progress handler closes over this id,
         // which is how a report lands on the right record without the worker
         // having to know its own name.
-        mcpServers: { foreman: this.workerTools(workerId), ...(overrides?.noBrowser ? {} : this.browserServers()) },
+        mcpServers: { foreman: createSdkMcpServer({ name: 'foreman', tools: this.workerTools(workerId) }), ...(overrides?.noBrowser ? {} : this.browserServers()) },
         ...BROWSER_QUERY_OPTIONS,
         canUseTool: this.policyFor(workerId, overrides?.toolPolicy),
       },
@@ -2716,30 +2709,14 @@ export class MissionRun {
       : 'Noted. Continue.';
   }
 
-  /** The same tool for a Codex worker, which is given plain functions rather than an MCP server. */
-  private reportProgressForCodex(workerId: string): YokeTool {
-    const shape = z.object(REPORT_PROGRESS_SHAPE);
-    return {
-      name: 'report_progress',
-      description: REPORT_PROGRESS_DESCRIPTION,
-      inputSchema: z.toJSONSchema(shape) as Record<string, unknown>,
-      run: (input) => {
-        const args = shape.safeParse(input);
-        return args.success ? this.reportProgressTool(workerId, args.data) : { text: z.prettifyError(args.error), isError: true };
-      },
-    };
-  }
-
-  /** The per-worker `foreman` MCP server; see {@link reportProgressTool}. */
+  /** The `foreman` tools a worker has; see {@link reportProgressTool}. */
   private workerTools(workerId: string) {
-    const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
-    const reportProgress = tool(
+    return [tool(
       'report_progress',
       REPORT_PROGRESS_DESCRIPTION,
       REPORT_PROGRESS_SHAPE,
-      async (args) => text(this.reportProgressTool(workerId, args)),
-    );
-    return createSdkMcpServer({ name: 'foreman', tools: [reportProgress] });
+      async (args) => ({ content: [{ type: 'text' as const, text: this.reportProgressTool(workerId, args) }] }),
+    )];
   }
 
   // -- director tools ---------------------------------------------------------
