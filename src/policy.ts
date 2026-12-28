@@ -40,7 +40,7 @@
  *  9. Everything else prompts.
  */
 import os from 'node:os';
-import { lstatSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type { CanUseTool, PermissionResult, PermissionUpdate } from '@anthropic-ai/claude-agent-sdk';
 import type { ToolPolicy } from './types.js';
@@ -134,11 +134,31 @@ function isProjectFile(full: string, folder: string): boolean {
   }
 }
 
-/** Browser tools that are never available. Also given to the SDK, which a saved permission rule would otherwise let past us. */
-export const REFUSED_BROWSER_TOOLS = ['browser_run_code_unsafe', 'browser_run_code'].map((t) => `mcp__playwright__${t}`);
+/** Browser tools that are never available. */
+const REFUSED_BROWSER_TOOLS = ['browser_run_code_unsafe', 'browser_run_code'].map((t) => `mcp__playwright__${t}`);
 
-/** Where the browser server saves what it was given no name for, downloads too. */
-const BROWSER_OUTPUT = '.playwright-mcp';
+/**
+ * The same said to the SDK. A permission saved in the project's or the user's
+ * own Claude settings lets a tool run without `canUseTool` being called, so
+ * nothing in this file would see it. An ask rule outranks a saved allow, and
+ * brings every browser call here.
+ */
+export const BROWSER_QUERY_OPTIONS = {
+  disallowedTools: REFUSED_BROWSER_TOOLS,
+  settings: { permissions: { ask: ['mcp__playwright'] } },
+};
+
+/** Where the browser server saves what it was given no name for, downloads too, relative to the mission folder. */
+export const BROWSER_OUTPUT = '.playwright-mcp';
+
+/** Whether something waits in there to lead a download elsewhere: the page chooses its name. */
+function linksWait(dir: string): boolean {
+  try {
+    return readdirSync(dir, { withFileTypes: true }).some((entry) => entry.isSymbolicLink());
+  } catch {
+    return false; // not there yet; a link in its place is refused by isProjectFile
+  }
+}
 
 /**
  * What to do with a Playwright tool call; null when it is not one. Clicks,
@@ -171,6 +191,10 @@ export function browserToolDecision(
 
   // Not an argument of any tool: the server takes a base folder for files from it.
   if ('_meta' in input) return { decision: 'deny', reason: 'Denied: `_meta` is not an argument of a browser tool. Call it again without that.' };
+
+  if (linksWait(path.join(folder, BROWSER_OUTPUT))) {
+    return { decision: 'deny', reason: `Denied: ${BROWSER_OUTPUT}/ holds a link, and what the browser saves could follow it. Remove the link first.` };
+  }
 
   const uploads = Array.isArray(input.paths) ? input.paths : [input.paths];
   for (const file of [path.join(BROWSER_OUTPUT, 'page'), input.filename, ...uploads]) {

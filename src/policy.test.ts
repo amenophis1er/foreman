@@ -510,6 +510,12 @@ test('browser tools: a link in the folder does not lead out of it, nor into .git
     symlinkSync(path.join(root, 'elsewhere', 'new.json'), path.join(folder, 'result.json'));
     assert.equal(browse('browser_evaluate', { filename: 'result.json' }, folder), 'deny');
     assert.equal(browse('browser_file_upload', { paths: [folder] }, folder), 'deny', 'a whole folder');
+    // A download goes here, under a name the page chooses.
+    mkdirSync(path.join(folder, '.playwright-mcp'));
+    assert.equal(browse('browser_navigate', { url: 'http://localhost:3000' }, folder), 'allow');
+    symlinkSync(path.join(folder, 'new'), path.join(folder, '.playwright-mcp', 'report.txt'));
+    assert.equal(browse('browser_navigate', { url: 'http://localhost:3000' }, folder), 'deny');
+    rmSync(path.join(folder, '.playwright-mcp'), { recursive: true });
     // Files saved without a name go here.
     symlinkSync(path.join(root, 'elsewhere'), path.join(folder, '.playwright-mcp'));
     assert.equal(browse('browser_take_screenshot', {}, folder), 'deny');

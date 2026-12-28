@@ -90,7 +90,7 @@ class MessageStream implements AsyncIterable<SDKUserMessage> {
     };
   }
 }
-import { REFUSED_BROWSER_TOOLS, WORK_DIR, makePolicy, type PendingPermission } from './policy.js';
+import { BROWSER_OUTPUT, BROWSER_QUERY_OPTIONS, WORK_DIR, makePolicy, type PendingPermission } from './policy.js';
 import { PLAYWRIGHT_MCP_CLI } from './browser.js';
 import { AMBIENT_CREDENTIAL_VARS, SERVER_ONLY_VARS, queryEnv, type AgentEnv, type CodexRoute } from './provider.js';
 import { ANTHROPIC_MODELS } from './anthropic-models.js';
@@ -1433,7 +1433,7 @@ export class MissionRun {
           systemPrompt: { type: 'preset', preset: 'claude_code', append: DIRECTOR_CHARTER },
           ...queryEnv(this.agentEnv.director),
           mcpServers: { foreman: this.makeTools(), ...this.browserServers() },
-          disallowedTools: REFUSED_BROWSER_TOOLS,
+          ...BROWSER_QUERY_OPTIONS,
           canUseTool: this.policyFor('director'),
         },
       });
@@ -1690,7 +1690,9 @@ export class MissionRun {
         command: process.execPath,
         // The channel the server detected for this machine: FOREMAN_BROWSER,
         // else its Chrome, else Playwright's own Chromium (src/browser.ts).
-        args: [PLAYWRIGHT_MCP_CLI, '--headless', '--isolated', '--browser', this.host.browserChannel ?? process.env.FOREMAN_BROWSER ?? 'chrome'],
+        args: [PLAYWRIGHT_MCP_CLI, '--headless', '--isolated', '--browser', this.host.browserChannel ?? process.env.FOREMAN_BROWSER ?? 'chrome',
+          // Where it saves by default; said, so that the user's environment cannot move it from where policy.ts looks.
+          '--output-dir', path.join(this.meta.folder, BROWSER_OUTPUT)],
       },
     };
   }
@@ -2495,7 +2497,7 @@ export class MissionRun {
         // which is how a report lands on the right record without the worker
         // having to know its own name.
         mcpServers: { foreman: this.workerTools(workerId), ...(overrides?.noBrowser ? {} : this.browserServers()) },
-        disallowedTools: REFUSED_BROWSER_TOOLS,
+        ...BROWSER_QUERY_OPTIONS,
         canUseTool: this.policyFor(workerId, overrides?.toolPolicy),
       },
     });
