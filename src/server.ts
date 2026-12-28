@@ -2191,6 +2191,12 @@ async function driveRun(
     const project = await store.getProject(projectId).catch(() => null);
     const { models } = await availableModels(project).catch(() => ({ models: [] as ModelOption[] }));
     const known = models.map((m) => ({ id: m.id, providerId: m.providerId }));
+    // A project's list leaves out the connections it does not use by default,
+    // so a role that names one brings that connection's own models.
+    const named = new Set([meta.directorProviderId, meta.workerProviderId]);
+    for (const c of await listConnections(store.root)) {
+      if (named.has(c.id)) known.push(...(await connectionModels(c)).models.map((m) => ({ id: m.id, providerId: m.providerId })));
+    }
     if (!meta.directorModel) meta.directorModel = planningChoice(providerOf(meta), undefined, undefined, known, 'opus').model;
     if (!meta.workerModel) meta.workerModel = planningChoice(providerOf(meta), undefined, undefined, known, 'sonnet').model;
     // A role a pinned run already holds a connection for is settled: the
