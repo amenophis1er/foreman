@@ -1543,11 +1543,10 @@ export function useConnections(open: boolean): {
   loading: boolean;
   error: string;
   refresh: () => Promise<void>;
-  create: (name: string, ref: ProviderRef) => Promise<ConnectionResult<ConnectionRow>>;
-  update: (id: string, patch: { name?: string; ref?: ProviderRef }) => Promise<ConnectionResult<ConnectionRow>>;
+  create: (name: string, ref: ProviderRef, key?: string) => Promise<ConnectionResult<ConnectionRow>>;
+  update: (id: string, patch: { name?: string; ref?: ProviderRef; key?: string }) => Promise<ConnectionResult<ConnectionRow>>;
   remove: (id: string) => Promise<ConnectionResult<null>>;
   test: (id: string) => Promise<ConnectionResult<ConnectionHealth>>;
-  storeKey: (id: string, key: string) => Promise<ConnectionResult<null>>;
   clearKey: (id: string) => Promise<ConnectionResult<null>>;
   modelsFor: (id: string) => Promise<ConnectionModels>;
 } {
@@ -1600,11 +1599,10 @@ export function useConnections(open: boolean): {
 
   return {
     connections, loading, error, refresh,
-    create: (name, ref) => call(() => api.createConnection(name, ref), (d) => d.connection as ConnectionRow),
+    create: (name, ref, key) => call(() => api.createConnection(name, ref, key), (d) => d.connection as ConnectionRow),
     update: (id, patch) => call(() => api.updateConnection(id, patch), (d) => d.connection as ConnectionRow),
     remove: (id) => call(() => api.removeConnection(id), () => null),
     test: (id) => call(() => api.testConnection(id), (d) => d.health as ConnectionHealth),
-    storeKey: (id, key) => call(() => api.setConnectionKey(id, key), () => null),
     clearKey: (id) => call(() => api.clearConnectionKey(id), () => null),
     modelsFor: async (id) => {
       const r = await api.connectionModels(id).catch(() => null);
@@ -1936,9 +1934,9 @@ export const api = {
     }),
   /** The one list of connections — device rows first, then added ones. */
   connections: () => fetch('/connections'),
-  createConnection: (name: string, ref: ProviderRef) => post('/connections', { name, ref }),
+  createConnection: (name: string, ref: ProviderRef, key?: string) => post('/connections', { name, ref, key }),
   /** Device ids carry a path, so every `:id` segment is encoded. */
-  updateConnection: (id: string, patch: { name?: string; ref?: ProviderRef }) =>
+  updateConnection: (id: string, patch: { name?: string; ref?: ProviderRef; key?: string }) =>
     fetch(`/connections/${encodeURIComponent(id)}`, {
       method: 'PATCH', headers: { 'content-type': 'application/json' },
       body: JSON.stringify(patch),
@@ -1946,12 +1944,6 @@ export const api = {
   removeConnection: (id: string) => fetch(`/connections/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   /** Probe now; answers `{health}`. */
   testConnection: (id: string) => post(`/connections/${encodeURIComponent(id)}/test`, {}),
-  /** Write-only, like every key route: answers whether one is stored, never what. */
-  setConnectionKey: (id: string, key: string) =>
-    fetch(`/connections/${encodeURIComponent(id)}/key`, {
-      method: 'PUT', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ key }),
-    }),
   clearConnectionKey: (id: string) =>
     fetch(`/connections/${encodeURIComponent(id)}/key`, { method: 'DELETE' }),
   /** The models one connection serves, same shape as `GET /models`. */

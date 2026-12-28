@@ -288,7 +288,7 @@ export function SettingsModal({ global, project, projectName, projectIsRepo, pro
     ) : (
       <ConnectionsPanel connections={connections ?? null} loading={connectionsLoading} error={connectionsError}
         onCreate={connectionActions?.create} onUpdate={connectionActions?.update} onRemove={connectionActions?.remove}
-        onTest={connectionActions?.test} onStoreKey={connectionActions?.storeKey} onClearKey={connectionActions?.clearKey} />
+        onTest={connectionActions?.test} onClearKey={connectionActions?.clearKey} />
     ),
     projects: <>
       {!isProject && row('projectsRoot', 'Projects root', 'Where the folder picker opens.', <TextInput mono width={260} value={get('projectsRoot')} onChange={(v) => set('projectsRoot', v)} />)}

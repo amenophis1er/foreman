@@ -20,6 +20,7 @@
  * resolves and checks for itself), and it is never a reason to throw: every
  * probe is bounded, and a probe that fails says so in its verdict.
  */
+import { createHash } from 'node:crypto';
 import { claudeFormatProblem } from './claude-format.js';
 import { codexHome, codexModels, isStale, readCodexAuth, refreshCodexAuth } from './codex.js';
 import { listConnections } from './connections.js';
@@ -225,6 +226,8 @@ const modelsByEndpoint = new Map<string, CachedModels>();
 /** Connection id → the endpoint key its last probe filled. */
 const endpointOfConnection = new Map<string, string>();
 const modelProbes = new Map<string, Promise<EndpointModel[] | null>>();
+/** Which probe of an endpoint began last; only its answer is kept. */
+const probeTurn = new Map<string, number>();
 
 type EndpointRef = Extract<ProviderRef, { kind: 'openai-compatible' }>;
 
@@ -247,16 +250,21 @@ function probeEndpoint(
 ): Promise<EndpointModel[] | null> {
   const key = endpointKey(ref);
   if (connectionId) endpointOfConnection.set(connectionId, key);
-  const pending = modelProbes.get(key);
+  // Shared only between probes with the same key: one that began before the key
+  // was changed answers for the old one.
+  const flight = `${key}|${createHash('sha256').update(resolved.apiKey ?? '').digest('hex')}`;
+  const pending = modelProbes.get(flight);
   if (pending) return pending;
+  const turn = (probeTurn.get(key) ?? 0) + 1;
+  probeTurn.set(key, turn);
   const task = discoverModels(resolved.upstreamUrl ?? ref.baseUrl, { apiKey: resolved.apiKey, timeoutMs })
     .catch(() => null)
     .then((models) => {
-      modelsByEndpoint.set(key, { models, checkedAt: Date.now() });
+      if (probeTurn.get(key) === turn) modelsByEndpoint.set(key, { models, checkedAt: Date.now() });
       return models;
     })
-    .finally(() => modelProbes.delete(key));
-  modelProbes.set(key, task);
+    .finally(() => modelProbes.delete(flight));
+  modelProbes.set(flight, task);
   return task;
 }
 

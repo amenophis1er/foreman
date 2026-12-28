@@ -456,8 +456,10 @@ export async function runPlanningTurn(turn: PlanningTurn): Promise<PlanningResul
       if (m.type === 'result') {
         // A turn is one query() call, but a resumed session may bring the cost
         // of its earlier turns along.
-        if (!codex) costUsd = count.own(m).usd;
-        usage = m.usage;
+        // So may its tokens, and those of a turn that was stopped before it could say what it used.
+        const own = codex ? undefined : count.own(m);
+        if (own) costUsd = own.usd;
+        usage = own ? own.usage : m.usage;
         // Codex says why in the result, and nowhere else.
         if (m.is_error) failed = codex && typeof m.result === 'string' ? m.result : 'the turn ended with an error';
       }

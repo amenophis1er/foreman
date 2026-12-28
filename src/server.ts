@@ -329,6 +329,26 @@ async function availableModels(project: Project | null): Promise<{
   return { models: out.map(withRecord), groups, reachable: true };
 }
 
+/**
+ * Changes a connection together with its key. The old key is gone before the
+ * new address is there, and the new key comes after it, so nothing that looks
+ * in between can send either one to the server it does not belong to.
+ */
+async function withNewKey<T>(keyId: string, key: unknown, change: () => Promise<T | null>): Promise<T | null> {
+  const value = typeof key === 'string' ? key.trim() : '';
+  if (!value) return change();
+  const old = await getSecret(store.root, keyId);
+  await deleteSecret(store.root, keyId);
+  let done: T | null = null;
+  try {
+    done = await change();
+  } finally {
+    if (done) await putSecret(store.root, keyId, value);
+    else if (old) await putSecret(store.root, keyId, old);
+  }
+  return done;
+}
+
 /** One model an OpenAI-compatible endpoint listed, as a picker option. */
 function endpointOption(
   raw: EndpointModel,
@@ -4148,9 +4168,18 @@ const server = http.createServer(async (req, res) => {
       });
 
     } else if (req.method === 'POST' && url.pathname === '/connections') {
-      const { name, ref } = await readBody(req);
+      const { name, ref, key } = await readBody(req);
       try {
         const connection = await createAdded(store.root, { name: name as string, ref });
+        // With its key, or not at all: half a connection would have to be found and finished.
+        if (typeof key === 'string' && key.trim()) {
+          try {
+            await putSecret(store.root, providerIdOf(connection), key.trim());
+          } catch (err) {
+            await removeAdded(store.root, connection.id);
+            throw err;
+          }
+        }
         void refreshHealth(connection, store.root);
         json(res, 200, { connection });
       } catch (err) {
@@ -4169,12 +4198,12 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (!sub && req.method === 'PATCH') {
-        const { name, ref } = await readBody(req);
+        const { name, ref, key } = await readBody(req);
         try {
-          const updated = await updateAdded(store.root, found.id, {
+          const updated = await withNewKey(providerIdOf(found), key, () => updateAdded(store.root, found.id, {
             ...(name !== undefined ? { name: name as string } : {}),
             ...(ref !== undefined ? { ref } : {}),
-          });
+          }));
           if (!updated) return json(res, 404, { error: 'unknown connection' });
           // A revision change already hides the old verdict (cachedHealth
           // compares revisions); this replaces it with one about the new ref.

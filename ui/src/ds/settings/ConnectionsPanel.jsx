@@ -52,7 +52,7 @@ const quiet = { fontSize: 'var(--fs-xs)', color: 'var(--ink-2)' };
  * row that asked can say what happened.
  */
 export function ConnectionsPanel({
-  connections, loading, error, onCreate, onUpdate, onRemove, onTest, onStoreKey, onClearKey, style,
+  connections, loading, error, onCreate, onUpdate, onRemove, onTest, onClearKey, style,
 }) {
   // One editor at a time: 'new', or the id of the added row being edited.
   const [editing, setEditing] = useState(null);
@@ -92,7 +92,7 @@ export function ConnectionsPanel({
               onEdit={() => setEditing(editing === c.id ? null : c.id)}
               onRemove={() => { setRemoveError(''); setRemoving(c); }}>
               {editing === c.id && (
-                <ConnectionEditor existing={c} connections={list} onUpdate={onUpdate} onStoreKey={onStoreKey} onClearKey={onClearKey}
+                <ConnectionEditor existing={c} connections={list} onUpdate={onUpdate} onClearKey={onClearKey} onKeyRemoved={() => check(c.id)}
                   onSaved={finish} onCancel={() => setEditing(null)} />
               )}
             </ConnectionRow>
@@ -102,7 +102,7 @@ export function ConnectionsPanel({
       )}
 
       {editing === 'new' ? (
-        <ConnectionEditor connections={list} onCreate={onCreate} onStoreKey={onStoreKey}
+        <ConnectionEditor connections={list} onCreate={onCreate}
           onSaved={finish} onCancel={() => setEditing(null)} />
       ) : (
         <div><Button size="sm" icon="add" onClick={() => setEditing('new')}>Add connection</Button></div>
@@ -181,8 +181,11 @@ function Labeled({ label, hint, children, style }) {
 const hostOf = (baseUrl) => { try { return new URL(baseUrl.trim()).host; } catch { return ''; } };
 
 /** The line under the key field: what happens to a key, and what leaving it empty means. */
-const keyHintText = (form, hint) => {
-  if (hint?.hasKey) return 'A key is stored and cannot be shown. Leave this empty to keep it.';
+const keyHintText = (form, live) => {
+  if (live?.keyHint?.hasKey && live.ref.baseUrl && hostOf(form.baseUrl) !== hostOf(live.ref.baseUrl)) {
+    return `Leave this empty and the stored key will be sent to ${hostOf(form.baseUrl) || 'the new address'}.`;
+  }
+  if (live?.keyHint?.hasKey) return 'A key is stored and cannot be shown. Leave this empty to keep it.';
   const env = form.apiKeyEnv.trim();
   const kept = 'Stored on this machine, never shown again.';
   return env ? `${kept} Leave empty to use $${env}, if Foreman was started with it.` : kept;
@@ -190,12 +193,9 @@ const keyHintText = (form, hint) => {
 
 /**
  * Add or edit one connection, inline: pick a service, paste its key, one
- * button. The key has its own route, addressed by an id that exists only once
- * the connection does, so the button makes the connection and then stores the
- * key. If the second half fails the form stays, and pressing again finishes
- * the same connection instead of making another.
+ * button. The key travels with the address it is for, in one request.
  */
-function ConnectionEditor({ existing, connections, onCreate, onUpdate, onStoreKey, onClearKey, onSaved, onCancel }) {
+function ConnectionEditor({ existing, connections, onCreate, onUpdate, onClearKey, onKeyRemoved, onSaved, onCancel }) {
   const fromRef = (c) => ({
     preset: c.ref.kind === 'anthropic-api' ? 'anthropic' : 'custom',
     kind: c.ref.kind, name: c.name, baseUrl: c.ref.baseUrl ?? '', model: c.ref.model ?? '',
@@ -204,13 +204,12 @@ function ConnectionEditor({ existing, connections, onCreate, onUpdate, onStoreKe
   const [form, setForm] = useState(existing ? fromRef(existing) : null);
   const [key, setKey] = useState('');
   const [advanced, setAdvanced] = useState(false);
-  const [saved, setSaved] = useState(existing ?? null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const box = useRef(null);
   const patch = (k, v) => setForm((f) => ({ ...f, [k]: v }));
-  // The live row, once it exists, so the key hint shows what the server says.
-  const live = saved ? (connections ?? []).find((c) => c.id === saved.id) ?? saved : null;
+  // The live row, so the key hint shows what the server says.
+  const live = existing ? (connections ?? []).find((c) => c.id === existing.id) ?? existing : null;
   const hasKey = Boolean(live?.keyHint?.hasKey);
 
   // It opens under a list that may fill the panel: bring it, and the fields a
@@ -243,24 +242,28 @@ function ConnectionEditor({ existing, connections, onCreate, onUpdate, onStoreKe
   const save = async () => {
     if (busy || !ready) return;
     setBusy(true); setErr('');
-    const r = saved
-      ? await onUpdate?.(saved.id, { name, ref: refOf(form) })
-      : await onCreate?.(name, refOf(form));
-    if (!r?.ok) { setBusy(false); if (r) setErr(r.error); return; }
-    setSaved(r.value);
-    if (key.trim()) {
-      const k = await onStoreKey?.(r.value.id, key.trim());
-      if (k && !k.ok) { setBusy(false); setErr(`The connection is saved, but its key is not: ${k.error}`); return; }
-    }
+    const secret = key.trim() || undefined;
+    const r = existing
+      ? await onUpdate?.(existing.id, { name, ref: refOf(form), key: secret })
+      : await onCreate?.(name, refOf(form), secret);
     setBusy(false);
+    if (!r?.ok) { if (r) setErr(r.error); return; }
     onSaved?.(r.value.id);
   };
 
   const removeKey = async () => {
     setBusy(true); setErr('');
-    const r = await onClearKey?.(saved.id);
+    let r = await onClearKey?.(existing.id);
+    // With no key and no variable to read one from, a server that was only
+    // given a key is one without a key again, not one that lacks it.
+    if (r?.ok && live.ref.needsKey && !live.ref.apiKeyEnv) {
+      const { needsKey: _, ...ref } = live.ref;
+      r = await onUpdate?.(existing.id, { ref });
+      if (r?.ok) patch('needsKey', false);
+    }
     setBusy(false);
     if (r && !r.ok) setErr(r.error);
+    onKeyRemoved?.();
   };
 
   const onEnter = (e) => { if (e.key === 'Enter') { e.preventDefault(); void save(); } };
@@ -280,7 +283,7 @@ function ConnectionEditor({ existing, connections, onCreate, onUpdate, onStoreKe
       display: 'flex', flexDirection: 'column', gap: 'var(--sp-3)', padding: 'var(--sp-3)',
       ...(existing ? { borderTop: '1px solid var(--line)' } : { border: '1px solid var(--line-strong)', borderRadius: 'var(--r-sm)', background: 'var(--bg-inset)' }),
     }}>
-      {!saved && (
+      {!existing && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
           <span style={quiet}>What do you want to connect?</span>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(9rem, 1fr))', gap: 6 }}>
@@ -296,13 +299,11 @@ function ConnectionEditor({ existing, connections, onCreate, onUpdate, onStoreKe
           {/* Remounted per service, so the field to fill next has the focus. */}
           <div key={form.preset} style={{ display: 'flex', flexDirection: 'column', gap: 'var(--sp-3)' }}>
             {addressFirst && address}
-            {onStoreKey && (
-              <Labeled label={form.needsKey || !compatible ? 'API key' : 'API key (only if the server asks for one)'} hint={keyHintText(form, live?.keyHint)}>
-                <TextInput mono type="password" autoComplete="new-password" value={key} onChange={setKey} onKeyDown={onEnter}
-                  placeholder={hasKey ? `····${live.keyHint.last4 ?? ''} stored — paste another to replace it` : 'Paste the key'}
-                  autoFocus={!existing && !addressFirst} />
-              </Labeled>
-            )}
+            <Labeled label={form.needsKey || !compatible ? 'API key' : 'API key (only if the server asks for one)'} hint={keyHintText(form, live)}>
+              <TextInput mono type="password" autoComplete="new-password" value={key} onChange={setKey} onKeyDown={onEnter}
+                placeholder={hasKey ? `····${live.keyHint.last4 ?? ''} stored — paste another to replace it` : 'Paste the key'}
+                autoFocus={!existing && !addressFirst} />
+            </Labeled>
             <Labeled label="Name" hint={existing ? undefined : 'How it appears in Foreman’s lists.'}>
               <TextInput value={form.name} placeholder={hostOf(form.baseUrl) || 'Mac Studio'} onChange={(v) => patch('name', v)} onKeyDown={onEnter} />
             </Labeled>
@@ -335,10 +336,10 @@ function ConnectionEditor({ existing, connections, onCreate, onUpdate, onStoreKe
       <div style={{ display: 'flex', gap: 'var(--sp-2)' }}>
         {form && (
           <Button size="sm" variant="good" disabled={busy || !ready} onClick={save}>
-            {busy ? 'Saving…' : existing ? 'Save changes' : saved ? 'Try again' : 'Connect'}
+            {busy ? 'Saving…' : existing ? 'Save changes' : 'Connect'}
           </Button>
         )}
-        <Button size="sm" variant="ghost" disabled={busy} onClick={onCancel}>{saved && !existing ? 'Close' : 'Cancel'}</Button>
+        <Button size="sm" variant="ghost" disabled={busy} onClick={onCancel}>Cancel</Button>
       </div>
     </div>
   );

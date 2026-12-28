@@ -52,13 +52,13 @@ export interface ConnectionsPanelProps {
   loading?: boolean;
   /** Why the list could not be read. */
   error?: string;
-  onCreate?: (name: string, ref: ProviderRef) => Promise<ConnectionResult<ConnectionRow>>;
-  onUpdate?: (id: string, patch: { name?: string; ref?: ProviderRef }) => Promise<ConnectionResult<ConnectionRow>>;
+  /** With its key, so that no connection is ever made without the one typed for it. */
+  onCreate?: (name: string, ref: ProviderRef, key?: string) => Promise<ConnectionResult<ConnectionRow>>;
+  /** A new key goes along with the address it is for: apart, the old one could reach the new server. */
+  onUpdate?: (id: string, patch: { name?: string; ref?: ProviderRef; key?: string }) => Promise<ConnectionResult<ConnectionRow>>;
   onRemove?: (id: string) => Promise<ConnectionResult<null>>;
   /** Probe now (`POST /connections/:id/test`); the returned health is shown under the row. */
   onTest?: (id: string) => Promise<ConnectionResult<ConnectionHealth>>;
-  /** Saved immediately to the key route, never with Settings' Save. Omit to hide key rows. */
-  onStoreKey?: (id: string, key: string) => Promise<ConnectionResult<null>>;
   onClearKey?: (id: string) => Promise<ConnectionResult<null>>;
   style?: CSSProperties;
 }

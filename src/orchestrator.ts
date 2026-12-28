@@ -1010,6 +1010,8 @@ export class MissionRun {
   /** Director cost is cumulative per query; track the last figure for deltas. */
   private directorCostSeen = 0;
   private directorCount?: SessionCount;
+  /** Writes an agent's session total down as it is charged, so a shutdown between two results leaves no gap. */
+  private keepTotal = new Map<string, () => void>();
   private wasInterrupted = false;
   private usageLimited = false;
   /** Director turns taken, for the cap that applies to every provider. */
@@ -1490,6 +1492,9 @@ export class MissionRun {
 
       let lastTurnFailed = false;
       const count = this.directorCount = new SessionCount(resumeSessionId, this.meta.directorTotal);
+      if (this.agentEnv.director.direct) this.keepTotal.set('director', () => {
+        this.meta.directorTotal = count.record(this.meta.directorSessionId, this.countedOf('director')) ?? this.meta.directorTotal;
+      });
       for await (const msg of this.directorQ as AsyncIterable<SDKMessage>) {
         const m = msg as Record<string, unknown>;
         if (m.type === 'stream_event') { this.meterStream('director', m, this.prices.director); continue; }
@@ -1561,9 +1566,10 @@ export class MissionRun {
       if (this.ledgerTimer) clearInterval(this.ledgerTimer);
       if (this.capTimer) clearInterval(this.capTimer);
       this.cancelAllAsks();
-      this.meterUnfinished('director', this.prices.director);
-      this.meta.directorTotal = this.directorCount?.record(this.meta.directorSessionId, this.agentEnv.director.direct ? this.countedOf('director') : undefined)
+      const open = this.meterUnfinished('director', this.prices.director);
+      this.meta.directorTotal = this.directorCount?.record(this.meta.directorSessionId, this.agentEnv.director.direct ? this.countedOf('director') : undefined, open)
         ?? this.meta.directorTotal;
+      this.keepTotal.delete('director');
       this.metered.delete('director');
       this.helping.delete('director');
       this.interimUsage = emptyUsage();
@@ -1856,6 +1862,7 @@ export class MissionRun {
         browserTools: Boolean(this.meta.browserTools), budgetUsd: this.meta.budgetUsd,
       });
     }
+    this.keepTotal.get(agent)?.();
     this.saveMeta(this.meta);
     this.emitEconomics();
     if (usd) this.enforceBudget();
@@ -1905,13 +1912,21 @@ export class MissionRun {
     };
   }
 
-  /** An answer that broke off never says what it used in all; what it was asked with is used all the same. */
-  private meterUnfinished(agent: string, price?: ModelPrice, only?: string): void {
+  /**
+   * An answer that broke off never says what it used in all; what it was asked
+   * with is used all the same. Returns how many tokens that added.
+   */
+  private meterUnfinished(agent: string, price?: ModelPrice, only?: string): number {
+    let open = 0;
     for (const [key, answer] of this.streaming) {
       if (only !== undefined ? key !== only : !key.startsWith(`${agent}\0`)) continue;
       this.streaming.delete(key);
-      if (!answer.closed) this.meter(agent, normalizeUsage(answer.start), price);
+      if (answer.closed) continue;
+      const u = normalizeUsage(answer.start);
+      open += u.inputTokens + u.outputTokens + u.cacheReadTokens + u.cacheWriteTokens;
+      this.meter(agent, u, price);
     }
+    return open;
   }
 
   /**
@@ -2578,6 +2593,12 @@ export class MissionRun {
     const metered = codex !== undefined || env.direct === true;
     const price = this.priceFor(overrides);
     const count = new SessionCount(resumeSessionId, w.sessionTotal);
+    if (metered && !codex) this.keepTotal.set(workerId, () => {
+      w.sessionTotal = count.record(w.sessionId, this.countedOf(workerId)) ?? w.sessionTotal;
+      // The record on disk is a copy, renewed only when a worker starts or ends.
+      const kept = this.meta.workers.find((k) => k.id === workerId);
+      if (kept) kept.sessionTotal = w.sessionTotal;
+    });
     const q: WorkerQuery | Query = codex ? codexWorker({
       prompt, codexHome: codex.home, load: codex.load,
       folder,
@@ -2717,9 +2738,10 @@ export class MissionRun {
     } finally {
       watchdog.stop();
       w.q = undefined;
-      this.meterUnfinished(workerId, price);
-      if (!codex) w.sessionTotal = count.record(w.sessionId, metered ? this.countedOf(workerId) : undefined);
+      const open = this.meterUnfinished(workerId, price);
+      if (!codex) w.sessionTotal = count.record(w.sessionId, metered ? this.countedOf(workerId) : undefined, open);
       w.costUsd += this.metered.get(workerId)?.usd ?? 0;
+      this.keepTotal.delete(workerId);
       this.metered.delete(workerId);
       this.helping.delete(workerId);
     }

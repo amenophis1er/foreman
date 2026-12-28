@@ -40,7 +40,7 @@ test('a start that failed at once does not lose the recorded total', () => {
   const seen = { session: 's', usage: { input_tokens: 100 }, usd: 0.1 };
   const c = new SessionCount('s', seen);
   assert.equal(c.own(result(0, 0)).usd, 0);
-  assert.deepEqual(c.record('s')?.usage, { input_tokens: 100 });
+  assert.equal(c.record('s')?.usage.input_tokens, 100);
   assert.equal(tokensOf(c.own(result(5, 105))), 5);
 });
 
@@ -69,4 +69,39 @@ test('a call stopped before its result is charged once', () => {
 test('a first call stopped before any result leaves nothing behind', () => {
   assert.equal(tokensOf(new SessionCount('s', new SessionCount(undefined).record('s')).own(result(5, 45))), 45);
   assert.equal(tokensOf(new SessionCount('s', new SessionCount(undefined).record('s', { input_tokens: 40 })).own(result(5, 45))), 5);
+});
+
+test('a cut-off request larger than all the rest is not taken for a session that began again', () => {
+  const total = (input: number, turn: number) => ({
+    session_id: 's', usage: { input_tokens: turn }, modelUsage: { m: { inputTokens: input } }, total_cost_usd: 0,
+  });
+  const first = new SessionCount(undefined);
+  first.own(total(100, 100));
+  // Forty finished, then stopped with a request of a thousand still open.
+  const second = new SessionCount('s', first.record('s'));
+  const kept = second.record('s', { input_tokens: 1040 }, 1000);
+  assert.equal(new SessionCount('s', kept).own(total(145, 5)).usage.input_tokens, 5);
+  // A version that does begin again is still told apart.
+  assert.equal(new SessionCount('s', kept).own(total(5, 5)).usage.input_tokens, 5);
+  // Stopped a second time, the first open request is still known to be one.
+  const third = new SessionCount('s', kept).record('s', { input_tokens: 10 }, 0);
+  assert.equal(new SessionCount('s', third).own(total(155, 5)).usage.input_tokens, 5);
+});
+
+test('a total of another session is not kept for a new one', () => {
+  const old = { session: 'old', usage: { input_tokens: 500 }, usd: 5 };
+  const kept = new SessionCount(undefined, old).record('new');
+  assert.equal(kept?.session, 'new');
+  const next = new SessionCount('new', kept).own({ session_id: 'new', usage: { input_tokens: 10 }, modelUsage: { m: { inputTokens: 50 } }, total_cost_usd: 0.5 });
+  assert.equal(next.usd, 0.5);
+});
+
+test('a total written down in the middle of a call covers what was charged by then', () => {
+  const seen = { session: 's', usage: { input_tokens: 100 }, usd: 0 };
+  const count = new SessionCount('s', seen);
+  count.record('s', { input_tokens: 200 });
+  const kept = count.record('s', { input_tokens: 300 });
+  // Foreman was shut down here; the session goes on from 400 with a turn of 50.
+  const next = new SessionCount('s', kept).own({ session_id: 's', usage: { input_tokens: 50 }, modelUsage: { m: { inputTokens: 450 } }, total_cost_usd: 0 });
+  assert.equal(next.usage.input_tokens, 50);
 });

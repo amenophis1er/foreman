@@ -8,7 +8,13 @@
  * recorded runs). Taken for the new start's own, the second kind charges
  * everything before the resume again.
  */
-export interface SessionTotal { session: string; usage: Record<string, number>; usd: number }
+export interface SessionTotal {
+  session: string;
+  usage: Record<string, number>;
+  usd: number;
+  /** How many of those tokens belong to requests that were cut off; the session may have forgotten them. */
+  open?: number;
+}
 
 /**
  * What a session has used in all, from an SDK result: every model's share,
@@ -32,10 +38,11 @@ const tokens = (u: Record<string, unknown>) => KEYS.reduce((n, k) => n + num(u[k
 /** Counts one `query()` call. `seen` is the session's total as last recorded; `record` gives the next one. */
 export class SessionCount {
   private last?: SessionTotal;
-  private before?: { usage: Record<string, number>; usd: number };
+  private before?: { usage: Record<string, number>; usd: number; open?: number };
 
   constructor(private resumed: string | undefined, private seen?: SessionTotal) {
-    this.last = seen;
+    // A total of some other session says nothing about this one.
+    this.last = resumed && seen?.session === resumed ? seen : undefined;
   }
 
   /** What was used since the call began, up to this result. */
@@ -56,15 +63,20 @@ export class SessionCount {
    * The session's total, to be kept for its next start. A call that is
    * stopped gives no result, and the session still carries what it did:
    * `used` is what Foreman counted of it by itself. Without that nothing was
-   * charged yet, and the next start's total brings it.
+   * charged yet, and the next start's total brings it. `open` is how many of
+   * those tokens were asked with in a request that never finished. May be
+   * called at any moment of the call: Foreman can be shut down in the middle.
    */
-  record(session: string | undefined, used?: Record<string, number>): SessionTotal | undefined {
-    const before = this.before ?? (!this.resumed ? { usage: {} as Record<string, number>, usd: 0 }
+  record(session: string | undefined, used?: Record<string, number>, open = 0): SessionTotal | undefined {
+    const before = this.before ?? (!this.resumed ? { usage: {} as Record<string, number>, usd: 0, open: 0 }
       : this.seen?.session === this.resumed ? this.seen : undefined);
     if (session && before) {
       this.last ??= { session, usage: {}, usd: 0 };
       const reached = Object.fromEntries(KEYS.map((k) => [k, num(before.usage[k]) + num(used?.[k])]));
-      if (tokens(reached) > tokens(this.last.usage)) this.last = { session, usage: reached, usd: this.last.usd };
+      if (tokens(reached) >= tokens(this.last.usage)) {
+        const unsure = (before.open ?? 0) + open;
+        this.last = { session, usage: reached, usd: this.last.usd, ...(unsure ? { open: unsure } : {}) };
+      }
     }
     return this.last;
   }
@@ -77,7 +89,8 @@ export class SessionCount {
     if (this.seen?.session === this.resumed) {
       // Well short of what was recorded, it began at zero. A little short, the
       // session forgot an answer that was cut off, and this turn is what is new.
-      if (all - tokens(turn) < tokens(this.seen.usage) / 2) return none;
+      // A cut-off request can be larger than all the rest, so it has no say.
+      if (all - tokens(turn) < (tokens(this.seen.usage) - (this.seen.open ?? 0)) / 2) return none;
       const { usage: was, usd: wasUsd } = this.seen;
       return {
         usage: Object.fromEntries(KEYS.map((k) => [k, Math.min(num(was[k]), Math.max(0, usage[k] - num(turn[k])))])),

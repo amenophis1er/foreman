@@ -470,8 +470,10 @@ export async function runFleetTurn(turn: FleetTurn): Promise<FleetResult> {
         for (const b of content) if (b.type === 'text' && b.text?.trim()) said = b.text.trim();
       }
       if (m.type === 'result') {
-        if (!codex) costUsd = count.own(m).usd;
-        usage = m.usage;
+        // So may its tokens, and those of a turn that was stopped before it could say what it used.
+        const own = codex ? undefined : count.own(m);
+        if (own) costUsd = own.usd;
+        usage = own ? own.usage : m.usage;
         // Codex says why in the result, and nowhere else.
         if (m.is_error) failed = codex && typeof m.result === 'string' ? m.result : 'the turn ended with an error';
       }
