@@ -1072,9 +1072,9 @@ test('an answer that breaks off is counted by what it was asked with', () => {
   run.meterStream('worker-1', { event: { type: 'message_start', message: { usage: { input_tokens: 500 } } } }, RATES);
   answer(run, 'worker-1', { input_tokens: 1 }, { input_tokens: 600, output_tokens: 5 }, RATES);
   assert.equal(run.meta.usage?.inputTokens, 1100, 'the retry does not wipe it');
-  run.meterResult('worker-1', { input_tokens: 600, output_tokens: 5 }, RATES);
+  run.meterResult('worker-1', { input_tokens: 1100, output_tokens: 5 }, RATES);
   assert.equal(run.meta.usage?.inputTokens, 1100, 'and one that ended is counted once');
-  run.meterResult('worker-1', { input_tokens: 700, output_tokens: 5 }, RATES);
+  run.meterResult('worker-1', { input_tokens: 1200, output_tokens: 5 }, RATES);
   assert.equal(run.meta.usage?.inputTokens, 1200, 'nor does it hide what the total has beyond the stream');
   // A subagent still answering is left alone when its agent starts another answer.
   run.meterStream('worker-1', { parent_tool_use_id: 't', event: { type: 'message_start', message: { usage: { input_tokens: 50 } } } }, RATES);

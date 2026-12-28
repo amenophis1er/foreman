@@ -477,13 +477,13 @@ export async function runFleetTurn(turn: FleetTurn): Promise<FleetResult> {
       }
       turn.emit('message', { agent: 'fleet', msg });
     }
-    if (turn.abort?.signal.aborted) return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: count.last, said: '', stopped: true };
+    if (turn.abort?.signal.aborted) return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: turn.agentEnv.codex ? undefined : count.record(sessionId), said: '', stopped: true };
     // A card already said it: a proposal's text on the phone plus the same
     // words again from the desk reads as a stutter.
-    return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: count.last, said: carded && !said ? '' : said, handedOff, error: failed };
+    return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: turn.agentEnv.codex ? undefined : count.record(sessionId), said: carded && !said ? '' : said, handedOff, error: failed };
   } catch (err) {
-    if (turn.abort?.signal.aborted) return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: count.last, said: '', stopped: true };
-    return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: count.last, said, handedOff, error: String(err) };
+    if (turn.abort?.signal.aborted) return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: turn.agentEnv.codex ? undefined : count.record(sessionId), said: '', stopped: true };
+    return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: turn.agentEnv.codex ? undefined : count.record(sessionId), said, handedOff, error: String(err) };
   } finally {
     await (q as AsyncGenerator<SDKMessage> | undefined)?.return?.(undefined as never).catch(() => {});
   }

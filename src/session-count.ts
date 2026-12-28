@@ -29,9 +29,9 @@ const KEYS = ['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 const tokens = (u: Record<string, unknown>) => KEYS.reduce((n, k) => n + num(u[k]), 0);
 
-/** Counts one `query()` call. `seen` is the session's total as last recorded, to be kept from `last`. */
+/** Counts one `query()` call. `seen` is the session's total as last recorded; `record` gives the next one. */
 export class SessionCount {
-  last?: SessionTotal;
+  private last?: SessionTotal;
   private before?: { usage: Record<string, number>; usd: number };
 
   constructor(private resumed: string | undefined, private seen?: SessionTotal) {
@@ -52,12 +52,38 @@ export class SessionCount {
     };
   }
 
+  /**
+   * The session's total, to be kept for its next start. A call that is
+   * stopped gives no result, and the session still carries what it did:
+   * `used` is what Foreman counted of it by itself. Without that nothing was
+   * charged yet, and the next start's total brings it.
+   */
+  record(session: string | undefined, used?: Record<string, number>): SessionTotal | undefined {
+    const before = this.before ?? (!this.resumed ? { usage: {} as Record<string, number>, usd: 0 }
+      : this.seen?.session === this.resumed ? this.seen : undefined);
+    if (session && before) {
+      this.last ??= { session, usage: {}, usd: 0 };
+      const reached = Object.fromEntries(KEYS.map((k) => [k, num(before.usage[k]) + num(used?.[k])]));
+      if (tokens(reached) > tokens(this.last.usage)) this.last = { session, usage: reached, usd: this.last.usd };
+    }
+    return this.last;
+  }
+
   private atStart(result: Record<string, unknown>, usage: Record<string, number>, usd: number) {
     const none = { usage: {} as Record<string, number>, usd: 0 };
     if (!this.resumed) return none;
     const turn = (result.usage ?? {}) as Record<string, unknown>;
     const all = tokens(usage);
-    if (this.seen?.session === this.resumed) return all >= tokens(this.seen.usage) + tokens(turn) ? this.seen : none;
+    if (this.seen?.session === this.resumed) {
+      // Well short of what was recorded, it began at zero. A little short, the
+      // session forgot an answer that was cut off, and this turn is what is new.
+      if (all - tokens(turn) < tokens(this.seen.usage) / 2) return none;
+      const { usage: was, usd: wasUsd } = this.seen;
+      return {
+        usage: Object.fromEntries(KEYS.map((k) => [k, Math.min(num(was[k]), Math.max(0, usage[k] - num(turn[k])))])),
+        usd: Math.min(wasUsd, usd),
+      };
+    }
     // Resumed from a record that did not keep the total: the turn's own tokens
     // are known, and its dollars are taken to be the same share of the whole.
     if (!tokens(turn) || all <= tokens(turn)) return none;

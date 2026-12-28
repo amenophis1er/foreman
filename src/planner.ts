@@ -463,11 +463,11 @@ export async function runPlanningTurn(turn: PlanningTurn): Promise<PlanningResul
       }
       turn.emit('message', { agent: 'foreman', msg });
     }
-    if (turn.abort?.signal.aborted) return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: count.last, proposal, stopped: true };
-    return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: count.last, proposal, error: failed };
+    if (turn.abort?.signal.aborted) return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: turn.agentEnv.codex ? undefined : count.record(sessionId), proposal, stopped: true };
+    return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: turn.agentEnv.codex ? undefined : count.record(sessionId), proposal, error: failed };
   } catch (err) {
-    if (turn.abort?.signal.aborted) return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: count.last, proposal, stopped: true };
-    return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: count.last, proposal, error: String(err) };
+    if (turn.abort?.signal.aborted) return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: turn.agentEnv.codex ? undefined : count.record(sessionId), proposal, stopped: true };
+    return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: turn.agentEnv.codex ? undefined : count.record(sessionId), proposal, error: String(err) };
   } finally {
     // A turn that ended with a question still open — crash, interrupt, SDK
     // error — must not leave a card the human can answer into nothing.

@@ -1009,6 +1009,7 @@ export class MissionRun {
   private memoryForWorkers = '';
   /** Director cost is cumulative per query; track the last figure for deltas. */
   private directorCostSeen = 0;
+  private directorCount?: SessionCount;
   private wasInterrupted = false;
   private usageLimited = false;
   /** Director turns taken, for the cap that applies to every provider. */
@@ -1488,7 +1489,7 @@ export class MissionRun {
       });
 
       let lastTurnFailed = false;
-      const count = new SessionCount(resumeSessionId, this.meta.directorTotal);
+      const count = this.directorCount = new SessionCount(resumeSessionId, this.meta.directorTotal);
       for await (const msg of this.directorQ as AsyncIterable<SDKMessage>) {
         const m = msg as Record<string, unknown>;
         if (m.type === 'stream_event') { this.meterStream('director', m, this.prices.director); continue; }
@@ -1498,7 +1499,7 @@ export class MissionRun {
         if (m.type === 'result') {
           // Cumulative per query() call — record only the delta per turn.
           const own = count.own(m);
-          this.meta.directorTotal = count.last;
+          this.meta.directorTotal = count.record(this.meta.directorSessionId);
           const total = typeof m.total_cost_usd === 'number' ? own.usd : undefined;
           if (this.agentEnv.director.direct) {
             this.turns++;
@@ -1561,6 +1562,8 @@ export class MissionRun {
       if (this.capTimer) clearInterval(this.capTimer);
       this.cancelAllAsks();
       this.meterUnfinished('director', this.prices.director);
+      this.meta.directorTotal = this.directorCount?.record(this.meta.directorSessionId, this.agentEnv.director.direct ? this.countedOf('director') : undefined)
+        ?? this.meta.directorTotal;
       this.metered.delete('director');
       this.helping.delete('director');
       this.interimUsage = emptyUsage();
@@ -1867,8 +1870,9 @@ export class MissionRun {
       this.helping.delete(agent);
       this.meter(agent, negative(helped.usage), price, -helped.usd);
     }
-    this.meter(agent, usageSince(this.metered.get(agent)?.usage ?? emptyUsage(), normalizeUsage(raw)), price);
+    // First: a session's total includes an answer that was cut off (measured).
     this.meterUnfinished(agent, price);
+    this.meter(agent, usageSince(this.metered.get(agent)?.usage ?? emptyUsage(), normalizeUsage(raw)), price);
   }
 
   /**
@@ -1892,17 +1896,21 @@ export class MissionRun {
     so.usd += this.meter(agent, used, price && { ...price, input: Math.min(price.input, price.cacheRead ?? price.input) });
   }
 
+  /** What Foreman counted of an agent since it was started, in the words of an SDK result. */
+  private countedOf(agent: string): Record<string, number> {
+    const all = this.metered.get(agent)?.usage ?? emptyUsage();
+    return {
+      input_tokens: all.inputTokens, output_tokens: all.outputTokens,
+      cache_read_input_tokens: all.cacheReadTokens, cache_creation_input_tokens: all.cacheWriteTokens,
+    };
+  }
+
   /** An answer that broke off never says what it used in all; what it was asked with is used all the same. */
   private meterUnfinished(agent: string, price?: ModelPrice, only?: string): void {
     for (const [key, answer] of this.streaming) {
       if (only !== undefined ? key !== only : !key.startsWith(`${agent}\0`)) continue;
       this.streaming.delete(key);
-      if (answer.closed) continue;
-      const used = normalizeUsage(answer.start);
-      this.meter(agent, used, price);
-      // The session's total leaves it out, so it is no part of what that is compared with.
-      const so = this.metered.get(agent);
-      if (so) so.usage = sumUsage(so.usage, negative(used));
+      if (!answer.closed) this.meter(agent, normalizeUsage(answer.start), price);
     }
   }
 
@@ -2691,7 +2699,7 @@ export class MissionRun {
           // A worker retried on the director's provider is priced with the
           // director's rates: the tokens went through that gateway.
           const own = codex ? undefined : count.own(m);
-          if (own) w.sessionTotal = count.last;
+          if (own) w.sessionTotal = count.record(w.sessionId);
           if (metered) this.meterResult(workerId, own ? own.usage : m.usage, price);
           else {
             this.addUsage(m.usage, overrides?.priceRole ?? 'worker',
@@ -2710,6 +2718,7 @@ export class MissionRun {
       watchdog.stop();
       w.q = undefined;
       this.meterUnfinished(workerId, price);
+      if (!codex) w.sessionTotal = count.record(w.sessionId, metered ? this.countedOf(workerId) : undefined);
       w.costUsd += this.metered.get(workerId)?.usd ?? 0;
       this.metered.delete(workerId);
       this.helping.delete(workerId);

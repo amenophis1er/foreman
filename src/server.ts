@@ -2196,7 +2196,15 @@ async function driveRun(
     // so a role that names one brings that connection's own models.
     const named = new Set([meta.directorProviderId, meta.workerProviderId]);
     for (const c of await listConnections(store.root)) {
-      if (named.has(c.id)) known.push(...(await connectionModels(c)).models.map((m) => ({ id: m.id, providerId: m.providerId })));
+      if (!named.has(c.id)) continue;
+      const { models: own, reachable } = await connectionModels(c);
+      known.push(...own.map((m) => ({ id: m.id, providerId: m.providerId })));
+      // One that does not answer now is no reason to have somebody else pay.
+      if (!reachable) {
+        for (const [id, on] of [[meta.directorModel, meta.directorProviderId], [meta.workerModel, meta.workerProviderId]]) {
+          if (id && on === c.id) known.push({ id, providerId: c.id });
+        }
+      }
     }
     if (!meta.directorModel) meta.directorModel = planningChoice(providerOf(meta), undefined, undefined, known, 'opus').model;
     if (!meta.workerModel) meta.workerModel = planningChoice(providerOf(meta), undefined, undefined, known, 'sonnet').model;
