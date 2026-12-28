@@ -18,6 +18,7 @@
  *  - Emit every observable event through the injected {@link Emitter}, which
  *    both broadcasts to live clients and persists to the run's event log.
  */
+import { realpathSync } from 'node:fs';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1679,8 +1680,10 @@ export class MissionRun {
    * than replacing it, so a reviewer still inherits everything the run
    * decided and only differs where the preset says it must.
    */
-  private policyFor(agent: string, override?: ToolPolicy, shellCwd?: string) {
-    return makePolicy(agent, this.meta.folder, this.runAllowed, this.allowedRoots, {
+  private policyFor(
+    agent: string, override?: ToolPolicy, at?: { folder: string; roots: Set<string>; shellCwd: string },
+  ) {
+    return makePolicy(agent, at?.folder ?? this.meta.folder, this.runAllowed, at?.roots ?? this.allowedRoots, {
       onAutoAllow: (a, toolName, reason) => this.emit('auto_allowed', { agent: a, toolName, reason }),
       onAutoDeny: (a, toolName, reason) => this.emit('auto_denied', { agent: a, toolName, reason }),
       onAsk: (a, id, req) => {
@@ -1713,7 +1716,7 @@ export class MissionRun {
     }, {
       toolPolicy: override ? { ...this.meta.toolPolicy, ...override } : this.meta.toolPolicy,
       autoAllowReadOnly: this.meta.autoAllowReadOnly,
-      shellCwd,
+      shellCwd: at?.shellCwd,
     });
   }
 
@@ -2407,9 +2410,6 @@ export class MissionRun {
     const w = this.workers.get(workerId);
     if (!w) throw new Error(`runWorker: no record for ${workerId}; launchWorker creates it`);
 
-    // Fixed for this start: the sandbox is opened once, so a folder granted
-    // while the worker runs is not inside for it until its next one.
-    const granted = new Set(this.allowedRoots);
     const codex = this.codexFor(w, resumeSessionId, overrides);
     if (resumeSessionId && w.engine === 'codex' && !codex) {
       return {
@@ -2419,17 +2419,26 @@ export class MissionRun {
       };
     }
     if (!resumeSessionId) w.engine = codex ? 'codex' : undefined;
+    // Fixed for this start: the sandbox is opened once, so a folder granted
+    // while the worker runs is not inside for it until its next one.
+    const granted = [...this.allowedRoots];
+    // Codex names directories with links resolved, a brief may not: each folder
+    // counts under both names. Read without waiting: until `w.q` is set below, a
+    // stop would not find this worker.
+    const real = (p: string) => { try { return realpathSync(p); } catch { return p; } };
+    const folder = codex ? real(this.meta.folder) : this.meta.folder;
+    const roots = new Set(codex ? [...granted, ...granted.map(real), this.meta.folder] : []);
     const q: WorkerQuery | Query = codex ? codexWorker({
       prompt, codexHome: codex.home, load: codex.load,
-      folder: this.meta.folder,
+      folder,
       session: resumeSessionId,
       model: overrides?.model || this.meta.workerModel || codex.model || undefined,
       charter: WORKER_CHARTER,
       withhold: [...SERVER_ONLY_VARS, ...AMBIENT_CREDENTIAL_VARS],
       tools: [this.reportProgressForCodex(workerId)],
       gate: codexGate({
-        folder: this.meta.folder, allowedRoots: granted,
-        policy: (cwd) => this.policyFor(workerId, overrides?.toolPolicy, cwd),
+        folder, allowedRoots: roots,
+        policy: (shellCwd) => this.policyFor(workerId, overrides?.toolPolicy, { folder, roots, shellCwd }),
         onDeny: (toolName, reason) => this.emit('auto_denied', { agent: workerId, toolName, reason }),
       }),
       maxToolCalls: WORKER_MAX_TURNS,

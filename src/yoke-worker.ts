@@ -10,8 +10,7 @@
  * yoke is loaded only when it is used. It is not on npm, so it is not a
  * dependency in package.json, and a Foreman without it runs as before.
  */
-import { readdir, readFile, stat } from 'node:fs/promises';
-import os from 'node:os';
+import { mkdir, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { WORK_DIR } from './policy.js';
 import type { CodexCall, CodexDecision } from './codex-gate.js';
@@ -42,7 +41,7 @@ export interface YokeRunOptions {
   tools: YokeTool[];
   gate(call: CodexCall, context: { signal: AbortSignal }): Promise<CodexDecision>;
   signal: AbortSignal; maxToolCalls: number;
-  sandbox: { network: boolean; write: string[] };
+  sandbox: { network: boolean; write: string[]; temp: boolean };
 }
 export interface YokeRunner { run(options: YokeRunOptions): AsyncIterable<YokeEvent> }
 export type YokeRunnerFactory = (
@@ -63,48 +62,8 @@ async function loadYoke(): Promise<Yoke> {
   }
 }
 
-/**
- * Why Codex must not be started here, or null.
- *
- * A command that a `.rules` file allows is run by Codex outside its sandbox,
- * without asking: the gate is told of the command but not of that, so "nothing
- * leaves the sandbox" would be untrue. Codex reads them from its home, from the
- * system's folder, and from `.codex` in the project and the folders above it
- * that the user trusts. All of those are looked at, whether trusted or not. Any
- * rule counts, since one that names no decision allows, and so does a file that
- * cannot be read.
- */
-export async function codexRulesProblem(codexHome: string, folder: string, system = '/etc/codex', userHome = os.homedir()): Promise<string | null> {
-  const dirs = [codexHome, system];
-  for (let at = path.resolve(folder); ; at = path.dirname(at)) {
-    // ~/.codex is a Codex home, not a project's, unless the user's home is
-    // itself a repository: then Codex reads it for every project in there.
-    if (at !== userHome || await stat(path.join(at, '.git')).then(() => true, () => false)) dirs.push(path.join(at, '.codex'));
-    if (at === path.dirname(at)) break;
-  }
-  for (const dir of dirs.map((d) => path.join(d, 'rules'))) {
-    let names: string[];
-    try {
-      names = await readdir(dir);
-    } catch (err) {
-      const { code } = err as NodeJS.ErrnoException;
-      if (code === 'ENOENT' || code === 'ENOTDIR') continue;
-      return `the command rules in ${dir} could not be read`;
-    }
-    for (const name of names.filter((n) => n.endsWith('.rules'))) {
-      const text = await readFile(path.join(dir, name), 'utf8').catch(() => null);
-      if (text === null || text.split('\n').some((l) => l.trim() && !l.trim().startsWith('#'))) {
-        return `${path.join(dir, name)} has command rules, and Codex runs what they allow outside its sandbox`;
-      }
-    }
-  }
-  return null;
-}
-
 /** Why workers cannot be run through yoke on this machine, or null. Asked before a run starts its first one. */
-export async function yokeProblem(codexHome: string, folder: string, load = loadYoke): Promise<string | null> {
-  const rules = await codexRulesProblem(codexHome, folder);
-  if (rules) return rules;
+export async function yokeProblem(codexHome: string, load = loadYoke): Promise<string | null> {
   try {
     const codex = (await (await load()).detect({ env: { CODEX_HOME: codexHome } })).find((a) => a.id === 'codex');
     if (!codex) return 'Codex is not installed';
@@ -118,6 +77,7 @@ export async function yokeProblem(codexHome: string, folder: string, load = load
 
 export interface CodexWorkerOptions {
   prompt: string;
+  /** The mission's folder, with no link in its path: Codex names its directories that way. */
   folder: string;
   /** The Codex home whose sign-in pays. yoke and Foreman do not read it; Codex does. */
   codexHome: string;
@@ -140,7 +100,8 @@ const CODEX_NOTE = `
 YOUR SANDBOX. Commands can write inside the working directory and use the
 network. Two things fail, and asking to run outside the sandbox is refused:
 writing in .git (do not commit; leave your changes uncommitted, Foreman commits
-them) and writing outside the working directory.
+them) and writing outside the working directory, /tmp included. $TMPDIR is a
+folder inside it that you can use.
 The tool this charter calls mcp__foreman__report_progress is listed for you as
 report_progress.
 `;
@@ -158,6 +119,21 @@ async function projectInstructions(folder: string): Promise<string> {
     if (text.trim()) return `\nPROJECT INSTRUCTIONS, from ${name}:\n\n${text.slice(0, INSTRUCTIONS_MAX)}\n`;
   }
   return '';
+}
+
+/**
+ * Makes `inside` under `folder`, one level at a time, and refuses a level that
+ * is a link: an earlier worker can have left one, and Foreman, which has no
+ * sandbox, would create the rest wherever it leads.
+ */
+async function folderInside(folder: string, inside: string): Promise<string> {
+  let at = await realpath(folder);
+  for (const name of inside.split(path.sep)) {
+    at = path.join(at, name);
+    await mkdir(at).catch((err: NodeJS.ErrnoException) => { if (err.code !== 'EEXIST') throw err; });
+    if (await realpath(at).catch(() => null) !== at) throw new Error(`${at} is a link, so the worker was not started. Remove it first.`);
+  }
+  return at;
 }
 
 /** yoke counts cache reads and writes inside the input; Foreman counts them apart. */
@@ -180,17 +156,17 @@ export function codexWorker(o: CodexWorkerOptions): WorkerQuery {
   const own = new Set(o.tools.map((t) => t.name));
 
   async function* messages(): AsyncGenerator<Record<string, unknown>> {
-    // Asked at every start: rules can be added while a run is going.
-    const rules = await codexRulesProblem(o.codexHome, o.folder);
-    if (rules) throw new Error(`Codex was not started: ${rules}. Another worker would meet the same: do not spawn one, tell the human.`);
     const { runner } = await (o.load ?? loadYoke)();
     const write: string[] = [];
     for (const root of o.allowedRoots) {
       if (await stat(root).then((s) => s.isDirectory(), () => false)) write.push(root);
     }
+    // The machine's temp folders are closed to it, so it gets one in the mission's.
+    const temp = await folderInside(o.folder, path.join(WORK_DIR, 'tmp'));
     const env: Record<string, string | undefined> = {
       ...Object.fromEntries(o.withhold.map((name) => [name, undefined])),
       CODEX_HOME: o.codexHome,
+      TMPDIR: temp,
       // ~/.npm is outside the sandbox, and without a cache npm does not install.
       npm_config_cache: path.join(o.folder, WORK_DIR, 'npm-cache'),
     };
@@ -198,7 +174,7 @@ export function codexWorker(o: CodexWorkerOptions): WorkerQuery {
       prompt: o.prompt, cwd: o.folder, model: o.model, session: o.session,
       systemPrompt: `${o.charter}${CODEX_NOTE}${await projectInstructions(o.folder)}`,
       tools: o.tools, gate: o.gate, signal: stop.signal, maxToolCalls: o.maxToolCalls,
-      sandbox: { network: true, write },
+      sandbox: { network: true, write, temp: false },
     });
 
     let session: string | undefined;
@@ -230,8 +206,6 @@ export function codexWorker(o: CodexWorkerOptions): WorkerQuery {
           };
           break;
         case 'log':
-          // yoke checks what Codex really opened, and says so only here.
-          if (e.text.includes('sandbox is more open than the app asked')) throw new Error(`The worker was stopped: ${e.text}`);
           yield { type: 'system', subtype: 'agent_log', session_id: session, text: e.text };
           break;
         case 'done': {
@@ -241,6 +215,7 @@ export function codexWorker(o: CodexWorkerOptions): WorkerQuery {
           // call after the last one allowed, which is announced and refused.
           const capped = e.status === 'limit' && calls.size > o.maxToolCalls;
           const why = e.failure?.kind === 'sign_in' ? `CODEX NEEDS A SIGN-IN: ${e.error}`
+            : e.failure?.kind === 'setup' ? `CODEX COULD NOT BE STARTED AS THIS MISSION NEEDS: ${e.error}\nAnother Codex worker would meet the same: do not spawn one, tell the human.`
             : e.status === 'limit' && !capped
               ? `CODEX ACCOUNT LIMIT: ${e.error}\nAnother Codex worker would meet the same limit: do not spawn one, tell the human.`
               : e.error;

@@ -4,15 +4,15 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, realpath, stat, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { codexRulesProblem, codexWorker, sdkUsage, yokeProblem, type CodexWorkerOptions, type YokeEvent, type YokeRunOptions } from './yoke-worker.js';
+import { codexWorker, sdkUsage, yokeProblem, type CodexWorkerOptions, type YokeEvent, type YokeRunOptions } from './yoke-worker.js';
 import { MissionRun, normalizeUsage } from './orchestrator.js';
 import { REVIEWER_TOOL_POLICY } from './crew.js';
 import type { RunMeta } from './types.js';
 
-const folder = () => mkdtemp(path.join(os.tmpdir(), 'foreman-yoke-'));
+const folder = async () => realpath(await mkdtemp(path.join(os.tmpdir(), 'foreman-yoke-')));
 
 async function start(script: (o: YokeRunOptions) => AsyncIterable<YokeEvent>, more: Partial<CodexWorkerOptions> = {}) {
   const seen: { env?: Record<string, string | undefined>; options?: YokeRunOptions } = {};
@@ -64,11 +64,25 @@ test('it is started inside the sandbox agreed on, with the project\'s instructio
   await writeFile(path.join(dir, 'CLAUDE.md'), 'Use tabs.');
   const { q, seen } = await start(events({ type: 'done', status: 'success' }), { folder: dir, session: 's0', allowedRoots: [granted, '/no/such/folder'] });
   await all(q);
-  assert.deepEqual(seen.options?.sandbox, { network: true, write: [granted] });
+  assert.deepEqual(seen.options?.sandbox, { network: true, write: [granted], temp: false });
   assert.equal(seen.options?.session, 's0');
   assert.match(seen.options?.systemPrompt ?? '', /^CHARTER[\s\S]*do not commit[\s\S]*from CLAUDE\.md:\n\nUse tabs\./);
-  assert.deepEqual(seen.env, { PORT: undefined, CODEX_HOME: '/codex', npm_config_cache: `${dir}/.foreman/work/npm-cache` });
+  assert.deepEqual(seen.env, { PORT: undefined, CODEX_HOME: '/codex', TMPDIR: `${dir}/.foreman/work/tmp`, npm_config_cache: `${dir}/.foreman/work/npm-cache` });
   assert.ok('PORT' in seen.env!);
+  assert.ok((await stat(seen.env!.TMPDIR!)).isDirectory());
+});
+
+test('a work folder that is a link is not followed out of the mission', async () => {
+  for (const at of ['.foreman', '.foreman/work', '.foreman/work/tmp']) {
+    const dir = await folder();
+    const outside = await folder();
+    await mkdir(path.dirname(path.join(dir, at)), { recursive: true });
+    await symlink(outside, path.join(dir, at));
+    const { q, seen } = await start(events({ type: 'done', status: 'success' }), { folder: dir });
+    await assert.rejects(all(q), /is a link/);
+    assert.deepEqual(await readdir(outside), [], `nothing made through ${at}`);
+    assert.equal(seen.options, undefined);
+  }
 });
 
 test('the ways it can end badly are told apart', async () => {
@@ -78,6 +92,8 @@ test('the ways it can end badly are told apart', async () => {
   const account = await end({ type: 'done', status: 'limit', error: 'You\'ve hit your usage limit.' });
   assert.equal(account.subtype, 'error_during_execution', 'the account\'s limit is not one to continue past');
   assert.match(account.result, /CODEX ACCOUNT LIMIT: You've hit/);
+  const setup = await end({ type: 'done', status: 'error', error: 'more open', failure: { kind: 'setup' } });
+  assert.match(setup.result, /COULD NOT BE STARTED[^\n]*more open\n.*do not spawn one/);
   const after = async (...ids: string[]) => (await all((await start(events(
     ...ids.map((id): YokeEvent => ({ type: 'tool_call', id, name: 'Bash', input: {} })), { type: 'done', status: 'limit', error: 'cap' },
   ), { maxToolCalls: 2 })).q)).at(-1).subtype;
@@ -98,40 +114,14 @@ test('interrupt aborts the run', async () => {
   assert.equal((await all(q)).at(-1).is_error, true);
 });
 
-test('it does not start where the user\'s own rules let commands out of the sandbox', async () => {
-  const home = await folder();
-  const dir = await folder();
-  assert.equal(await codexRulesProblem(home, dir), null, 'no rules folder');
-  await mkdir(path.join(home, 'rules'));
-  await writeFile(path.join(home, 'rules', 'default.rules'), '# none yet\n\n');
-  assert.equal(await codexRulesProblem(home, dir), null);
-  assert.match(await yokeProblem(home, dir, async () => { throw new Error('no yoke'); }) ?? '', /no yoke/);
+test('a machine that cannot run it says why before a worker is started', async () => {
+  assert.match(await yokeProblem('/codex', async () => { throw new Error('no yoke'); }) ?? '', /no yoke/);
   const having = (...found: { id: string; version: string; testedVersion: string; versionIs: string; can: { gate: string } }[]) =>
-    yokeProblem(home, dir, async () => ({ runner: () => { throw new Error('not run'); }, detect: async () => found }));
+    yokeProblem('/codex', async () => ({ runner: () => { throw new Error('not run'); }, detect: async () => found }));
   assert.match(await having() ?? '', /not installed/);
-  assert.match(await having({ id: 'codex', version: '0.1', testedVersion: '0.2', versionIs: 'older', can: { gate: 'partial' } }) ?? '', /every call/);
-  assert.equal(await having({ id: 'codex', version: '0.2-alpha.1', testedVersion: '0.2', versionIs: 'older', can: { gate: 'every-call' } }), null);
-  assert.equal(await having({ id: 'codex', version: '0.2', testedVersion: '0.2', versionIs: 'tested', can: { gate: 'every-call' } }), null);
-  // A trusted repository above the mission's folder, and the machine's own.
-  const parent = await folder();
-  await mkdir(path.join(parent, '.codex', 'rules'), { recursive: true });
-  await writeFile(path.join(parent, '.codex', 'rules', 'x.rules'), 'prefix_rule(pattern=["node"])');
-  assert.match(await codexRulesProblem(home, path.join(parent, 'app', 'web')) ?? '', /outside its sandbox/);
-  const inHome = () => codexRulesProblem(home, path.join(parent, 'app'), '/none', parent);
-  assert.equal(await inHome(), null, 'the user\'s own ~/.codex, beside another Codex home');
-  await mkdir(path.join(parent, '.git'));
-  assert.match(await inHome() ?? '', /outside its sandbox/, 'a home that is a repository');
-  assert.match(await codexRulesProblem(home, dir, path.join(parent, '.codex')) ?? '', /outside its sandbox/);
-  await writeFile(path.join(home, 'rules', 'default.rules'), 'prefix_rule(pattern=["uv", "run"])\n');
-  assert.match(await codexRulesProblem(home, dir) ?? '', /outside its sandbox/);
-  const { q, seen } = await start(events({ type: 'done', status: 'success' }), { codexHome: home });
-  await assert.rejects(all(q), /was not started/);
-  assert.equal(seen.options, undefined);
-});
-
-test('a sandbox more open than asked stops the worker', async () => {
-  const { q } = await start(events({ type: 'log', text: 'Codex\'s sandbox is more open than the app asked: everything' }, { type: 'done', status: 'success' }));
-  await assert.rejects(all(q), /more open/);
+  const old = { id: 'codex', version: '0.1', testedVersion: '0.2', versionIs: 'older', can: { gate: 'partial' } };
+  assert.match(await having(old) ?? '', /every call/);
+  assert.equal(await having({ ...old, version: '0.2-alpha.1', can: { gate: 'every-call' } }), null);
 });
 
 type Scripted = {
@@ -141,8 +131,24 @@ type Scripted = {
   gitLine(): string;
   meta: RunMeta;
 };
+test('a stop right after the launch is not missed', async () => {
+  const run = new MissionRun({
+    id: 'r', projectId: 'p', projectName: 'p', folder: await folder(), mission: 'm', budgetUsd: 1, costUsd: 0, status: 'running', startedAt: 0, workers: [],
+  } as unknown as RunMeta, () => {}, () => {}, {
+    director: {}, worker: {}, workerCodex: { home: '/codex', load: async () => ({ runner: () => ({
+      run: async function* (o: YokeRunOptions): AsyncGenerator<YokeEvent> { yield { type: 'done', status: o.signal.aborted ? 'stopped' : 'success' }; },
+    }) }) },
+  }) as unknown as Scripted & { interrupt(): Promise<void> };
+  const w = run.launchWorker('worker-1', 'do it');
+  await run.interrupt();
+  assert.equal((await w.promise).isError, true);
+});
+
 test('runWorker drives it: model, gate, progress, continuation, follow-up and usage', async () => {
-  const dir = await folder();
+  // The project is known by a link, and Codex answers with the real path.
+  const dir = await realpath(await folder());
+  const link = path.join(await folder(), 'link');
+  await symlink(dir, link);
   const runs: YokeRunOptions[] = [];
   const seen: { event: string; data: any }[] = [];
   const script = async function* (o: YokeRunOptions): AsyncGenerator<YokeEvent> {
@@ -152,6 +158,8 @@ test('runWorker drives it: model, gate, progress, continuation, follow-up and us
       const signal = o.signal;
       assert.equal((await o.gate({ id: '1', source: 'agent', tool: 'Bash', input: { command: 'touch ../x', cwd: dir } }, { signal })).decision, 'deny');
       assert.equal((await o.gate({ id: '2', source: 'agent', tool: 'Bash', input: { command: 'ls', cwd: dir } }, { signal })).decision, 'allow');
+      assert.equal((await o.gate({ id: '3', source: 'agent', tool: 'Bash', input: { command: `touch ${link}/a`, cwd: dir } }, { signal })).decision, 'allow');
+      assert.equal(o.cwd, dir);
       assert.match(String(o.tools[0].run({ status: 'halfway' })), /Noted/);
       assert.equal((o.tools[0].run({ status: 3 }) as { isError?: boolean }).isError, true);
       for (let i = 0; i <= 100; i++) yield { type: 'tool_call', id: `c${i}`, name: 'Bash', input: { command: `echo ${i}` } };
@@ -162,7 +170,7 @@ test('runWorker drives it: model, gate, progress, continuation, follow-up and us
     }
   };
   const run = new MissionRun({
-    id: 'r', projectId: 'p', projectName: 'p', folder: dir, mission: 'm', budgetUsd: 1, costUsd: 0, status: 'running', startedAt: 0, workers: [],
+    id: 'r', projectId: 'p', projectName: 'p', folder: link, mission: 'm', budgetUsd: 1, costUsd: 0, status: 'running', startedAt: 0, workers: [],
     git: { branch: 'b', base: 'main' },
   } as unknown as RunMeta, (event, data) => seen.push({ event, data }), () => {}, {
     director: {}, worker: {}, workerCodex: { home: '/codex', model: 'from-connection', load: async () => ({ runner: () => ({ run: script }) }) },

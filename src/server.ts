@@ -959,10 +959,10 @@ async function agentEnvFor(
  * run says so and its workers go through the gateway as they always did.
  */
 async function workerCodexFor(
-  worker: ResolvedProvider, folder: string, emit: (event: string, data: unknown) => void,
+  worker: ResolvedProvider, emit: (event: string, data: unknown) => void,
 ): Promise<{ home: string; model?: string } | undefined> {
   if (!yokeEnabled() || !worker.codexHome) return undefined;
-  const problem = await yokeProblem(worker.codexHome, folder);
+  const problem = await yokeProblem(worker.codexHome);
   emit('run_note', {
     text: problem
       ? `Workers run through the gateway, not through yoke: ${problem}.`
@@ -2217,7 +2217,7 @@ async function driveRun(
         ? await agentEnvFor(directorProvider, meta.id, key)
         : await agentEnvFor(workerProvider, meta.id, key),
       crew: await crewEnvsFor(meta, key, settled?.crew),
-      workerCodex: await workerCodexFor(workerProvider, meta.folder, emit),
+      workerCodex: await workerCodexFor(workerProvider, emit),
     };
     // Only roles that actually go through a gateway are counted there; a
     // native role's tokens arrive on the SDK's own result message, and adding
