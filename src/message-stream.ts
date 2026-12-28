@@ -9,14 +9,17 @@ export class MessageStream implements AsyncIterable<SDKUserMessage> {
   private queue: string[] = [];
   private waiter: (() => void) | null = null;
   private closed = false;
+  /** How many there have been. */
+  pushed = 0;
   private listeners = new Set<() => void>();
-  /** What the model has not been shown to have read; followed only for a reader that says so. */
-  private unread: Set<string> | null = null;
+  /** What the model has not been shown to have read; followed only for a reader that says so. The same words sent twice are two messages. */
+  private unread: string[] | null = null;
 
   push(text: string): boolean {
     if (this.closed) return false;
     this.queue.push(text);
-    this.unread?.add(text);
+    this.pushed++;
+    this.unread?.push(text);
     this.wake();
     for (const told of [...this.listeners]) told();
     return true;
@@ -36,6 +39,11 @@ export class MessageStream implements AsyncIterable<SDKUserMessage> {
     return this.queue.length;
   }
 
+  /** Whether this still waits to be taken, as it was pushed or as it was given back. */
+  holds(text: string): boolean {
+    return this.queue.some((t) => t.includes(text));
+  }
+
   /** Told of each push. Returns the way to stop. */
   onPush(told: () => void): () => void {
     this.listeners.add(told);
@@ -45,17 +53,18 @@ export class MessageStream implements AsyncIterable<SDKUserMessage> {
   // -- for a reader that says what the model has read -----------------------
 
   follow(): void {
-    this.unread = new Set();
+    this.unread = [];
   }
 
   /** Whether something is on its way to a model that has not read it. Always false for a reader that does not say. */
   get hasUnread(): boolean {
-    return (this.unread?.size ?? 0) > 0;
+    return (this.unread?.length ?? 0) > 0;
   }
 
   /** The model has it, or will not get it now: it is no longer on its way. */
   settle(text: string): void {
-    this.unread?.delete(text);
+    const at = this.unread?.indexOf(text) ?? -1;
+    if (at >= 0) this.unread!.splice(at, 1);
   }
 
   /** Everything queued, as one prompt; waits for it. Undefined once closed: nothing starts after that. */
@@ -64,7 +73,7 @@ export class MessageStream implements AsyncIterable<SDKUserMessage> {
     if (this.closed) return undefined;
     const texts = this.queue.splice(0);
     // It is the prompt now, and no wait can start before the model has it.
-    for (const t of texts) this.unread?.delete(t);
+    for (const t of texts) this.settle(t);
     return texts.join('\n\n');
   }
 

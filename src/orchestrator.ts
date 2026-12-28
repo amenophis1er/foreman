@@ -955,6 +955,10 @@ export class MissionRun {
   private readonly askTimers = new Map<string, { cancel(): void }>();
   /** The director's streaming prompt; steering pushes into it. */
   private directorInput?: MessageStream;
+  /** The wind-down order given in the middle of a run of Codex. */
+  private lastOrder?: string;
+  /** How often a wait was ended for messages up to this one. */
+  private cutShort = { at: 0, times: 0 };
   /** Whether this start's director is Codex itself. */
   private directorOnCodex = false;
   /** The project's notes as a worker-prompt section, read once per start; empty when there are none. */
@@ -1300,7 +1304,9 @@ export class MissionRun {
   private async unlessTold<T>(work: Promise<T>): Promise<T | 'told'> {
     const input = this.directorInput;
     if (!input) return work;
-    if (input.hasUnread) return 'told';
+    // A few times for each message, no more: were one never taken up, every wait would end at once, and each is paid for.
+    if (input.pushed !== this.cutShort.at) this.cutShort = { at: input.pushed, times: 0 };
+    if (input.hasUnread && this.cutShort.times++ < 3) return 'told';
     let deaf = () => {};
     const told = new Promise<'told'>((resolve) => { deaf = input.onPush(() => resolve('told')); });
     return Promise.race([work, told]).finally(() => deaf());
@@ -1524,7 +1530,8 @@ export class MissionRun {
           const windDown = this.budgetWindDown();
           if (windDown) {
             input.push(windDown);
-          } else if (this.budgetStopped) {
+          } else if (this.budgetStopped && !(this.lastOrder && input.holds(this.lastOrder))) {
+            // Unless the order for the last turn came too late for the one that ended: then that turn is still to come.
             input.close();
             this.emit('message', { agent: 'director', msg });
             break;
@@ -2314,7 +2321,7 @@ export class MissionRun {
     // room to ask for more until 125%.
     if (this.directorOnCodex && !(isPriced(this.meta) && this.capReached()?.startsWith('BUDGET'))) {
       const windDown = this.budgetWindDown();
-      if (windDown) this.directorInput?.push(windDown);
+      if (windDown && this.directorInput?.push(windDown)) this.lastOrder = windDown;
     }
     const elapsed = (Date.now() - this.startedAt) / 1000;
     const maxSeconds = this.meta.maxSeconds ?? DEFAULT_MAX_SECONDS;

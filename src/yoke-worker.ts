@@ -347,9 +347,13 @@ export function codexDirector(o: Omit<CodexWorkerOptions, 'prompt' | 'director' 
     const sofar = (usage: unknown) => Object.fromEntries(
       Object.entries(usage as Record<string, number>).map(([k, n]) => [k, n + (before[k] ?? 0)]));
     const repeated = new Set<string>();
+    // A prompt whose run ended before the model said a word: the next one starts with it, or a mission could go on without its text.
+    let unanswered = '';
     for (;;) {
-      const prompt = await input.take();
-      if (prompt === undefined || stopped) return;
+      const next = await input.take();
+      if (next === undefined || stopped) return;
+      const prompt = unanswered + next;
+      unanswered = `${prompt}\n\n`;
       const sent = new Map<string, string>();
       let run: YokeRun | undefined;
       const pass = () => input.offer((text) => {
@@ -362,6 +366,7 @@ export function codexDirector(o: Omit<CodexWorkerOptions, 'prompt' | 'director' 
       try {
         for await (const m of running) {
           if (typeof m.session_id === 'string') session = m.session_id;
+          if (m.type === 'assistant') unanswered = '';
           if (m.type === SEEN) {
             input.settle(sent.get(m.id as string) ?? '');
             continue;

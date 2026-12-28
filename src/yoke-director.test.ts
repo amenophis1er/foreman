@@ -153,6 +153,8 @@ test('waiting for a worker ends when a note arrives, and does not start over one
   run.steer('look here');
   assert.match(String((await waiting as { text: string }).text), /message for you has arrived/);
   assert.match(String((await tools(s)('wait_for_worker', { timeoutSeconds: 60 }) as { text: string }).text), /message for you/, 'not read yet');
+  for (let i = 0; i < 2; i++) await tools(s)('wait_for_worker', { timeoutSeconds: 60 });
+  assert.match(String((await tools(s)('wait_for_worker', { timeoutSeconds: 0 }) as { text: string }).text), /Still running after 0s/, 'not for ever');
   s.say({ type: 'message_seen', id: 'm0' });
   await tick();
   assert.match(String((await tools(s)('wait_for_worker', { timeoutSeconds: 0 }) as { text: string }).text), /Still running after 0s/);
@@ -189,6 +191,44 @@ test('past the time cap the last turn is announced during the run, which then en
   assert.equal(runs.length, 1);
   assert.equal(meta.stopReason, 'time');
   assert.equal(meta.status, 'interrupted');
+});
+
+test('an order for the last turn that came as the run ended still gets its turn, and only one', async () => {
+  const { run, meta, over, nth, runs } = await mission({ maxSeconds: 0 } as never);
+  const s = await nth(0);
+  s.say({ type: 'session', id: 's' }, { type: 'text', text: 'x' });
+  await tick();
+  s.open = false;
+  (run as unknown as { enforceCapsFromOutside(): void }).enforceCapsFromOutside();
+  assert.equal(s.sent.length, 0);
+  s.say(done());
+  const last = await nth(1);
+  assert.match(last.options.prompt, /LAST turn/);
+  last.say({ type: 'session', id: 's' }, { type: 'text', text: 'y' }, done());
+  await over;
+  assert.equal(runs.length, 2);
+  assert.equal(meta.status, 'interrupted');
+});
+
+test('a run that fails before a word does not leave the next one without the mission', async () => {
+  const { run, over, nth } = await mission();
+  const s = await nth(0);
+  run.steer('use blue');
+  s.say(done({ status: 'error', error: 'no start', unseen: [{ id: 'm0', inSession: false }] }));
+  const second = await nth(1);
+  assert.match(second.options.prompt, /MISSION: M[\s\S]*use blue/);
+  second.say({ type: 'session', id: 's' }, { type: 'text', text: 'ok' }, done());
+  await over;
+});
+
+test('the same words sent twice are two messages', () => {
+  const input = new MessageStream();
+  input.follow();
+  input.push('a'); input.push('a');
+  input.settle('a');
+  assert.equal(input.hasUnread, true);
+  input.settle('a');
+  assert.equal(input.hasUnread, false);
 });
 
 test('a conversation of Claude Code is not handed to Codex: a new one starts, and says so', async () => {
