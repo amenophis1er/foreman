@@ -42,7 +42,7 @@
 import os from 'node:os';
 import { lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
-import type { CanUseTool, PermissionResult, PermissionUpdate } from '@anthropic-ai/claude-agent-sdk';
+import type { CanUseTool, Options, PermissionResult } from '@anthropic-ai/claude-agent-sdk';
 import type { ToolPolicy } from './types.js';
 
 /**
@@ -137,16 +137,54 @@ function isProjectFile(full: string, folder: string): boolean {
 /** Browser tools that are never available. */
 const REFUSED_BROWSER_TOOLS = ['browser_run_code_unsafe', 'browser_run_code'].map((t) => `mcp__playwright__${t}`);
 
+/** The reason our own hook gives for asking. It tells the policy that no rule and no warning is behind the question. */
+const FOREMAN_ASKS = 'Foreman decides';
+
+/** Tools whose use Foreman has rules about, whatever else is configured. */
+const RULED_TOOLS = new Set(['Bash', 'Monitor', 'Write', 'Edit', 'NotebookEdit', 'WebFetch', 'WebSearch']);
+
+/** Tools that are another by nature, and follow its setting when they have none of their own: Monitor runs a shell command. */
+const SAME_RULE_AS: Record<string, string> = { Monitor: 'Bash', NotebookEdit: 'Edit' };
+
+/** Claude Code's settings: they can allow tools and run hooks, so an agent that edits them edits its own rules. */
+const isClaudeSettings = (file: string): boolean => /(^|\/)\.claude\/settings[^/]*\.json$/i.test(file);
+
 /**
- * The same said to the SDK. A permission saved in the project's or the user's
- * own Claude settings lets a tool run without `canUseTool` being called, so
- * nothing in this file would see it. An ask rule outranks a saved allow, and
- * brings every browser call here.
+ * Brings the tools `asks` names to `canUseTool`, whatever permission is saved.
+ *
+ * A permission saved in the project's or the user's own Claude settings lets a
+ * tool run without `canUseTool` being called, so no rule of Foreman's would see
+ * the call. A hook that answers "ask"
+ * outranks a saved allow. It is a hook and not an ask rule because the SDK
+ * would report our rule in place of one the user wrote. What it does not cover:
+ * hooks in those settings, which are commands of their own. `makePolicy` asks
+ * before an agent edits them with a file tool; a shell script can still do it.
  */
-export const BROWSER_QUERY_OPTIONS = {
-  disallowedTools: REFUSED_BROWSER_TOOLS,
-  settings: { permissions: { ask: ['mcp__playwright'] } },
-};
+export function alwaysAsked(asks: (toolName: string) => boolean): Pick<Options, 'hooks'> {
+  return {
+    hooks: {
+      PreToolUse: [{
+        hooks: [async (event) => event.hook_event_name === 'PreToolUse' && asks(event.tool_name)
+          ? { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: FOREMAN_ASKS } }
+          : {}],
+      }],
+    },
+  };
+}
+
+/**
+ * What a director's or worker's session is given so that `makePolicy` is asked.
+ * Other tools, such as those of MCP servers the user set up, keep the
+ * permissions the user saved for them, unless the project's policy says
+ * otherwise.
+ */
+export function policyQueryOptions(toolPolicy?: ToolPolicy): Pick<Options, 'hooks' | 'disallowedTools'> {
+  return {
+    disallowedTools: REFUSED_BROWSER_TOOLS,
+    ...alwaysAsked((tool) => RULED_TOOLS.has(tool) || tool.startsWith('mcp__playwright__')
+      || (toolPolicy?.[tool] !== undefined && toolPolicy[tool] !== 'allow')),
+  };
+}
 
 /** Where the browser server saves what it was given no name for, downloads too, relative to the mission folder. */
 export const BROWSER_OUTPUT = '.playwright-mcp';
@@ -597,7 +635,6 @@ export const ESCAPE_GRANT_HINT =
 export interface PendingPermission {
   resolve: (r: PermissionResult) => void;
   toolName: string;
-  suggestions?: PermissionUpdate[];
   /**
    * Present only when the ask was raised by the folder boundary (an outside
    * Write/Edit, or a Bash command `bashEscape` flagged). It is the absolute
@@ -682,7 +719,10 @@ export function makePolicy(
     // instruction rather than a heuristic, so it still forces a prompt, as
     // does the folder boundary checked below.
     const routine = !opts.matchedAskRule;
-    const filePath = typeof input.file_path === 'string' ? path.resolve(input.file_path) : null;
+    const sdkReason = opts.decisionReason === FOREMAN_ASKS ? undefined : opts.decisionReason;
+    const named = toolName === 'NotebookEdit' ? input.notebook_path ?? input.file_path : input.file_path;
+    const filePath = typeof named === 'string' ? path.resolve(folder, named) : null;
+    const isShell = toolName === 'Bash' || toolName === 'Monitor';
     const isMissionDocWrite =
       (toolName === 'Write' || toolName === 'Edit') &&
       filePath !== null &&
@@ -702,7 +742,7 @@ export function makePolicy(
     // human allows it, so its `cd` is remembered only after an allow below.
     const shellAfter = { cwd: shell.cwd };
     const escape =
-      toolName === 'Bash' && typeof input.command === 'string'
+      isShell && typeof input.command === 'string'
         ? bashEscape(input.command, folder, allowedRoots, shellAfter)
         : null;
     const rememberCwd = () => { if (toolName === 'Bash') shell.cwd = shellAfter.cwd; };
@@ -713,9 +753,11 @@ export function makePolicy(
     // single file would re-prompt on it.
     const escapedPath = escape?.grant ?? (outsideFolder ? path.dirname(filePath!) : undefined);
 
-    const granted = toolPolicy[toolName] === 'allow' || runAllowed.has(toolName);
+    const setting = toolPolicy[toolName] ?? toolPolicy[SAME_RULE_AS[toolName]];
+    const editsSettings = filePath !== null && toolName !== 'Read' && isClaudeSettings(filePath);
+    const granted = (setting === 'allow' || runAllowed.has(toolName)) && !editsSettings;
 
-    if (toolPolicy[toolName] === 'deny') {
+    if (setting === 'deny') {
       return {
         behavior: 'deny',
         message: `${toolName} is denied by this project's tool policy. ` +
@@ -739,7 +781,7 @@ export function makePolicy(
       )
     ) {
       // Carry the reason through so the log shows what was waved past.
-      hooks.onAutoAllow(agent, toolName, opts.decisionReason);
+      hooks.onAutoAllow(agent, toolName, sdkReason);
       rememberCwd();
       return { behavior: 'allow' };
     }
@@ -758,7 +800,7 @@ export function makePolicy(
     const outsidePath = escape?.path ?? (outsideFolder ? filePath : null);
     if (
       leavesFolder && outsidePath !== null && isTempPath(outsidePath) &&
-      (toolName === 'Bash' || toolName === 'Write' || toolName === 'Edit' || toolName === 'NotebookEdit')
+      (isShell || toolName === 'Write' || toolName === 'Edit' || toolName === 'NotebookEdit')
     ) {
       const message = tempDirDenial(outsidePath, folder);
       hooks.onAutoDeny?.(agent, toolName, message);
@@ -778,6 +820,10 @@ export function makePolicy(
       title = 'File edit leaves the mission folder';
       description = `${filePath} is outside the mission folder. Path: ${escapedPath}. ${ESCAPE_GRANT_HINT}`;
     }
+    if (editsSettings && !leavesFolder) {
+      title = 'Edits Claude\'s own settings';
+      description = `${filePath} can allow tools and run commands without asking. This is asked each time.`;
+    }
     hooks.onAsk(agent, id, {
       toolName,
       input,
@@ -789,14 +835,14 @@ export function makePolicy(
       // tells the reader nothing about why THIS one stopped.
       decisionReason: leavesFolder
         ? (escape?.reason ?? `${filePath} is outside the mission folder`)
-        : opts.decisionReason,
+        : sdkReason,
       escapedPath,
     });
 
     return new Promise<PermissionResult>((resolve) => {
       hooks.register(id, {
         resolve: (r) => { if (r.behavior === 'allow') rememberCwd(); resolve(r); },
-        toolName, suggestions: opts.suggestions, escapedPath,
+        toolName, escapedPath,
       });
       opts.signal.addEventListener('abort', () => {
         if (hooks.unregister(id)) {

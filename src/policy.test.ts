@@ -11,6 +11,7 @@ import path from 'node:path';
 import {
   bashEscape, bashEscapesFolder, browserToolDecision, makePolicy, ESCAPE_GRANT_HINT, WORK_DIR, isTempPath, tempDirDenial, tempRoots,
   type PendingPermission, type PolicyHooks,
+  policyQueryOptions,
 } from './policy.js';
 
 const FOLDER = '/Users/x/proj';
@@ -539,4 +540,64 @@ test('makePolicy: a grant for browser tabs does not open the web', async () => {
   const tool = 'mcp__playwright__browser_tabs';
   await askAndAbort(makePolicy('worker-1', FOLDER, new Set([tool]), new Set(), hooks), tool, { action: 'new', url: 'https://example.com' });
   assert.equal(asks.length, 1);
+});
+
+test('a permission saved in Claude\'s settings does not keep a call from the policy', async () => {
+  const decision = async (options: ReturnType<typeof policyQueryOptions>, tool_name: string) => {
+    const out = await options.hooks!.PreToolUse![0]!.hooks[0]!(
+      { hook_event_name: 'PreToolUse', tool_name } as never, undefined, { signal: new AbortController().signal });
+    return (out as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision;
+  };
+  const plain = policyQueryOptions();
+  for (const tool of ['Bash', 'Monitor', 'Write', 'Edit', 'NotebookEdit', 'WebFetch', 'WebSearch', 'mcp__playwright__browser_navigate']) {
+    assert.equal(await decision(plain, tool), 'ask', tool);
+  }
+  // Asking about these would raise cards for what nobody restricted.
+  for (const tool of ['Read', 'ToolSearch', 'mcp__foreman__spawn_worker', 'mcp__other__send']) {
+    assert.equal(await decision(plain, tool), undefined, tool);
+  }
+  assert.equal(await decision(policyQueryOptions({ Read: 'deny' }), 'Read'), 'ask');
+  assert.ok(plain.disallowedTools?.includes('mcp__playwright__browser_run_code_unsafe'));
+});
+
+test('the hook\'s own reason is neither logged nor shown', async () => {
+  const seen: unknown[] = [];
+  const policy = makePolicy('w', FOLDER, new Set(), new Set(), {
+    onAutoAllow: (_a, _t, reason) => seen.push(reason),
+    onAsk: (_a, _id, request) => seen.push(request.decisionReason),
+    register: (_id, pending) => pending.resolve({ behavior: 'deny', message: '' }),
+    unregister: () => false,
+  }, { toolPolicy: { WebSearch: 'ask' }, autoAllowReadOnly: false });
+  const opts = { signal: new AbortController().signal, toolUseID: 't', requestId: 'r', decisionReason: 'Foreman decides' };
+  await policy('Bash', { command: 'ls' }, opts);
+  await policy('WebSearch', { query: 'x' }, opts);
+  assert.deepEqual(seen, [undefined, undefined]);
+});
+
+test('a notebook, a Monitor and Claude\'s settings are held to the same rules as what they resemble', async () => {
+  const verdict = async (tool: string, input: Record<string, unknown>, toolPolicy?: Record<string, 'allow' | 'ask' | 'deny'>, granted: string[] = []) => {
+    let asked = false;
+    const policy = makePolicy('w', FOLDER, new Set(granted), new Set(), {
+      onAutoAllow: () => {},
+      onAsk: () => { asked = true; },
+      register: (_id, pending) => pending.resolve({ behavior: 'deny', message: '' }),
+      unregister: () => false,
+    }, { toolPolicy });
+    const r = await policy(tool, input, { signal: new AbortController().signal, toolUseID: 't', requestId: 'r' });
+    return asked ? 'ask' : r!.behavior;
+  };
+  const notebook = (p: string) => ({ notebook_path: p, new_source: 'x' });
+  assert.equal(await verdict('NotebookEdit', notebook(`${FOLDER}/a.ipynb`)), 'allow', 'no card for ordinary work');
+  assert.equal(await verdict('NotebookEdit', notebook('/Users/x/other/a.ipynb'), undefined, ['NotebookEdit']), 'ask');
+  assert.equal(await verdict('NotebookEdit', notebook(`${FOLDER}/a.ipynb`), { Edit: 'deny' }), 'deny');
+
+  assert.equal(await verdict('Monitor', { command: 'tail -f log' }), 'allow');
+  assert.equal(await verdict('Monitor', { command: 'touch /Users/x/other/a' }), 'ask');
+  assert.equal(await verdict('Monitor', { command: 'ls' }, { Bash: 'deny' }), 'deny');
+
+  for (const file of ['.claude/settings.json', '.claude/settings.local.json', 'sub/.CLAUDE/settings.local.json']) {
+    assert.equal(await verdict('Write', { file_path: `${FOLDER}/${file}`, content: '' }, undefined, ['Write']), 'ask', file);
+  }
+  assert.equal(await verdict('Write', { file_path: `${FOLDER}/.claude/commands/x.md`, content: '' }), 'allow');
+  assert.equal(await verdict('Read', { file_path: `${FOLDER}/.claude/settings.json` }), 'allow');
 });
