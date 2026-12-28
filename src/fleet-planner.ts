@@ -27,6 +27,7 @@ import {
   type CanUseTool, type PermissionResult, type SDKMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentEnv } from './provider.js';
+import { alwaysAsked } from './policy.js';
 import { modelsSection, needsBrowser, pickKnownModel, type PlannerModel } from './planner.js';
 import { describeCadence } from './schedule.js';
 import type { MissionProposal, Schedule } from './types.js';
@@ -427,6 +428,8 @@ export async function runFleetTurn(turn: FleetTurn): Promise<FleetResult> {
           append: CHARTER + modelsSection(turn.models) + situation(turn),
         },
         mcpServers: { fleet: createSdkMcpServer({ name: 'fleet', tools }) },
+        // Nor the MCP servers of the user's own Claude setup, even with a permission saved for them.
+        ...alwaysAsked((tool) => tool.startsWith('mcp__')),
         canUseTool,
         abortController: turn.abort,
         ...turn.agentEnv,

@@ -9,9 +9,11 @@
  *  3. Writes/edits inside the mission's `.foreman/` directory are auto-allowed
  *     (the mission doc is Foreman bookkeeping, not user code).
  *  4. Playwright browser tools (headless, isolated profile) are auto-allowed
- *     EXCEPT navigation to non-local URLs, which prompts — the browser can
- *     freely exercise the app under test but going out to the internet is a
- *     human decision.
+ *     EXCEPT that a non-local URL prompts — the browser can freely exercise
+ *     the app under test but going out to the internet is a human decision —
+ *     as does a tool Foreman does not know. Code run in the browser server
+ *     itself, and files outside the folder or in `.git` or `.claude`, are
+ *     refused. "Always" on such a card means this once.
  *  5. Tools granted by the human — "always allow" for this run, or an
  *     'allow' in the Settings tool policy — are auto-allowed. A matched
  *     ask-rule still forces a prompt; the SDK's heuristic decisionReason
@@ -38,8 +40,9 @@
  *  9. Everything else prompts.
  */
 import os from 'node:os';
+import { lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
-import type { CanUseTool, PermissionResult, PermissionUpdate } from '@anthropic-ai/claude-agent-sdk';
+import type { CanUseTool, Options, PermissionResult } from '@anthropic-ai/claude-agent-sdk';
 import type { ToolPolicy } from './types.js';
 
 /**
@@ -77,24 +80,179 @@ export const AUTO_ALLOW_TOOLS: ReadonlySet<string> = new Set([
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '0.0.0.0']);
 
 /**
- * Decides whether a Playwright tool call is silently allowed. Everything is
- * (clicks, typing, screenshots act on the already-open page) except
- * navigation to a non-local URL.
+ * Browser tools that act on the open page, and may do so without asking.
+ * Listed by name: one that a later Playwright adds is asked about until
+ * somebody has looked at what it can do.
+ */
+const PAGE_TOOLS: ReadonlySet<string> = new Set([
+  'browser_close', 'browser_resize', 'browser_console_messages', 'browser_handle_dialog',
+  'browser_evaluate', 'browser_file_upload', 'browser_drop', 'browser_find', 'browser_fill_form',
+  'browser_press_key', 'browser_type', 'browser_navigate', 'browser_navigate_back',
+  'browser_network_requests', 'browser_network_request', 'browser_take_screenshot',
+  'browser_snapshot', 'browser_click', 'browser_drag', 'browser_hover', 'browser_select_option',
+  'browser_tabs', 'browser_wait_for',
+]);
+
+export type BrowserDecision =
+  | { decision: 'allow' | 'ask' }
+  | { decision: 'deny'; reason: string };
+
+const isLocalUrl = (raw: unknown): boolean => {
+  if (raw === 'about:blank') return true;
+  try {
+    const url = new URL(String(raw));
+    return /^https?:$/.test(url.protocol) && LOCAL_HOSTS.has(url.hostname);
+  } catch {
+    return false; // unparseable target: a human should look at it
+  }
+};
+
+/** The path with its links followed, as far as it exists; null when a link leads to nothing, which a write would then create. */
+function followed(p: string): string | null {
+  try {
+    return realpathSync(p);
+  } catch {
+    if (lstatSync(p, { throwIfNoEntry: false })) return null;
+    const parent = path.dirname(p);
+    const base = parent === p ? p : followed(parent);
+    return base === null || parent === p ? base : path.join(base, path.basename(p));
+  }
+}
+
+/** Folders whose files run or are obeyed later: git's hooks, and Claude Code's settings, which could allow what is refused here. */
+const OBEYED_LATER = ['.git', '.claude'];
+
+/** Inside the folder and not in one of those, as written and with links followed. */
+function isProjectFile(full: string, folder: string): boolean {
+  const within = (file: string | null, root: string | null) =>
+    file !== null && root !== null && underAnyRoot(file, [root]) &&
+    !path.relative(root, file).toLowerCase().split(path.sep).some((part) => OBEYED_LATER.includes(part));
+  try {
+    return within(full, path.resolve(folder)) && within(followed(full), followed(path.resolve(folder)));
+  } catch {
+    return false; // a path that cannot be looked at
+  }
+}
+
+/** Browser tools that are never available. */
+const REFUSED_BROWSER_TOOLS = ['browser_run_code_unsafe', 'browser_run_code'].map((t) => `mcp__playwright__${t}`);
+
+/** The reason our own hook gives for asking. It tells the policy that no rule and no warning is behind the question. */
+const FOREMAN_ASKS = 'Foreman decides';
+
+/** Tools whose use Foreman has rules about, whatever else is configured. */
+const RULED_TOOLS = new Set(['Bash', 'Monitor', 'Write', 'Edit', 'NotebookEdit', 'WebFetch', 'WebSearch']);
+
+/** Tools that are another by nature, and follow its setting when they have none of their own: Monitor runs a shell command. */
+const SAME_RULE_AS: Record<string, string> = { Monitor: 'Bash', NotebookEdit: 'Edit' };
+
+/** Claude Code's settings: they can allow tools and run hooks, so an agent that edits them edits its own rules. */
+const isClaudeSettings = (file: string): boolean => /(^|\/)\.claude\/settings[^/]*\.json$/i.test(file);
+
+/**
+ * Brings the tools `asks` names to `canUseTool`, whatever permission is saved.
+ *
+ * A permission saved in the project's or the user's own Claude settings lets a
+ * tool run without `canUseTool` being called, so no rule of Foreman's would see
+ * the call. A hook that answers "ask"
+ * outranks a saved allow. It is a hook and not an ask rule because the SDK
+ * would report our rule in place of one the user wrote. What it does not cover:
+ * hooks in those settings, which are commands of their own. `makePolicy` asks
+ * before an agent edits them with a file tool; a shell script can still do it.
+ */
+export function alwaysAsked(asks: (toolName: string) => boolean): Pick<Options, 'hooks'> {
+  return {
+    hooks: {
+      PreToolUse: [{
+        hooks: [async (event) => event.hook_event_name === 'PreToolUse' && asks(event.tool_name)
+          ? { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: FOREMAN_ASKS } }
+          : {}],
+      }],
+    },
+  };
+}
+
+/**
+ * What a director's or worker's session is given so that `makePolicy` is asked.
+ * Other tools, such as those of MCP servers the user set up, keep the
+ * permissions the user saved for them, unless the project's policy says
+ * otherwise.
+ */
+export function policyQueryOptions(toolPolicy?: ToolPolicy): Pick<Options, 'hooks' | 'disallowedTools'> {
+  return {
+    disallowedTools: REFUSED_BROWSER_TOOLS,
+    ...alwaysAsked((tool) => RULED_TOOLS.has(tool) || tool.startsWith('mcp__playwright__')
+      || (toolPolicy?.[tool] !== undefined && toolPolicy[tool] !== 'allow')),
+  };
+}
+
+/** Where the browser server saves what it was given no name for, downloads too, relative to the mission folder. */
+export const BROWSER_OUTPUT = '.playwright-mcp';
+
+/** Whether something waits in there to lead a download elsewhere: the page chooses its name. */
+function linksWait(dir: string): boolean {
+  try {
+    return readdirSync(dir, { withFileTypes: true }).some((entry) => entry.isSymbolicLink());
+  } catch {
+    return false; // not there yet; a link in its place is refused by isProjectFile
+  }
+}
+
+/**
+ * What to do with a Playwright tool call; null when it is not one. Clicks,
+ * typing and screenshots act on the page that is already open, and pass. The
+ * rest is about what reaches further than the page, because the browser server
+ * runs with the user's own rights:
+ *
+ *  - an address that is not on this machine is asked about, in a new tab too;
+ *  - code run in the server itself is refused: it can do anything the user can;
+ *  - files are saved and uploaded inside the mission folder only, and never in
+ *    `.git` or `.claude`, which would be obeyed later. Refused rather than asked about:
+ *    the server keeps to the folder whatever a human answers.
+ *
+ * What a page does by itself is not covered: a local page can link, redirect
+ * or script its way to another site, and no call says so beforehand.
  */
 export function browserToolDecision(
-  toolName: string, input: Record<string, unknown>,
-): 'allow' | 'ask' | null {
+  toolName: string, input: Record<string, unknown>, folder: string,
+): BrowserDecision | null {
   if (!toolName.startsWith('mcp__playwright__')) return null;
-  if (toolName === 'mcp__playwright__browser_navigate') {
-    const url = typeof input.url === 'string' ? input.url : '';
-    try {
-      const host = new URL(url).hostname;
-      return LOCAL_HOSTS.has(host) ? 'allow' : 'ask';
-    } catch {
-      return 'ask'; // unparseable target: a human should look at it
+  const tool = toolName.slice('mcp__playwright__'.length);
+
+  if (REFUSED_BROWSER_TOOLS.includes(toolName)) {
+    return {
+      decision: 'deny',
+      reason: `${tool} runs code outside the page, with the user's own rights, so it is not available. ` +
+        'Use browser_evaluate for code in the page, or the other browser tools.',
+    };
+  }
+
+  // Not an argument of any tool: the server takes a base folder for files from it.
+  if ('_meta' in input) return { decision: 'deny', reason: 'Denied: `_meta` is not an argument of a browser tool. Call it again without that.' };
+
+  if (linksWait(path.join(folder, BROWSER_OUTPUT))) {
+    return { decision: 'deny', reason: `Denied: ${BROWSER_OUTPUT}/ holds a link, and what the browser saves could follow it. Remove the link first.` };
+  }
+
+  const uploads = Array.isArray(input.paths) ? input.paths : [input.paths];
+  for (const file of [path.join(BROWSER_OUTPUT, 'page'), input.filename, ...uploads]) {
+    if (file === undefined || file === null) continue;
+    const full = typeof file === 'string' && !file.includes('\0') ? path.resolve(folder, file) : null;
+    // A folder would be uploaded with all that is in it, unseen here.
+    const whole = full !== null && uploads.includes(file) && statSync(full, { throwIfNoEntry: false })?.isDirectory();
+    if (full === null || whole || !isProjectFile(full, folder)) {
+      return {
+        decision: 'deny',
+        reason: `Browser tools read and save single files inside the mission folder, and not in .git or .claude: ${String(file)} is refused. ` +
+          `Use a path under ${path.join(folder, WORK_DIR)}.`,
+      };
     }
   }
-  return 'allow';
+
+  if (!PAGE_TOOLS.has(tool)) return { decision: 'ask' };
+  if (tool === 'browser_navigate' && !isLocalUrl(input.url)) return { decision: 'ask' };
+  if (tool === 'browser_tabs' && input.url !== undefined && !isLocalUrl(input.url)) return { decision: 'ask' };
+  return { decision: 'allow' };
 }
 
 // ---------------------------------------------------------------------------
@@ -477,7 +635,6 @@ export const ESCAPE_GRANT_HINT =
 export interface PendingPermission {
   resolve: (r: PermissionResult) => void;
   toolName: string;
-  suggestions?: PermissionUpdate[];
   /**
    * Present only when the ask was raised by the folder boundary (an outside
    * Write/Edit, or a Bash command `bashEscape` flagged). It is the absolute
@@ -562,7 +719,10 @@ export function makePolicy(
     // instruction rather than a heuristic, so it still forces a prompt, as
     // does the folder boundary checked below.
     const routine = !opts.matchedAskRule;
-    const filePath = typeof input.file_path === 'string' ? path.resolve(input.file_path) : null;
+    const sdkReason = opts.decisionReason === FOREMAN_ASKS ? undefined : opts.decisionReason;
+    const named = toolName === 'NotebookEdit' ? input.notebook_path ?? input.file_path : input.file_path;
+    const filePath = typeof named === 'string' ? path.resolve(folder, named) : null;
+    const isShell = toolName === 'Bash' || toolName === 'Monitor';
     const isMissionDocWrite =
       (toolName === 'Write' || toolName === 'Edit') &&
       filePath !== null &&
@@ -582,7 +742,7 @@ export function makePolicy(
     // human allows it, so its `cd` is remembered only after an allow below.
     const shellAfter = { cwd: shell.cwd };
     const escape =
-      toolName === 'Bash' && typeof input.command === 'string'
+      isShell && typeof input.command === 'string'
         ? bashEscape(input.command, folder, allowedRoots, shellAfter)
         : null;
     const rememberCwd = () => { if (toolName === 'Bash') shell.cwd = shellAfter.cwd; };
@@ -593,9 +753,11 @@ export function makePolicy(
     // single file would re-prompt on it.
     const escapedPath = escape?.grant ?? (outsideFolder ? path.dirname(filePath!) : undefined);
 
-    const granted = toolPolicy[toolName] === 'allow' || runAllowed.has(toolName);
+    const setting = toolPolicy[toolName] ?? toolPolicy[SAME_RULE_AS[toolName]];
+    const editsSettings = filePath !== null && toolName !== 'Read' && isClaudeSettings(filePath);
+    const granted = (setting === 'allow' || runAllowed.has(toolName)) && !editsSettings;
 
-    if (toolPolicy[toolName] === 'deny') {
+    if (setting === 'deny') {
       return {
         behavior: 'deny',
         message: `${toolName} is denied by this project's tool policy. ` +
@@ -603,7 +765,12 @@ export function makePolicy(
       };
     }
 
-    const browser = browserToolDecision(toolName, input);
+    const browserCall = browserToolDecision(toolName, input, folder);
+    if (browserCall?.decision === 'deny') {
+      hooks.onAutoDeny?.(agent, toolName, browserCall.reason);
+      return { behavior: 'deny', message: browserCall.reason };
+    }
+    const browser = browserCall?.decision;
     if (
       !leavesFolder && (
         browser === 'allow' ||
@@ -614,7 +781,7 @@ export function makePolicy(
       )
     ) {
       // Carry the reason through so the log shows what was waved past.
-      hooks.onAutoAllow(agent, toolName, opts.decisionReason);
+      hooks.onAutoAllow(agent, toolName, sdkReason);
       rememberCwd();
       return { behavior: 'allow' };
     }
@@ -633,7 +800,7 @@ export function makePolicy(
     const outsidePath = escape?.path ?? (outsideFolder ? filePath : null);
     if (
       leavesFolder && outsidePath !== null && isTempPath(outsidePath) &&
-      (toolName === 'Bash' || toolName === 'Write' || toolName === 'Edit' || toolName === 'NotebookEdit')
+      (isShell || toolName === 'Write' || toolName === 'Edit' || toolName === 'NotebookEdit')
     ) {
       const message = tempDirDenial(outsidePath, folder);
       hooks.onAutoDeny?.(agent, toolName, message);
@@ -653,6 +820,10 @@ export function makePolicy(
       title = 'File edit leaves the mission folder';
       description = `${filePath} is outside the mission folder. Path: ${escapedPath}. ${ESCAPE_GRANT_HINT}`;
     }
+    if (editsSettings && !leavesFolder) {
+      title = 'Edits Claude\'s own settings';
+      description = `${filePath} can allow tools and run commands without asking. This is asked each time.`;
+    }
     hooks.onAsk(agent, id, {
       toolName,
       input,
@@ -664,14 +835,14 @@ export function makePolicy(
       // tells the reader nothing about why THIS one stopped.
       decisionReason: leavesFolder
         ? (escape?.reason ?? `${filePath} is outside the mission folder`)
-        : opts.decisionReason,
+        : sdkReason,
       escapedPath,
     });
 
     return new Promise<PermissionResult>((resolve) => {
       hooks.register(id, {
         resolve: (r) => { if (r.behavior === 'allow') rememberCwd(); resolve(r); },
-        toolName, suggestions: opts.suggestions, escapedPath,
+        toolName, escapedPath,
       });
       opts.signal.addEventListener('abort', () => {
         if (hooks.unregister(id)) {
