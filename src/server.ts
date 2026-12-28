@@ -114,7 +114,7 @@ import {
   cachedHealth, endpointModels, forgetHealth, refreshHealth, startHealthLoop, stopHealthLoop,
 } from './connection-health.js';
 import {
-  normalizeOpenAiBaseUrl, providerEnv, providerOf, providerProblem, resolveProvider, roleCost,
+  directSettings, normalizeOpenAiBaseUrl, providerEnv, providerOf, providerProblem, resolveProvider, roleCost,
   withRoleModel,
 } from './provider.js';
 import { ensureGateway, gatewayStatus, gatewayUsage, releaseGateways, stopGateways } from './gateway.js';
@@ -948,7 +948,7 @@ async function agentEnvFor(
   if (resolved.wire === 'anthropic-direct') {
     const problem = resolved.upstreamUrl ? await claudeFormatProblem(resolved.upstreamUrl, resolved.apiKey) : null;
     if (problem) throw new Error(problem.detail);
-    return providerEnv(resolved);
+    return { ...providerEnv(resolved), settings: await directSettings(resolved) };
   }
   // `holder` keeps the gateway alive for as long as this run needs it — see
   // the reaper in gateway.ts.

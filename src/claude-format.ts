@@ -8,7 +8,8 @@
  *
  * The question costs nothing: an empty request to `/v1/messages`. A server
  * that has it complains about what is missing; one that does not has no such
- * page.
+ * page. A complaint that is not in Claude's own words is compared with what
+ * the server says to a page nobody has, since some complain about everything.
  */
 export interface FormatProblem {
   state: 'unsupported' | 'no-key' | 'unreachable';
@@ -28,30 +29,35 @@ export async function claudeFormatProblem(
   usable.delete(known);
 
   const host = URL.canParse(baseUrl) ? new URL(baseUrl).host : baseUrl;
-  let status: number;
-  let body: { type?: unknown } | null;
-  try {
-    const res = await fetch(`${baseUrl}/v1/messages`, {
+  const signal = AbortSignal.timeout(timeoutMs);
+  const ask = async (page: string) => {
+    const res = await fetch(`${baseUrl}/v1/${page}`, {
       method: 'POST',
       // The key must not follow a redirect to another host.
       redirect: 'manual',
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
       headers: {
         'content-type': 'application/json', 'anthropic-version': '2023-06-01',
         ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
       },
       body: '{}',
     });
-    status = res.status;
-    body = await res.json().catch(() => null) as { type?: unknown } | null;
+    return { status: res.status, body: await res.json().catch(() => null) as { type?: unknown } | null };
+  };
+  let status: number;
+  let accepts: boolean;
+  try {
+    const answer = await ask('messages');
+    status = answer.status;
+    accepts = status >= 400 && (answer.body?.type === 'error'
+      || ((status === 400 || status === 422) && answer.body !== null && (await ask('foreman-no-such-page')).status !== status));
   } catch {
     return { state: 'unreachable', detail: `cannot reach ${host}` };
   }
 
   if (status === 401 || status === 403) return { state: 'no-key', detail: `${host} refused the key` };
   if (status >= 500 || status === 429) return { state: 'unreachable', detail: `${host} answered ${status} — try again` };
-  // A complaint about the request. "Not found" counts only in Claude's own words for it.
-  if (status === 400 || status === 422 || (status >= 400 && body?.type === 'error')) {
+  if (accepts) {
     usable.set(known, Date.now() + USABLE_MS);
     return null;
   }

@@ -12,10 +12,11 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { deleteSecret, putSecret } from './secrets.js';
 import {
   ANTHROPIC_NATIVE_BASE_URL, GATEWAY_INVARIANT, normalizeOpenAiBaseUrl,
-  ownedConfigDir, providerEnv, queryEnv, providerFromLegacy, providerOf, providerProblem, resolveProvider, roleCost, withRoleModel,
+  ownedConfigDir, directSettings, providerEnv, queryEnv, providerFromLegacy, providerOf, providerProblem, resolveProvider, roleCost, withRoleModel,
 } from './provider.js';
 import type { ProviderRef } from './types.js';
 
@@ -155,6 +156,21 @@ test('a direct agent carries its own key to its own server and nothing of the us
     for (const k of Object.keys(theirs)) assert.ok(k === 'ANTHROPIC_BASE_URL' || env[k] === undefined, `${k} went along`);
     await assert.rejects(async () => providerEnv({ ...p, apiKey: undefined }), /needs a key/);
   });
+});
+
+test('a direct agent\'s settings outrank the project\'s, from a file only the user can read', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'foreman-direct-'));
+  await putSecret(root, 'or', 'sk-or-test');
+  const p = await resolveProvider({ kind: 'openai-compatible', id: 'or', baseUrl: 'https://openrouter.ai/api', needsKey: true }, root);
+  const file = await directSettings(p);
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  const s = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(s.apiKeyHelper, '');
+  assert.equal(s.env.ANTHROPIC_BASE_URL, 'https://openrouter.ai/api');
+  assert.equal(s.env.ANTHROPIC_AUTH_TOKEN, 'sk-or-test');
+  for (const k of ['ANTHROPIC_API_KEY', 'ANTHROPIC_CUSTOM_HEADERS', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK']) assert.equal(s.env[k], '');
+  await deleteSecret(root, 'or');
+  await assert.rejects(stat(file), 'the key goes with the key');
 });
 
 test('an OpenAI key gets a Codex home of its own; no other endpoint does', async () => {

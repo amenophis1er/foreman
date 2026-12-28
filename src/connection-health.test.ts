@@ -73,7 +73,7 @@ async function endpoint(ids: string[], messages = 400): Promise<{
       res.end(JSON.stringify({ data: ids.map((id) => ({ id })) }));
     } else {
       res.writeHead(req.url === '/v1/messages' ? messages : 404);
-      res.end();
+      res.end('{}');
     }
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));

@@ -23,7 +23,8 @@
  */
 import os from 'node:os';
 import path from 'node:path';
-import { readFile } from 'node:fs/promises';
+import crypto from 'node:crypto';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { defaultInstance } from './instance.js';
 import { ANTHROPIC_MODELS } from './anthropic-models.js';
 import { codexHome, isStale, readCodexAuth, refreshCodexAuth } from './codex.js';
@@ -77,6 +78,8 @@ export const AMBIENT_CREDENTIAL_VARS = [
 const REROUTING_VARS = [
   'ANTHROPIC_CUSTOM_HEADERS', 'ANTHROPIC_MODEL', 'ANTHROPIC_SMALL_FAST_MODEL',
   'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
+  'CLAUDE_CODE_USE_ANTHROPIC_AWS', 'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD', 'CLAUDE_CODE_USE_MANTLE',
+  'CLAUDE_CODE_USE_GATEWAY', 'ANTHROPIC_UNIX_SOCKET',
 ];
 
 /**
@@ -461,6 +464,8 @@ export interface AgentEnv {
    * they come. Not an option of `query()` either.
    */
   direct?: true;
+  /** A settings file that outranks the project's own: see {@link directSettings}. */
+  settings?: string;
 }
 
 /** How to run an agent as Codex itself. `load` is for tests. */
@@ -551,6 +556,27 @@ export function providerEnv(p: ResolvedProvider, gatewayUrl?: string): AgentEnv 
   const out: AgentEnv = { env, ...(p.wire === 'anthropic-direct' && { direct: true as const }) };
   if (p.executable) out.pathToClaudeCodeExecutable = p.executable;
   return out;
+}
+
+/**
+ * Holds a direct agent to its server and its key, whatever the project says.
+ *
+ * A project's `.claude/settings.json` can set environment variables and name a
+ * command that supplies a key, and both win over the environment an agent is
+ * started with: this connection's key would go to the project's address, or a
+ * key of the user's to this server (measured, both). Settings given by the
+ * caller outrank a project's. In a file and not on the command line, where
+ * every process on the machine could read the key.
+ */
+export async function directSettings(p: ResolvedProvider): Promise<string> {
+  const { env = {} } = providerEnv(p);
+  const names = ['ANTHROPIC_BASE_URL', ...AMBIENT_CREDENTIAL_VARS, ...REROUTING_VARS];
+  const file = path.join(p.configDir, 'direct-settings.json');
+  const tmp = `${file}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  await mkdir(p.configDir, { recursive: true });
+  await writeFile(tmp, JSON.stringify({ apiKeyHelper: '', env: Object.fromEntries(names.map((n) => [n, env[n] ?? ''])) }), { mode: 0o600 });
+  await rename(tmp, file);
+  return file;
 }
 
 /**

@@ -79,5 +79,6 @@ export async function secretHint(
 /** Forgets a provider's key. Absent is success: the caller wanted it gone. */
 export async function deleteSecret(root: string, providerId: string): Promise<void> {
   await rm(keyFile(root, providerId), { force: true });
+  await rm(path.join(ownedConfigDir(root, providerId), 'direct-settings.json'), { force: true });
   await signOutCodex(keyCodexHome(root, providerId));
 }

@@ -161,7 +161,7 @@ function sumUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
 }
 
 /** One answer of a model as it streams in, and what of it is counted already. */
-interface StreamedAnswer { start: Record<string, unknown>; counted: TokenUsage; billed: number }
+interface StreamedAnswer { start: Record<string, unknown>; counted: TokenUsage; usd: number }
 
 /**
  * What Foreman keeps out of git inside a mission folder's .claude/.
@@ -1815,9 +1815,9 @@ export class MissionRun {
    * `billed` is what the server says this cost. The party that sends the bill
    * outranks any list of prices.
    */
-  private meter(agent: string, used: TokenUsage, price?: ModelPrice, billed?: number): void {
+  private meter(agent: string, used: TokenUsage, price?: ModelPrice, billed?: number): number {
     const usd = billed ?? (price ? priceUsage(price, used) : 0);
-    if (usd === 0 && Object.values(used).every((n) => n === 0)) return;
+    if (usd === 0 && Object.values(used).every((n) => n === 0)) return 0;
     const so = this.metered.get(agent) ?? { usage: emptyUsage(), usd: 0 };
     this.metered.set(agent, { usage: sumUsage(so.usage, used), usd: so.usd + usd });
     this.meta.usage = sumUsage(this.meta.usage ?? emptyUsage(), used);
@@ -1836,6 +1836,7 @@ export class MissionRun {
     this.saveMeta(this.meta);
     this.emitEconomics();
     if (usd) this.enforceBudget();
+    return usd;
   }
 
   /** An agent's own total since its last result: only what is not counted yet is added. */
@@ -1854,18 +1855,18 @@ export class MissionRun {
     const e = m.event as { type?: string; usage?: Record<string, unknown>; message?: { usage?: Record<string, unknown> } } | undefined;
     const key = `${agent}\0${m.parent_tool_use_id ?? ''}`;
     if (e?.type === 'message_start') {
-      this.streaming.set(key, { start: e.message?.usage ?? {}, counted: emptyUsage(), billed: 0 });
+      this.streaming.set(key, { start: e.message?.usage ?? {}, counted: emptyUsage(), usd: 0 });
     } else if (e?.type === 'message_delta' && e.usage) {
-      const answer = this.streaming.get(key) ?? { start: {}, counted: emptyUsage(), billed: 0 };
+      const answer = this.streaming.get(key) ?? { start: {}, counted: emptyUsage(), usd: 0 };
       this.streaming.set(key, answer);
       const given = Object.fromEntries(Object.entries(e.usage).filter(([, v]) => v !== null && v !== undefined));
       const final = { ...answer.start, ...given } as Record<string, unknown>;
       const used = usageSince(answer.counted, normalizeUsage(final));
       const cost = typeof final.cost === 'number' && Number.isFinite(final.cost) && final.cost >= 0 ? final.cost : undefined;
-      const billed = cost === undefined ? undefined : Math.max(0, cost - answer.billed);
+      // A bill replaces what this answer was priced at so far, also when it is lower.
+      const billed = cost === undefined ? undefined : cost - answer.usd;
       answer.counted = sumUsage(answer.counted, used);
-      answer.billed += billed ?? 0;
-      this.meter(agent, used, price, billed);
+      answer.usd += this.meter(agent, used, price, billed);
     }
   }
 
@@ -1891,8 +1892,8 @@ export class MissionRun {
     }
     // An agent on a provider of its own that is NOT Anthropic-native: a crew
     // preset behind a gateway. The SDK's dollar figure for it is Anthropic's
-    // table applied to somebody else's endpoint, and the real cost arrives
-    // separately through the run's ledger — so the figure is dropped here.
+    // table applied to somebody else's endpoint, and addUsage prices its tokens
+    // at that endpoint's own rates — so the figure is dropped here.
     //
     // The role guard below cannot catch this, because it asks about the ROLE
     // and this agent is not being served by it: a gatewayed reviewer beside
@@ -1963,7 +1964,7 @@ export class MissionRun {
     return sumUsage(this.meta.usage ?? emptyUsage(), this.interimUsage);
   }
 
-  private addUsage(raw: unknown, role: AgentRole = 'director', priced = false): void {
+  private addUsage(raw: unknown, role: AgentRole = 'director', priced = false, own?: ModelPrice): void {
     // The real number for this turn just arrived; the estimate standing in
     // for it is now redundant, and the ledger must be re-baselined so the
     // same tokens are not offered again as growth.
@@ -1977,11 +1978,9 @@ export class MissionRun {
     // each half correctly instead of applying one table to both.
     // `priced` means this agent runs on a provider of its own: either an
     // Anthropic-native one whose dollars addCost has already taken, or a
-    // gateway that reports through the run's ledger. Either way the ROLE's
-    // rate card is the wrong table — it belongs to a different endpoint — and
-    // applying it would charge tokens that are already accounted for. The
-    // tokens themselves still count.
-    const price = priced ? undefined : this.prices[role];
+    // gateway, whose rates come in `own`. Either way the ROLE's rate card is
+    // the wrong table: it belongs to a different endpoint.
+    const price = priced ? own : this.prices[role];
     if (price) { this.costParts.rated += priceUsage(price, delta); this.recomputeCost(); }
     this.saveMeta(this.meta);
     this.emitEconomics();
@@ -2630,7 +2629,7 @@ export class MissionRun {
           if (metered) this.meterResult(workerId, m.usage, price);
           else {
             this.addUsage(m.usage, overrides?.priceRole ?? 'worker',
-              overrides?.nativeCost === true || overrides?.ownProvider === true);
+              overrides?.nativeCost === true || overrides?.ownProvider === true, overrides?.nativeCost ? undefined : price);
             this.addCost(m.total_cost_usd as number | undefined, overrides?.priceRole ?? 'worker',
               overrides?.nativeCost === true, overrides?.ownProvider === true);
             w.costUsd += (m.total_cost_usd as number | undefined) ?? 0;
@@ -2854,17 +2853,19 @@ export class MissionRun {
     };
   }
 
-  /** The model an agent really gets: on Codex, a Claude alias in a preset means the connection's own. */
+  /** The model an agent really gets: off Claude, a Claude alias in a preset means the connection's own. */
   private ranOn(wanted: string | undefined, w: WorkerRuntime, resume?: string, overrides?: WorkerOverrides): string | undefined {
     const codex = this.codexFor(w, resume, overrides);
-    return codex ? codexModel(wanted, codex) : wanted;
+    if (codex) return codexModel(wanted, codex);
+    const env = overrides?.env ?? this.agentEnv.worker;
+    return (env.direct && wanted && env.env?.[`ANTHROPIC_DEFAULT_${wanted.toUpperCase()}_MODEL`]) || wanted;
   }
 
   /** The model that gave a verdict, for the record the human reads. */
   private reviewerModel(preset: string | undefined, workerId: string): string | undefined {
     const wanted = preset || this.meta.workerModel;
     const w = this.workers.get(workerId);
-    return w?.engine === 'codex' ? this.ranOn(w.overrides?.model ?? wanted, w, undefined, w.overrides) : wanted;
+    return w ? this.ranOn(w.overrides?.model ?? wanted, w, undefined, w.overrides) : wanted;
   }
 
   /** What a worker was launched with, for one whose record outlived the process that launched it. */

@@ -1043,6 +1043,9 @@ test('what the server says an answer cost outranks its price list, and arms the 
   // A later figure for the same answer replaces the first.
   run.meterStream('director', { event: { type: 'message_delta', usage: { input_tokens: 1000, output_tokens: 1, cost: 0.004 } } }, RATES);
   run.meterResult('director', { input_tokens: 1000, output_tokens: 1 }, RATES);
+  // Priced from the list first, billed less after: the bill replaces it.
+  answer(run, 'worker-1', {}, { input_tokens: 1000 }, RATES);
+  run.meterStream('worker-1', { event: { type: 'message_delta', usage: { input_tokens: 1000, cost: 0 } } }, RATES);
   assert.ok(Math.abs(run.meta.costUsd - 0.004) < 1e-12);
   // Claude's own dollars are for other tokens and add up.
   run.addCost(0.5, 'worker');
