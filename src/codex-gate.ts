@@ -26,7 +26,7 @@
  */
 import path from 'node:path';
 import type { CanUseTool } from '@anthropic-ai/claude-agent-sdk';
-import { bashEscape, isTempPath, tempDirDenial, underAnyRoot, WORK_DIR } from './policy.js';
+import { bashEscape, isClaudeSettings, isTempPath, tempDirDenial, underAnyRoot, WORK_DIR } from './policy.js';
 
 /** A call as yoke's gate is asked about it (its `ToolCall`, the part used here). */
 export interface CodexCall {
@@ -157,7 +157,8 @@ export function codexGate(
       for (const kind of ['Write', 'Edit'] as const) {
         const files = targets.filter((t) => t.tool === kind);
         if (!files.length) continue;
-        const shown = files.find((t) => !underAnyRoot(t.path, [bookkeeping])) ?? files[0];
+        const shown = files.find((t) => isClaudeSettings(t.path))
+          ?? files.find((t) => !underAnyRoot(t.path, [bookkeeping])) ?? files[0];
         const answer = await ask(kind, { file_path: shown.path, patch: command }, cwd, `${id}:${kind}`);
         if (answer.decision !== 'allow') return answer;
       }

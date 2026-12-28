@@ -29,6 +29,7 @@ import {
 } from '@anthropic-ai/claude-agent-sdk';
 import { AMBIENT_CREDENTIAL_VARS, SERVER_ONLY_VARS, codexModel, queryEnv, type AgentEnv } from './provider.js';
 import { codexDesk, PLANNER_NOTE } from './yoke-worker.js';
+import { alwaysAsked } from './policy.js';
 import type { MissionProposal } from './types.js';
 import { memorySection, readMemory } from './memory.js';
 import {
@@ -425,6 +426,8 @@ export async function runPlanningTurn(turn: PlanningTurn): Promise<PlanningResul
           append: charter,
         },
         mcpServers: { foreman: createSdkMcpServer({ name: 'foreman', tools: [proposeMission, askUser] }) },
+        // Nor the MCP servers of the user's own Claude setup, even with a permission saved for them.
+        ...alwaysAsked((tool) => tool.startsWith('mcp__')),
         canUseTool,
         abortController: turn.abort,
         ...queryEnv(turn.agentEnv),

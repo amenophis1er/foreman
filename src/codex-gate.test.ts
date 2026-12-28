@@ -96,6 +96,12 @@ test('the project\'s rules for Write and Edit hold for a patch', async () => {
   assert.equal(reason(await refused.edit(patch('*** Add File: a', '+x'))), 'no');
 });
 
+test('a patch that also changes Claude\'s settings is asked about, wherever it stands in the patch', async () => {
+  const g = gate({ answer: 'deny' });
+  assert.equal(reason(await g.edit(patch('*** Add File: a', '+x', '*** Add File: .claude/settings.local.json', '+{}'))), 'no');
+  assert.equal(g.cards[0].input.file_path, `${FOLDER}/.claude/settings.local.json`);
+});
+
 test('leaving the sandbox is refused, for any tool and whatever the policy, with no card', async () => {
   const g = gate({ toolPolicy: { Bash: 'allow', Write: 'allow', Edit: 'allow' } });
   for (const [tool, input] of [

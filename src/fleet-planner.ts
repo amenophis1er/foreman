@@ -28,6 +28,7 @@ import {
 } from '@anthropic-ai/claude-agent-sdk';
 import { AMBIENT_CREDENTIAL_VARS, SERVER_ONLY_VARS, codexModel, queryEnv, type AgentEnv } from './provider.js';
 import { codexDesk, FLEET_NOTE } from './yoke-worker.js';
+import { alwaysAsked } from './policy.js';
 import { modelsSection, needsBrowser, pickKnownModel, type PlannerModel } from './planner.js';
 import { describeCadence } from './schedule.js';
 import type { MissionProposal, Schedule } from './types.js';
@@ -437,6 +438,8 @@ export async function runFleetTurn(turn: FleetTurn): Promise<FleetResult> {
           append: charter,
         },
         mcpServers: { fleet: createSdkMcpServer({ name: 'fleet', tools }) },
+        // Nor the MCP servers of the user's own Claude setup, even with a permission saved for them.
+        ...alwaysAsked((tool) => tool.startsWith('mcp__')),
         canUseTool,
         abortController: turn.abort,
         ...queryEnv(turn.agentEnv),
