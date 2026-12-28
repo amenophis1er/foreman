@@ -226,14 +226,14 @@ async function scripted(script: (o: YokeRunOptions) => AsyncIterable<YokeEvent>,
 
 test('a reviewer on Codex reads with its shell and is given no way to write', async () => {
   const answers: Record<string, string> = {};
-  const { run, runs } = await scripted(async function* (o) {
+  const { run, runs, seen } = await scripted(async function* (o) {
     const ask = async (tool: string, input: Record<string, unknown>) =>
       (await o.gate({ id: tool, source: 'agent', tool, input }, { signal: o.signal })).decision;
     answers.read = await ask('Bash', { command: 'git log', cwd: o.cwd });
     answers.patch = await ask('apply_patch', { command: '*** Begin Patch\n*** Add File: a\n+x\n*** End Patch', cwd: o.cwd });
     yield { type: 'text', text: 'VERDICT: PASS' };
     yield { type: 'done', status: 'success' };
-  }, { browserTools: true, workerModel: 'gpt-x' });
+  }, { browserTools: true, workerModel: 'gpt-x', crew: [{ id: 'c', name: 'C', kind: 'reviewer', brief: '', requiredForDone: true, model: 'opus' }] });
   const w = run.launchWorker('worker-1', 'review', undefined, { toolPolicy: REVIEWER_TOOL_POLICY, noBrowser: true, crewPresetId: 'c', model: 'opus' });
   assert.deepEqual(await w.promise, { report: 'VERDICT: PASS', isError: false });
   assert.equal(w.engine, 'codex');
@@ -242,6 +242,7 @@ test('a reviewer on Codex reads with its shell and is given no way to write', as
   assert.equal(runs[0].sandbox, undefined);
   assert.equal(runs[0].mcpServers, undefined);
   assert.equal(runs[0].model, 'gpt', 'a Claude alias means the connection\'s own model');
+  assert.equal(seen.find((e) => e.event === 'worker_started')?.data.model, 'gpt', 'and that is the one shown');
   assert.match(runs[0].systemPrompt ?? '', /YOU ONLY READ/);
   assert.doesNotMatch(runs[0].systemPrompt ?? '', /YOUR SANDBOX/);
   assert.deepEqual(await readdir(run.meta.folder), [], 'nothing is made in the project for it');

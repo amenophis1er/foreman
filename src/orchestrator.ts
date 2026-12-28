@@ -2402,7 +2402,7 @@ export class MissionRun {
     this.emit('worker_started', {
       id: workerId, task: prompt.slice(0, 200), resumed: Boolean(resumeSessionId),
       ...(overrides?.reason ? { reason: overrides.reason } : {}),
-      ...(preset ? { crewPresetId: preset.id, crewName: preset.name, model: preset.model } : {}),
+      ...(preset ? { crewPresetId: preset.id, crewName: preset.name, model: this.ranOn(preset.model, w, resumeSessionId, overrides) } : {}),
     });
 
     w.promise = this.runWorker(workerId, prompt, resumeSessionId, overrides)
@@ -2806,6 +2806,19 @@ export class MissionRun {
     };
   }
 
+  /** The model an agent really gets: on Codex, a Claude alias in a preset means the connection's own. */
+  private ranOn(wanted: string | undefined, w: WorkerRuntime, resume?: string, overrides?: WorkerOverrides): string | undefined {
+    const codex = this.codexFor(w, resume, overrides);
+    return codex ? codexModel(wanted, codex) : wanted;
+  }
+
+  /** The model that gave a verdict, for the record the human reads. */
+  private reviewerModel(preset: string | undefined, workerId: string): string | undefined {
+    const wanted = preset || this.meta.workerModel;
+    const w = this.workers.get(workerId);
+    return w?.engine === 'codex' ? this.ranOn(w.overrides?.model ?? wanted, w, undefined, w.overrides) : wanted;
+  }
+
   /** What a worker was launched with, for one whose record outlived the process that launched it. */
   private rebuiltOverrides(w: WorkerRuntime): WorkerOverrides | undefined {
     const preset = this.overridesForPreset(w.crewPresetId);
@@ -2988,7 +3001,7 @@ export class MissionRun {
     this.meta.reviews = [...(this.meta.reviews ?? []), verdict];
     this.saveMeta(this.meta);
     this.emit('review_verdict', {
-      presetId: verdict.presetId, name: verdict.name, model: preset.model || this.meta.workerModel,
+      presetId: verdict.presetId, name: verdict.name, model: this.reviewerModel(preset.model, reviewerId),
       pass: verdict.pass, findings: verdict.findings, diffHash: verdict.diffHash,
       workerId: verdict.workerId, costUsd: verdict.costUsd,
     });
