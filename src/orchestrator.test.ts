@@ -869,6 +869,18 @@ test('resolvePermission allow_always on a pending WITHOUT escapedPath keeps the 
   assert.ok(!events.some((e) => e.event === 'root_allowed'));
 });
 
+test('resolvePermission allow_always on a browser card allows that address only', () => {
+  const run = new MissionRun(meta(), () => {}, () => {}, noopAgentEnv);
+  let result: unknown;
+  const suggestions = [{ type: 'addRules', behavior: 'allow', destination: 'localSettings', rules: [{ toolName: 'mcp__playwright__browser_navigate' }] }];
+  internals(run).pendingPermissions.set('p3', {
+    resolve: (r: unknown) => { result = r; }, toolName: 'mcp__playwright__browser_navigate', agent: 'worker-1', suggestions,
+  } as never);
+  assert.equal(run.resolvePermission('p3', 'allow_always'), true);
+  assert.deepEqual(result, { behavior: 'allow' }, 'nothing is saved for other addresses or later runs');
+  assert.equal(internals(run).runAllowed.size, 0);
+});
+
 test('a resumed run rehydrates allowedRoots from meta, and the policy honours them', async () => {
   const run = new MissionRun(meta({ allowedRoots: ['/Users/x/other'], allowedTools: ['WebFetch'] }), () => {}, () => {}, noopAgentEnv);
   assert.deepEqual([...internals(run).allowedRoots], ['/Users/x/other']);

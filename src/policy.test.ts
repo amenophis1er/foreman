@@ -5,10 +5,11 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  bashEscape, bashEscapesFolder, makePolicy, ESCAPE_GRANT_HINT, WORK_DIR, isTempPath, tempDirDenial, tempRoots,
+  bashEscape, bashEscapesFolder, browserToolDecision, makePolicy, ESCAPE_GRANT_HINT, WORK_DIR, isTempPath, tempDirDenial, tempRoots,
   type PendingPermission, type PolicyHooks,
 } from './policy.js';
 
@@ -448,4 +449,88 @@ test('makePolicy: onAutoDeny is optional — the deny still happens without a li
   const policy = makePolicy('director', FOLDER, new Set(), new Set(), hooks);
   const ac = new AbortController();
   assert.equal((await policy('Write', { file_path: '/tmp/f', content: '' }, opts(ac.signal)))!.behavior, 'deny');
+});
+
+// ---------------------------------------------------------------------------
+// Browser tools
+// ---------------------------------------------------------------------------
+
+const browse = (tool: string, input: Record<string, unknown> = {}, folder = FOLDER) =>
+  browserToolDecision(`mcp__playwright__${tool}`, input, folder)?.decision ?? null;
+
+test('browser tools: what acts on the open page passes', () => {
+  for (const tool of ['browser_click', 'browser_evaluate', 'browser_snapshot', 'browser_take_screenshot', 'browser_console_messages']) {
+    assert.equal(browse(tool), 'allow', tool);
+  }
+  assert.equal(browse('browser_navigate', { url: 'http://localhost:3000/a' }), 'allow');
+  assert.equal(browse('browser_navigate', { url: 'about:blank' }), 'allow');
+  assert.equal(browse('browser_tabs', { action: 'list' }), 'allow');
+  assert.equal(browse('browser_tabs', { action: 'new', url: 'http://127.0.0.1:5173' }), 'allow');
+  assert.equal(browserToolDecision('Bash', {}, FOLDER), null);
+});
+
+test('browser tools: an address that is not on this machine is asked about, in a new tab too', () => {
+  for (const url of ['https://example.com', 'http://localhost.example.com', 'http://localhost@example.com', 'file://localhost/etc/hosts', 'ftp://localhost/x', 'nonsense', '', 7]) {
+    assert.equal(browse('browser_navigate', { url }), 'ask', String(url));
+    assert.equal(browse('browser_tabs', { action: 'new', url }), 'ask', String(url));
+  }
+  assert.equal(browse('browser_navigate'), 'ask');
+});
+
+test('browser tools: one that nobody has looked at is asked about', () => {
+  assert.equal(browse('browser_storage_state'), 'ask');
+});
+
+test('browser tools: files stay in the mission folder and out of .git', () => {
+  for (const filename of ['page.png', `${FOLDER}/screenshots/a.png`, '.foreman/work/a.png', '.github/a.png']) {
+    assert.equal(browse('browser_take_screenshot', { filename }), 'allow', filename);
+  }
+  for (const filename of ['../a.png', '/etc/a', `${FOLDER}-other/a.png`, '.git/hooks/pre-commit', 'sub/.GIT/hooks/pre-commit', '.claude/settings.local.json', 'a\0b', 7]) {
+    assert.equal(browse('browser_evaluate', { filename }), 'deny', String(filename));
+  }
+  assert.equal(browse('browser_file_upload', { paths: [`${FOLDER}/a.csv`] }), 'allow');
+  assert.equal(browse('browser_file_upload', { paths: [`${FOLDER}/a.csv`, '/Users/x/.ssh/id_ed25519'] }), 'deny');
+  assert.equal(browse('browser_file_upload', { paths: ['a\0b'] }), 'deny');
+  assert.equal(browse('browser_take_screenshot', { filename: 'config', _meta: { cwd: `${FOLDER}/.git` } }), 'deny');
+  assert.equal(browse('browser_drop', { paths: '/Users/x/.ssh/id_ed25519' }), 'deny');
+});
+
+test('browser tools: a link in the folder does not lead out of it, nor into .git', () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'foreman-policy-'));
+  try {
+    const folder = path.join(root, 'proj');
+    mkdirSync(path.join(folder, '.git', 'hooks'), { recursive: true });
+    mkdirSync(path.join(root, 'elsewhere'));
+    symlinkSync(path.join(root, 'elsewhere'), path.join(folder, 'out'));
+    symlinkSync(path.join(folder, '.git', 'hooks'), path.join(folder, 'shots'));
+    assert.equal(browse('browser_take_screenshot', { filename: 'out/a.png' }, folder), 'deny');
+    assert.equal(browse('browser_evaluate', { filename: 'shots/pre-commit' }, folder), 'deny');
+    assert.equal(browse('browser_take_screenshot', { filename: 'new/a.png' }, folder), 'allow');
+    // A link to nothing yet: the write would make the file at its other end.
+    symlinkSync(path.join(root, 'elsewhere', 'new.json'), path.join(folder, 'result.json'));
+    assert.equal(browse('browser_evaluate', { filename: 'result.json' }, folder), 'deny');
+    assert.equal(browse('browser_file_upload', { paths: [folder] }, folder), 'deny', 'a whole folder');
+    // Files saved without a name go here.
+    symlinkSync(path.join(root, 'elsewhere'), path.join(folder, '.playwright-mcp'));
+    assert.equal(browse('browser_take_screenshot', {}, folder), 'deny');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('makePolicy: running code in the browser server is refused, whatever was granted', async () => {
+  const { hooks, asks, allows, denies } = recordingHooks();
+  const tool = 'mcp__playwright__browser_run_code_unsafe';
+  const policy = makePolicy('worker-1', FOLDER, new Set([tool]), new Set(), hooks, { toolPolicy: { [tool]: 'allow' } });
+  const result = await policy(tool, { code: 'async (page) => 1' }, opts(new AbortController().signal));
+  assert.equal(result!.behavior, 'deny');
+  assert.equal(denies.length, 1);
+  assert.deepEqual([asks.length, allows.length], [0, 0]);
+});
+
+test('makePolicy: a grant for browser tabs does not open the web', async () => {
+  const { hooks, asks } = recordingHooks();
+  const tool = 'mcp__playwright__browser_tabs';
+  await askAndAbort(makePolicy('worker-1', FOLDER, new Set([tool]), new Set(), hooks), tool, { action: 'new', url: 'https://example.com' });
+  assert.equal(asks.length, 1);
 });

@@ -89,7 +89,7 @@ class MessageStream implements AsyncIterable<SDKUserMessage> {
     };
   }
 }
-import { WORK_DIR, makePolicy, type PendingPermission } from './policy.js';
+import { REFUSED_BROWSER_TOOLS, WORK_DIR, makePolicy, type PendingPermission } from './policy.js';
 import { PLAYWRIGHT_MCP_CLI } from './browser.js';
 import type { AgentEnv } from './provider.js';
 import { generateRunTitle } from './title.js';
@@ -1169,6 +1169,10 @@ export class MissionRun {
       this.syncAllowed();
       this.emit('root_allowed', { path: pending.escapedPath, agent: pending.agent, toolName: pending.toolName });
       result = { behavior: 'allow' };
+    } else if (decision === 'allow_always' && pending.toolName.startsWith('mcp__playwright__')) {
+      // The card was about one address. The SDK's grant is for the whole tool,
+      // saved for later runs too, and would open every other site unasked.
+      result = { behavior: 'allow' };
     } else if (decision === 'allow_always') {
       this.runAllowed.add(pending.toolName);
       this.syncAllowed();
@@ -1394,6 +1398,7 @@ export class MissionRun {
           systemPrompt: { type: 'preset', preset: 'claude_code', append: DIRECTOR_CHARTER },
           ...this.agentEnv.director,
           mcpServers: { foreman: this.makeTools(), ...this.browserServers() },
+          disallowedTools: REFUSED_BROWSER_TOOLS,
           canUseTool: this.policyFor('director'),
         },
       });
@@ -2402,6 +2407,7 @@ export class MissionRun {
         // which is how a report lands on the right record without the worker
         // having to know its own name.
         mcpServers: { foreman: this.workerTools(workerId), ...(overrides?.noBrowser ? {} : this.browserServers()) },
+        disallowedTools: REFUSED_BROWSER_TOOLS,
         canUseTool: this.policyFor(workerId, overrides?.toolPolicy),
       },
     });
