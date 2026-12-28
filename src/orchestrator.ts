@@ -91,7 +91,9 @@ class MessageStream implements AsyncIterable<SDKUserMessage> {
 }
 import { WORK_DIR, makePolicy, type PendingPermission } from './policy.js';
 import { PLAYWRIGHT_MCP_CLI } from './browser.js';
-import type { AgentEnv } from './provider.js';
+import { AMBIENT_CREDENTIAL_VARS, SERVER_ONLY_VARS, type AgentEnv } from './provider.js';
+import { codexGate } from './codex-gate.js';
+import { codexWorker, type CodexWorkerOptions, type WorkerQuery, type YokeTool } from './yoke-worker.js';
 import { generateRunTitle } from './title.js';
 import { combineBasis, costBasisOf, isPriced, type CostBasis } from './types.js';
 import { priceUsage, type ModelPrice } from './prices.js';
@@ -610,6 +612,17 @@ export const PROGRESS_STATUS_MAX = 200;
 /** The worker-side tool's full name, as the policy and the activity window see it. */
 const REPORT_PROGRESS_TOOL = 'mcp__foreman__report_progress';
 
+const REPORT_PROGRESS_DESCRIPTION =
+  'Tell the director where you are. Call it when you finish a distinct sub-step, when you ' +
+  'change approach, and immediately when you are blocked. One line of status; optionally the ' +
+  'sub-steps done so far, what you are about to do, and what you cannot get past.';
+const REPORT_PROGRESS_SHAPE = {
+  status: z.string().describe(`One-line summary of where you are (max ${PROGRESS_STATUS_MAX} chars)`),
+  done: z.array(z.string()).optional().describe('Sub-steps completed so far'),
+  next: z.string().optional().describe('What you are about to do'),
+  blocked: z.string().optional().describe('Anything you cannot get past, stated so someone else could act on it'),
+};
+
 /**
  * One line of a worker's activity, as the director will see it.
  *
@@ -910,7 +923,7 @@ const WORKER_CONTINUE_PROMPT =
  * Everything here is stripped by syncWorkersMeta().
  */
 interface WorkerRuntime extends WorkerMeta {
-  q?: Query;
+  q?: { interrupt(): Promise<unknown> };
   /**
    * The overrides this worker was launched with, kept so a follow-up message
    * resumes the same agent rather than an ordinary worker wearing its id — a
@@ -1003,7 +1016,11 @@ export class MissionRun {
      * parameter of its own so every existing call site — and every test that
      * constructs a run with two roles — keeps working untouched.
      */
-    private readonly agentEnv: { director: AgentEnv; worker: AgentEnv; crew?: Record<string, AgentEnv> },
+    private readonly agentEnv: {
+      director: AgentEnv; worker: AgentEnv; crew?: Record<string, AgentEnv>;
+      /** Set when ordinary workers run as Codex itself, through yoke: the Codex home and the connection's model. */
+      workerCodex?: { home: string; model?: string; load?: CodexWorkerOptions['load'] };
+    },
     /**
      * Per-token rates per role, where the endpoint that will send the bill
      * published them (see prices.ts). Absent for an Anthropic-native role —
@@ -1662,7 +1679,7 @@ export class MissionRun {
    * than replacing it, so a reviewer still inherits everything the run
    * decided and only differs where the preset says it must.
    */
-  private policyFor(agent: string, override?: ToolPolicy) {
+  private policyFor(agent: string, override?: ToolPolicy, shellCwd?: string) {
     return makePolicy(agent, this.meta.folder, this.runAllowed, this.allowedRoots, {
       onAutoAllow: (a, toolName, reason) => this.emit('auto_allowed', { agent: a, toolName, reason }),
       onAutoDeny: (a, toolName, reason) => this.emit('auto_denied', { agent: a, toolName, reason }),
@@ -1696,6 +1713,7 @@ export class MissionRun {
     }, {
       toolPolicy: override ? { ...this.meta.toolPolicy, ...override } : this.meta.toolPolicy,
       autoAllowReadOnly: this.meta.autoAllowReadOnly,
+      shellCwd,
     });
   }
 
@@ -1988,7 +2006,8 @@ export class MissionRun {
     if (!g) return '';
     return `This mission runs on git branch ${g.branch}, created for it from ${g.base}. Stay on it: do not switch branches, ` +
       'do not merge, do not push, do not rebase or reset. You may commit as you go; Foreman commits whatever ' +
-      'is left uncommitted when the mission ends. ';
+      'is left uncommitted when the mission ends. ' +
+      (this.agentEnv.workerCodex ? 'Your workers cannot commit: never ask one to. ' : '');
   }
 
   /**
@@ -2388,7 +2407,34 @@ export class MissionRun {
     const w = this.workers.get(workerId);
     if (!w) throw new Error(`runWorker: no record for ${workerId}; launchWorker creates it`);
 
-    const q = query({
+    // Fixed for this start: the sandbox is opened once, so a folder granted
+    // while the worker runs is not inside for it until its next one.
+    const granted = new Set(this.allowedRoots);
+    const codex = this.codexFor(w, resumeSessionId, overrides);
+    if (resumeSessionId && w.engine === 'codex' && !codex) {
+      return {
+        isError: true,
+        report: `${workerId} was a Codex session, and this run no longer starts its workers that way, so it cannot be ` +
+          'continued. Its files are as it left them: spawn a new worker with what is left to do.',
+      };
+    }
+    if (!resumeSessionId) w.engine = codex ? 'codex' : undefined;
+    const q: WorkerQuery | Query = codex ? codexWorker({
+      prompt, codexHome: codex.home, load: codex.load,
+      folder: this.meta.folder,
+      session: resumeSessionId,
+      model: overrides?.model || this.meta.workerModel || codex.model || undefined,
+      charter: WORKER_CHARTER,
+      withhold: [...SERVER_ONLY_VARS, ...AMBIENT_CREDENTIAL_VARS],
+      tools: [this.reportProgressForCodex(workerId)],
+      gate: codexGate({
+        folder: this.meta.folder, allowedRoots: granted,
+        policy: (cwd) => this.policyFor(workerId, overrides?.toolPolicy, cwd),
+        onDeny: (toolName, reason) => this.emit('auto_denied', { agent: workerId, toolName, reason }),
+      }),
+      maxToolCalls: WORKER_MAX_TURNS,
+      allowedRoots: granted,
+    }) : query({
       prompt,
       options: {
         cwd: this.meta.folder,
@@ -2504,6 +2550,24 @@ export class MissionRun {
   }
 
   /**
+   * The Codex home to run this worker in, through yoke, or undefined for
+   * Claude Code as always. The gateway keeps:
+   *
+   *  - a crew preset, whose model may be a Claude alias that only the gateway
+   *    turns into the connection's own;
+   *  - a worker on an env of its own (a retry on the director's provider),
+   *    which is not the workers' connection;
+   *  - a worker without Bash, such as a read-only reviewer: Codex reads files
+   *    through its shell, so it could not open one;
+   *  - a session Claude Code started, which only Claude Code can continue.
+   */
+  private codexFor(w: WorkerRuntime, resumeSessionId?: string, overrides?: WorkerOverrides) {
+    if (overrides?.env || overrides?.crewPresetId || (resumeSessionId && w.engine !== 'codex')) return undefined;
+    if ({ ...this.meta.toolPolicy, ...overrides?.toolPolicy }.Bash === 'deny') return undefined;
+    return this.agentEnv.workerCodex;
+  }
+
+  /**
    * Folds one SDK message into the record's live view: the activity clock,
    * the call count, and the rolling `recent` window. Tool calls get a line
    * each; an assistant message with only text gets its opening words, which
@@ -2584,20 +2648,27 @@ export class MissionRun {
       : 'Noted. Continue.';
   }
 
+  /** The same tool for a Codex worker, which is given plain functions rather than an MCP server. */
+  private reportProgressForCodex(workerId: string): YokeTool {
+    const shape = z.object(REPORT_PROGRESS_SHAPE);
+    return {
+      name: 'report_progress',
+      description: REPORT_PROGRESS_DESCRIPTION,
+      inputSchema: z.toJSONSchema(shape) as Record<string, unknown>,
+      run: (input) => {
+        const args = shape.safeParse(input);
+        return args.success ? this.reportProgressTool(workerId, args.data) : { text: z.prettifyError(args.error), isError: true };
+      },
+    };
+  }
+
   /** The per-worker `foreman` MCP server; see {@link reportProgressTool}. */
   private workerTools(workerId: string) {
     const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
     const reportProgress = tool(
       'report_progress',
-      'Tell the director where you are. Call it when you finish a distinct sub-step, when you ' +
-      'change approach, and immediately when you are blocked. One line of status; optionally the ' +
-      'sub-steps done so far, what you are about to do, and what you cannot get past.',
-      {
-        status: z.string().describe(`One-line summary of where you are (max ${PROGRESS_STATUS_MAX} chars)`),
-        done: z.array(z.string()).optional().describe('Sub-steps completed so far'),
-        next: z.string().optional().describe('What you are about to do'),
-        blocked: z.string().optional().describe('Anything you cannot get past, stated so someone else could act on it'),
-      },
+      REPORT_PROGRESS_DESCRIPTION,
+      REPORT_PROGRESS_SHAPE,
       async (args) => text(this.reportProgressTool(workerId, args)),
     );
     return createSdkMcpServer({ name: 'foreman', tools: [reportProgress] });

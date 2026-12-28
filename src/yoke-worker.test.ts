@@ -1,0 +1,212 @@
+/**
+ * A Codex worker through yoke, with yoke itself scripted: what it is started
+ * with, the messages it becomes, and which workers are run this way at all.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { codexRulesProblem, codexWorker, sdkUsage, yokeProblem, type CodexWorkerOptions, type YokeEvent, type YokeRunOptions } from './yoke-worker.js';
+import { MissionRun, normalizeUsage } from './orchestrator.js';
+import { REVIEWER_TOOL_POLICY } from './crew.js';
+import type { RunMeta } from './types.js';
+
+const folder = () => mkdtemp(path.join(os.tmpdir(), 'foreman-yoke-'));
+
+async function start(script: (o: YokeRunOptions) => AsyncIterable<YokeEvent>, more: Partial<CodexWorkerOptions> = {}) {
+  const seen: { env?: Record<string, string | undefined>; options?: YokeRunOptions } = {};
+  const q = codexWorker({
+    prompt: 'do it', folder: more.folder ?? await folder(), codexHome: '/codex', withhold: ['PORT'], charter: 'CHARTER',
+    tools: [{ name: 'report_progress', description: '', inputSchema: {}, run: () => 'ok' }],
+    gate: async () => ({ decision: 'allow' }), maxToolCalls: 100, allowedRoots: [],
+    load: async () => ({ runner: (_id, { env }) => ({ run: (o) => { seen.env = env; seen.options = o; return script(o); } }) }),
+    ...more,
+  });
+  return { q, seen };
+}
+async function all(q: AsyncIterable<Record<string, unknown>>) {
+  const out: any[] = [];
+  for await (const m of q) out.push(m);
+  return out;
+}
+const events = (...list: YokeEvent[]) => async function* () { yield* list; };
+
+test('events become the messages the rest of Foreman reads', async () => {
+  const { q } = await start(events(
+    { type: 'session', id: 's1' }, { type: 'text', text: 'starting' },
+    { type: 'tool_call', id: 'a', name: 'report_progress', input: { status: 'x' } },
+    { type: 'tool_call', id: 'b', name: 'Bash', input: { command: 'ls' } },
+    { type: 'tool_result', id: 'b', text: 'out', isError: false }, { type: 'text', text: 'the report' },
+    { type: 'done', status: 'success', usage: { inputTokens: 100, cacheReadTokens: 70, outputTokens: 5 } },
+  ));
+  const m = await all(q);
+  assert.deepEqual(m.map((x) => x.type), ['system', 'assistant', 'assistant', 'assistant', 'user', 'assistant', 'result']);
+  assert.ok(m.every((x) => x.session_id === 's1'));
+  assert.equal(m[2].message.content[0].name, 'mcp__foreman__report_progress');
+  assert.equal(m[3].message.content[0].name, 'Bash');
+  assert.equal(m[4].message.content[0].content, 'out');
+  const last = m.at(-1);
+  assert.equal(last.result, 'the report');
+  assert.equal(last.is_error, false);
+  assert.equal('total_cost_usd' in last, false, 'Codex gives no dollars, and none are made up');
+  assert.deepEqual(normalizeUsage(last.usage), { inputTokens: 30, outputTokens: 5, cacheReadTokens: 70, cacheWriteTokens: 0 });
+});
+
+test('usage is never negative, and absent usage is zero', () => {
+  assert.equal(sdkUsage({ inputTokens: 1, cacheReadTokens: 5 }).input_tokens, 0);
+  assert.equal(sdkUsage().output_tokens, 0);
+});
+
+test('it is started inside the sandbox agreed on, with the project\'s instructions', async () => {
+  const dir = await folder();
+  const granted = await folder();
+  await writeFile(path.join(dir, 'CLAUDE.md'), 'Use tabs.');
+  const { q, seen } = await start(events({ type: 'done', status: 'success' }), { folder: dir, session: 's0', allowedRoots: [granted, '/no/such/folder'] });
+  await all(q);
+  assert.deepEqual(seen.options?.sandbox, { network: true, write: [granted] });
+  assert.equal(seen.options?.session, 's0');
+  assert.match(seen.options?.systemPrompt ?? '', /^CHARTER[\s\S]*do not commit[\s\S]*from CLAUDE\.md:\n\nUse tabs\./);
+  assert.deepEqual(seen.env, { PORT: undefined, CODEX_HOME: '/codex', npm_config_cache: `${dir}/.foreman/work/npm-cache` });
+  assert.ok('PORT' in seen.env!);
+});
+
+test('the ways it can end badly are told apart', async () => {
+  const end = async (e: YokeEvent) => (await all((await start(events({ type: 'text', text: 'half' }, e))).q)).at(-1);
+  const signIn = await end({ type: 'done', status: 'error', error: 'run `codex login`', failure: { kind: 'sign_in' } });
+  assert.match(signIn.result, /CODEX NEEDS A SIGN-IN: run `codex login`/);
+  const account = await end({ type: 'done', status: 'limit', error: 'You\'ve hit your usage limit.' });
+  assert.equal(account.subtype, 'error_during_execution', 'the account\'s limit is not one to continue past');
+  assert.match(account.result, /CODEX ACCOUNT LIMIT: You've hit/);
+  const after = async (...ids: string[]) => (await all((await start(events(
+    ...ids.map((id): YokeEvent => ({ type: 'tool_call', id, name: 'Bash', input: {} })), { type: 'done', status: 'limit', error: 'cap' },
+  ), { maxToolCalls: 2 })).q)).at(-1).subtype;
+  assert.equal(await after('a', 'b', 'c'), 'error_max_turns');
+  assert.equal(await after('a', 'b'), 'error_during_execution', 'the account ran out exactly at the allowance');
+  const stopped = await end({ type: 'done', status: 'stopped' });
+  assert.equal(stopped.is_error, true);
+  assert.match(stopped.result, /stopped[\s\S]*half/);
+});
+
+test('interrupt aborts the run', async () => {
+  const { q } = await start(async function* (o) {
+    yield { type: 'session', id: 's' };
+    await new Promise<void>((r) => { if (o.signal.aborted) r(); else o.signal.addEventListener('abort', () => r()); });
+    yield { type: 'done', status: 'stopped' };
+  });
+  setTimeout(() => void q.interrupt(), 5);
+  assert.equal((await all(q)).at(-1).is_error, true);
+});
+
+test('it does not start where the user\'s own rules let commands out of the sandbox', async () => {
+  const home = await folder();
+  const dir = await folder();
+  assert.equal(await codexRulesProblem(home, dir), null, 'no rules folder');
+  await mkdir(path.join(home, 'rules'));
+  await writeFile(path.join(home, 'rules', 'default.rules'), '# none yet\n\n');
+  assert.equal(await codexRulesProblem(home, dir), null);
+  assert.match(await yokeProblem(home, dir, async () => { throw new Error('no yoke'); }) ?? '', /no yoke/);
+  const having = (...found: { id: string; version: string; testedVersion: string; versionIs: string; can: { gate: string } }[]) =>
+    yokeProblem(home, dir, async () => ({ runner: () => { throw new Error('not run'); }, detect: async () => found }));
+  assert.match(await having() ?? '', /not installed/);
+  assert.match(await having({ id: 'codex', version: '0.1', testedVersion: '0.2', versionIs: 'older', can: { gate: 'partial' } }) ?? '', /every call/);
+  assert.equal(await having({ id: 'codex', version: '0.2-alpha.1', testedVersion: '0.2', versionIs: 'older', can: { gate: 'every-call' } }), null);
+  assert.equal(await having({ id: 'codex', version: '0.2', testedVersion: '0.2', versionIs: 'tested', can: { gate: 'every-call' } }), null);
+  // A trusted repository above the mission's folder, and the machine's own.
+  const parent = await folder();
+  await mkdir(path.join(parent, '.codex', 'rules'), { recursive: true });
+  await writeFile(path.join(parent, '.codex', 'rules', 'x.rules'), 'prefix_rule(pattern=["node"])');
+  assert.match(await codexRulesProblem(home, path.join(parent, 'app', 'web')) ?? '', /outside its sandbox/);
+  const inHome = () => codexRulesProblem(home, path.join(parent, 'app'), '/none', parent);
+  assert.equal(await inHome(), null, 'the user\'s own ~/.codex, beside another Codex home');
+  await mkdir(path.join(parent, '.git'));
+  assert.match(await inHome() ?? '', /outside its sandbox/, 'a home that is a repository');
+  assert.match(await codexRulesProblem(home, dir, path.join(parent, '.codex')) ?? '', /outside its sandbox/);
+  await writeFile(path.join(home, 'rules', 'default.rules'), 'prefix_rule(pattern=["uv", "run"])\n');
+  assert.match(await codexRulesProblem(home, dir) ?? '', /outside its sandbox/);
+  const { q, seen } = await start(events({ type: 'done', status: 'success' }), { codexHome: home });
+  await assert.rejects(all(q), /was not started/);
+  assert.equal(seen.options, undefined);
+});
+
+test('a sandbox more open than asked stops the worker', async () => {
+  const { q } = await start(events({ type: 'log', text: 'Codex\'s sandbox is more open than the app asked: everything' }, { type: 'done', status: 'success' }));
+  await assert.rejects(all(q), /more open/);
+});
+
+type Scripted = {
+  runWorker(id: string, prompt: string, resume?: string): Promise<{ report: string; isError: boolean }>;
+  launchWorker(id: string, prompt: string): { promise: Promise<{ report: string; isError: boolean }>; sessionId?: string; engine?: string; toolCalls?: number };
+  messageWorkerTool(a: { worker_id: string; message: string }): Promise<string>;
+  gitLine(): string;
+  meta: RunMeta;
+};
+test('runWorker drives it: model, gate, progress, continuation, follow-up and usage', async () => {
+  const dir = await folder();
+  const runs: YokeRunOptions[] = [];
+  const seen: { event: string; data: any }[] = [];
+  const script = async function* (o: YokeRunOptions): AsyncGenerator<YokeEvent> {
+    const n = runs.push(o);
+    yield { type: 'session', id: 's1' };
+    if (n === 1) {
+      const signal = o.signal;
+      assert.equal((await o.gate({ id: '1', source: 'agent', tool: 'Bash', input: { command: 'touch ../x', cwd: dir } }, { signal })).decision, 'deny');
+      assert.equal((await o.gate({ id: '2', source: 'agent', tool: 'Bash', input: { command: 'ls', cwd: dir } }, { signal })).decision, 'allow');
+      assert.match(String(o.tools[0].run({ status: 'halfway' })), /Noted/);
+      assert.equal((o.tools[0].run({ status: 3 }) as { isError?: boolean }).isError, true);
+      for (let i = 0; i <= 100; i++) yield { type: 'tool_call', id: `c${i}`, name: 'Bash', input: { command: `echo ${i}` } };
+      yield { type: 'done', status: 'limit', error: 'cap', usage: { inputTokens: 10 } };
+    } else {
+      yield { type: 'text', text: `report ${n}` };
+      yield { type: 'done', status: 'success', usage: { inputTokens: 10 } };
+    }
+  };
+  const run = new MissionRun({
+    id: 'r', projectId: 'p', projectName: 'p', folder: dir, mission: 'm', budgetUsd: 1, costUsd: 0, status: 'running', startedAt: 0, workers: [],
+    git: { branch: 'b', base: 'main' },
+  } as unknown as RunMeta, (event, data) => seen.push({ event, data }), () => {}, {
+    director: {}, worker: {}, workerCodex: { home: '/codex', model: 'from-connection', load: async () => ({ runner: () => ({ run: script }) }) },
+  }) as unknown as Scripted;
+  const w = run.launchWorker('worker-1', 'do it');
+  assert.deepEqual(await w.promise, { report: 'report 2', isError: false });
+  assert.equal(w.engine, 'codex');
+  assert.equal(w.toolCalls, 101);
+  assert.deepEqual(runs.map((r) => [r.model, r.session]), [['from-connection', undefined], ['from-connection', 's1']], 'continued once, in its session');
+  assert.match(await run.messageWorkerTool({ worker_id: 'worker-1', message: 'and?' }), /report 3/);
+  assert.equal(runs[2].session, 's1');
+  assert.equal(run.meta.usage?.inputTokens, 30);
+  assert.equal(run.meta.costUsd, 0);
+  assert.equal(seen.filter((e) => e.event === 'auto_denied').length, 1);
+  assert.ok(seen.some((e) => e.event === 'worker_progress' && e.data.status === 'halfway'));
+  assert.match(run.gitLine(), /workers cannot commit/);
+});
+
+test('only ordinary workers of a Codex connection are run this way', () => {
+  const make = (home?: string, toolPolicy?: RunMeta['toolPolicy']) => new MissionRun({
+    id: 'r', projectId: 'p', projectName: 'p', folder: '/p', mission: 'm', budgetUsd: 1, costUsd: 0, status: 'running',
+    startedAt: 0, workers: [], toolPolicy,
+  } as unknown as RunMeta, () => {}, () => {}, { director: {}, worker: {}, workerCodex: home ? { home } : undefined }) as unknown as {
+    codexFor(w: { engine?: 'codex' }, resume?: string, overrides?: Record<string, unknown>): { home: string } | undefined;
+  };
+  const run = make('/codex');
+  assert.equal(run.codexFor({})?.home, '/codex');
+  assert.equal(run.codexFor({ engine: 'codex' }, 's')?.home, '/codex', 'its own session goes on');
+  assert.equal(run.codexFor({}, 's'), undefined, 'a Claude Code session stays with Claude Code');
+  assert.equal(run.codexFor({}, undefined, { env: {} }), undefined, 'a worker on another provider');
+  assert.equal(run.codexFor({}, undefined, { crewPresetId: 'c', model: 'opus' }), undefined, 'any crew preset');
+  assert.equal(run.codexFor({}, undefined, { toolPolicy: REVIEWER_TOOL_POLICY }), undefined, 'a read-only reviewer');
+  assert.equal(make('/codex', { Bash: 'deny' }).codexFor({}), undefined, 'a project without Bash');
+  assert.equal(make().codexFor({}), undefined, 'no Codex connection, or the trial is off');
+});
+
+test('a Codex session is not handed to Claude Code when the trial is off again', async () => {
+  const run = new MissionRun({
+    id: 'r', projectId: 'p', projectName: 'p', folder: '/p', mission: 'm', budgetUsd: 1, costUsd: 0, status: 'running', startedAt: 0,
+    workers: [{ id: 'worker-1', status: 'done', costUsd: 0, task: 't', sessionId: 's', engine: 'codex' }],
+  } as unknown as RunMeta, () => {}, () => {}, { director: {}, worker: {} }) as unknown as {
+    runWorker(id: string, prompt: string, resume?: string): Promise<{ report: string; isError: boolean }>;
+  };
+  const out = await run.runWorker('worker-1', 'go on', 's');
+  assert.equal(out.isError, true);
+  assert.match(out.report, /cannot be continued/);
+});

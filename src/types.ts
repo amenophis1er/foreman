@@ -319,6 +319,11 @@ export interface WorkerMeta {
   costUsd: number;
   sessionId?: string;
   /**
+   * The program `sessionId` belongs to, when it is not Claude Code: a session
+   * of one cannot be continued by the other.
+   */
+  engine?: 'codex';
+  /**
    * The crew preset this worker IS, when it is a reviewer rather than an
    * ordinary worker. Persisted — unlike the launch overrides, which hold a
    * live credential — so a resumed run can rebuild the read-only policy, the

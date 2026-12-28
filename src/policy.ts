@@ -543,7 +543,11 @@ export function makePolicy(
   runAllowed: Set<string>,
   allowedRoots: Set<string>,
   hooks: PolicyHooks,
-  settings?: { toolPolicy?: ToolPolicy; autoAllowReadOnly?: boolean },
+  settings?: {
+    toolPolicy?: ToolPolicy; autoAllowReadOnly?: boolean;
+    /** Where the shell starts, when not in the folder: Codex names a directory with each call. */
+    shellCwd?: string;
+  },
 ): CanUseTool {
   const foremanDir = path.join(folder, '.foreman') + path.sep;
   const toolPolicy = { ...DEFAULT_TOOL_POLICY, ...settings?.toolPolicy };
@@ -551,7 +555,7 @@ export function makePolicy(
   // Where this agent's shell is. One policy per agent session, and the SDK's
   // Bash keeps its cwd across calls, so a top-level `cd` in an allowed
   // command is where the next command starts. Reset only with the session.
-  const shell: { cwd?: string } = { cwd: folder };
+  const shell: { cwd?: string } = { cwd: settings?.shellCwd ?? folder };
 
   return async (toolName, input, opts) => {
     // An explicit grant (Settings policy or the human's "Always" click) is a

@@ -58,7 +58,7 @@ export type Wire = 'anthropic-native' | 'gateway-openai' | 'gateway-codex';
  * the config-dir store and the macOS Keychain are not, which is why the
  * override has to be a *positive* credential rather than a deletion.
  */
-const AMBIENT_CREDENTIAL_VARS = [
+export const AMBIENT_CREDENTIAL_VARS = [
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_AUTH_TOKEN',
   'CLAUDE_CODE_OAUTH_TOKEN',
@@ -108,6 +108,11 @@ export interface ResolvedProvider {
    * that carries none.
    */
   accountId?: string;
+  /**
+   * Codex only: the home a Codex of its own can be started in. Absent when the
+   * connection names an upstream, which only the gateway can send requests to.
+   */
+  codexHome?: string;
   /**
    * `claude-code` only: strip inherited key credentials so the install's own
    * stored login pays. The original per-project billing lever.
@@ -248,6 +253,7 @@ export async function resolveProvider(ref: ProviderRef, root: string): Promise<R
         upstreamUrl: ref.upstreamUrl ?? 'https://chatgpt.com/backend-api',
         apiKey: token,
         accountId: auth?.tokens?.account_id,
+        codexHome: ref.upstreamUrl ? undefined : home,
         model: ref.model,
         problem,
       };
@@ -438,7 +444,7 @@ export interface AgentEnv {
  * settings — none of them means anything to a project's own tooling, and a
  * worker reading `FOREMAN_HOME` would only find somewhere it should not be.
  */
-const SERVER_ONLY_VARS = [
+export const SERVER_ONLY_VARS = [
   'PORT', 'FOREMAN_SERVICES_PORT', 'FOREMAN_HOME', 'FOREMAN_BIND', 'FOREMAN_BROWSER',
   'FOREMAN_AUTH_MODE', 'FOREMAN_CLAUDE_CONFIG_DIR', 'FOREMAN_CLAUDE_EXECUTABLE', 'FOREMAN_NO_TELEGRAM', 'FOREMAN_LOG',
 ];
