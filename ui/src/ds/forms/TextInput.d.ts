@@ -5,7 +5,7 @@ export interface TextInputProps {
   value: string | number;
   onChange?: (v: any) => void;
   placeholder?: string;
-  type?: 'text' | 'number';
+  type?: 'text' | 'number' | 'password';
   min?: number;
   max?: number;
   step?: number;
@@ -16,6 +16,8 @@ export interface TextInputProps {
   /** Fixed glyph inside the box, before the value — `$` on the budget cap. */
   prefix?: ReactNode;
   autoFocus?: boolean;
+  /** The browser's autofill hint: `new-password` keeps a saved password out of a key field. */
+  autoComplete?: string;
   onKeyDown?: (e: any) => void;
   style?: CSSProperties;
 }

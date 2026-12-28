@@ -356,7 +356,7 @@ export function SettingsModal({ global, project, projectName, projectIsRepo, pro
         <span style={{
           fontSize: 'var(--fs-xs)', minWidth: 0,
           color: saveError ? 'var(--status-critical)' : dirty ? 'var(--status-warning)' : 'var(--ink-2)',
-        }}>{saveError ? `Not saved — ${saveError}` : dirty ? 'Unsaved changes' : 'Nothing to save'}</span>
+        }}>{saveError ? `Not saved — ${saveError}` : dirty ? 'Unsaved changes' : current.id === 'provider' && !isProject ? 'Connections are saved as you change them' : 'Nothing to save'}</span>
         <span style={{ marginLeft: 'auto', display: 'flex', gap: 'var(--sp-2)' }}>
           <Button onClick={onClose}>Cancel</Button>
           <Button variant="primary" disabled={!dirty} onClick={() => onSave?.({ global: g, project: p, connectionId: connDirty && conn !== LEGACY ? conn || null : undefined })}>Save</Button>

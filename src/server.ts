@@ -127,7 +127,7 @@ import QRCode from 'qrcode';
 import { ANTHROPIC_MODELS } from './anthropic-models.js';
 import { codexHome, codexModels, readCodexAuth } from './codex.js';
 import { costRank, describeModel, type EndpointModel } from './models.js';
-import { isOpenAiHost, openaiPrice, openaiPriceNote } from './openai-prices.js';
+import { isOpenAiHost, openaiPrice, openaiPriceNote, openaiWritesText } from './openai-prices.js';
 import type { ResolvedProvider } from './provider.js';
 import { claudeFormatProblem } from './claude-format.js';
 import { yokeEnabled, yokeProblem } from './yoke-worker.js';
@@ -280,6 +280,7 @@ async function availableModels(project: Project | null): Promise<{
     const found = await endpointModels(pinned, resolved);
     const onOpenAi = isOpenAiHost(resolved.upstreamUrl);
     for (const raw of found ?? []) {
+      if (onOpenAi && !openaiWritesText(raw.id)) continue;
       out.push(endpointOption(raw, resolved, onOpenAi, pinned.id, pinned.label ?? 'Custom endpoint'));
     }
   }
@@ -337,10 +338,13 @@ function endpointOption(
   // stands in, and says so in the note. A published rate still wins.
   const listed = onOpenAi && !raw.price ? openaiPrice(raw.id) : null;
   const m = listed ? { ...raw, price: listed } : raw;
+  const elsewhere = !m.price && !m.remote && !isLoopback(resolved.upstreamUrl);
   return {
     id: m.id, label: m.id, model: m.id,
     providerId, providerLabel,
-    cost: costRank(m), note: listed ? (openaiPriceNote(m.id) ?? describeModel(m)) : describeModel(m),
+    cost: costRank(elsewhere ? { ...m, remote: true } : m),
+    note: listed ? (openaiPriceNote(m.id) ?? describeModel(m))
+      : elsewhere ? `Runs on ${providerLabel}, at a price Foreman cannot see.` : describeModel(m),
     // Three-way, in the order the facts outrank each other. A published
     // rate settles it. Otherwise the endpoint sets the floor and the model
     // can raise it: a daemon on this machine is free, but a `:cloud` model
@@ -394,7 +398,10 @@ async function connectionModels(c: Connection): Promise<{
     const found = await endpointModels(ref, resolved);
     reachable = found !== null;
     const onOpenAi = isOpenAiHost(resolved.upstreamUrl);
-    for (const raw of found ?? []) out.push(endpointOption(raw, resolved, onOpenAi, c.id, c.name));
+    for (const raw of found ?? []) {
+      if (onOpenAi && !openaiWritesText(raw.id)) continue;
+      out.push(endpointOption(raw, resolved, onOpenAi, c.id, c.name));
+    }
     if (!reachable) note = `Cannot reach ${endpoint}${ref.needsKey || ref.apiKeyEnv ? ', or it refused the key' : ''}.`;
   }
   if (reachable && !note && !out.length) note = `${c.name} lists no models.`;
