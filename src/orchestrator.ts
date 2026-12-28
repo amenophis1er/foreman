@@ -97,6 +97,7 @@ import { codexGate } from './codex-gate.js';
 import { CALL_OPEN, USED, codexWorker, yokeTools, type BrowserServer, type WorkerQuery } from './yoke-worker.js';
 import { generateRunTitle } from './title.js';
 import { combineBasis, costBasisOf, isPriced, type CostBasis } from './types.js';
+import { SessionCount } from './session-count.js';
 import { priceUsage, type ModelPrice } from './prices.js';
 import { captureBaseline, deckFor, type Deck } from './deck.js';
 import { changeFingerprint } from './gitwork.js';
@@ -164,22 +165,6 @@ function sumUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
   return {
     inputTokens: a.inputTokens + b.inputTokens, outputTokens: a.outputTokens + b.outputTokens,
     cacheReadTokens: a.cacheReadTokens + b.cacheReadTokens, cacheWriteTokens: a.cacheWriteTokens + b.cacheWriteTokens,
-  };
-}
-
-/**
- * What a session has used in all, from an SDK result: every model's share,
- * with the calls that are never streamed, such as the summary of a web page.
- * Like the SDK's dollars it counts from the start of the `query()` call, also
- * for a resumed session (measured), where `usage` is the last turn's alone.
- */
-export function sessionUsage(result: Record<string, unknown>): Record<string, number> {
-  const all = Object.values((result.modelUsage ?? {}) as Record<string, Record<string, unknown>>);
-  if (!all.length) return (result.usage ?? {}) as Record<string, number>;
-  const sum = (k: string) => all.reduce((n, u) => n + (typeof u[k] === 'number' ? u[k] as number : 0), 0);
-  return {
-    input_tokens: sum('inputTokens'), output_tokens: sum('outputTokens'),
-    cache_read_input_tokens: sum('cacheReadInputTokens'), cache_creation_input_tokens: sum('cacheCreationInputTokens'),
   };
 }
 
@@ -1503,6 +1488,7 @@ export class MissionRun {
       });
 
       let lastTurnFailed = false;
+      const count = new SessionCount(resumeSessionId, this.meta.directorTotal);
       for await (const msg of this.directorQ as AsyncIterable<SDKMessage>) {
         const m = msg as Record<string, unknown>;
         if (m.type === 'stream_event') { this.meterStream('director', m, this.prices.director); continue; }
@@ -1511,10 +1497,12 @@ export class MissionRun {
         for (const t of toolUsesOf(m)) observeToolUse(repeats, t.name, t.input);
         if (m.type === 'result') {
           // Cumulative per query() call — record only the delta per turn.
-          const total = m.total_cost_usd as number | undefined;
+          const own = count.own(m);
+          this.meta.directorTotal = count.last;
+          const total = typeof m.total_cost_usd === 'number' ? own.usd : undefined;
           if (this.agentEnv.director.direct) {
             this.turns++;
-            this.meterResult('director', sessionUsage(m), this.prices.director);
+            this.meterResult('director', own.usage, this.prices.director);
           } else if (typeof total === 'number') {
             // Usage first: addCost emits the `cost` event carrying it, so
             // folding it in afterwards ships a snapshot one turn stale — the
@@ -1683,7 +1671,8 @@ export class MissionRun {
       this.metered.delete('title');
     }
     // addCost persists meta, so the title lands on disk with its own cost.
-    if (named.costUsd > 0) this.addCost(named.costUsd);
+    // One with its usage is counted by it above; the SDK's dollars are Claude's prices.
+    if (named.costUsd > 0 && !named.usage) this.addCost(named.costUsd);
     else this.saveMeta(this.meta);
   }
 
@@ -1886,7 +1875,9 @@ export class MissionRun {
    * The answers of an agent's own subagents are not streamed: each arrives
    * whole, with what it was asked with and not what it wrote. That is counted
    * at once, so a budget sees a subagent at work, and the result's exact
-   * figures take its place.
+   * figures take its place. How much of it came from the cache may not be said
+   * yet, so it is priced as if all of it had: a budget must not stop a run
+   * over money that was never spent.
    */
   private meterHelper(agent: string, m: Record<string, unknown>, price?: ModelPrice): void {
     if (m.type !== 'assistant' || !m.parent_tool_use_id) return;
@@ -1898,7 +1889,7 @@ export class MissionRun {
     const used = normalizeUsage(usage);
     this.helping.set(agent, so);
     so.usage = sumUsage(so.usage, used);
-    so.usd += this.meter(agent, used, price);
+    so.usd += this.meter(agent, used, price && { ...price, input: Math.min(price.input, price.cacheRead ?? price.input) });
   }
 
   /** An answer that broke off never says what it used in all; what it was asked with is used all the same. */
@@ -1906,7 +1897,12 @@ export class MissionRun {
     for (const [key, answer] of this.streaming) {
       if (only !== undefined ? key !== only : !key.startsWith(`${agent}\0`)) continue;
       this.streaming.delete(key);
-      if (!answer.closed) this.meter(agent, normalizeUsage(answer.start), price);
+      if (answer.closed) continue;
+      const used = normalizeUsage(answer.start);
+      this.meter(agent, used, price);
+      // The session's total leaves it out, so it is no part of what that is compared with.
+      const so = this.metered.get(agent);
+      if (so) so.usage = sumUsage(so.usage, negative(used));
     }
   }
 
@@ -2573,6 +2569,7 @@ export class MissionRun {
     // Codex, and an agent on a server of its own, are metered as they work.
     const metered = codex !== undefined || env.direct === true;
     const price = this.priceFor(overrides);
+    const count = new SessionCount(resumeSessionId, w.sessionTotal);
     const q: WorkerQuery | Query = codex ? codexWorker({
       prompt, codexHome: codex.home, load: codex.load,
       folder,
@@ -2693,13 +2690,15 @@ export class MissionRun {
           // usage, so usage has to be current before it is emitted.
           // A worker retried on the director's provider is priced with the
           // director's rates: the tokens went through that gateway.
-          if (metered) this.meterResult(workerId, codex ? m.usage : sessionUsage(m), price);
+          const own = codex ? undefined : count.own(m);
+          if (own) w.sessionTotal = count.last;
+          if (metered) this.meterResult(workerId, own ? own.usage : m.usage, price);
           else {
             this.addUsage(m.usage, overrides?.priceRole ?? 'worker',
               overrides?.nativeCost === true || overrides?.ownProvider === true, overrides?.nativeCost ? undefined : price);
-            this.addCost(m.total_cost_usd as number | undefined, overrides?.priceRole ?? 'worker',
+            this.addCost(own?.usd, overrides?.priceRole ?? 'worker',
               overrides?.nativeCost === true, overrides?.ownProvider === true);
-            w.costUsd += (m.total_cost_usd as number | undefined) ?? 0;
+            w.costUsd += own?.usd ?? 0;
           }
         }
         this.emit('message', { agent: workerId, msg });

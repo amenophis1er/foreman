@@ -5,7 +5,6 @@ import path from 'node:path';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import {
-  sessionUsage,
   DEFAULT_REPEAT_LIMIT, DIRECTOR_CHARTER, MissionRun, RECENT_LINES, WORKER_CHARTER, WORK_DIR, accumulateUsage,
   activityHint, ensureIgnoreLines, loopingWorkerReport,
   stalledWorkerReport, workerStatusBlock,
@@ -13,6 +12,7 @@ import {
   DEFAULT_ASK_TIMEOUT_MS, armAskTimeout, unattendedAnswer, unattendedDenyMessage,
   tokenCapLabel, stopReasonOf, budgetWarnDue, doneAtCap, renderDeckDiff,
 } from './orchestrator.js';
+import { sessionUsage } from './session-count.js';
 import { makePolicy, type PendingPermission } from './policy.js';
 import { REVIEWER_TOOL_POLICY, reviewBlockers, type CrewPreset } from './crew.js';
 import { captureBaseline } from './deck.js';
@@ -1045,7 +1045,7 @@ test('a result counts the calls that were never streamed, over more than one tur
   answer(run, 'director', {}, { input_tokens: 50 }, RATES);
   run.meterResult('director', sessionUsage({ usage: { input_tokens: 50 }, modelUsage: { main: model(150), small: model(7) } }), RATES);
   assert.equal(run.meta.usage?.inputTokens, 157);
-  assert.deepEqual(sessionUsage({ usage: { input_tokens: 3 } }), { input_tokens: 3 }, 'without a breakdown, what there is');
+  assert.equal(sessionUsage({ usage: { input_tokens: 3 } }).input_tokens, 3, 'without a breakdown, what there is');
 });
 
 test('a subagent counts while it works, and exactly once its agent is done', () => {
@@ -1056,6 +1056,9 @@ test('a subagent counts while it works, and exactly once its agent is done', () 
   run.meterHelper('worker-1', { ...part, parent_tool_use_id: null, message: { ...part.message, id: 'a2' } }, RATES);
   assert.equal(run.meta.usage?.inputTokens, 1000, 'once for an answer in two parts, and not for the agent itself');
   assert.ok(run.meta.costUsd > 0, 'a budget sees it');
+  const cached = meteredRun({ costBasis: 'priced' }).run;
+  cached.meterHelper('worker-1', part, { ...RATES, cacheRead: RATES.input / 10 });
+  assert.ok(Math.abs(cached.meta.costUsd - run.meta.costUsd / 10) < 1e-9, 'never more than it can turn out to be');
   // Most of it turns out to have come from the cache.
   run.meterResult('worker-1', { input_tokens: 200, cache_read_input_tokens: 800, output_tokens: 10 }, RATES);
   assert.deepEqual(run.meta.usage, { inputTokens: 200, outputTokens: 10, cacheReadTokens: 800, cacheWriteTokens: 0 });
@@ -1071,11 +1074,13 @@ test('an answer that breaks off is counted by what it was asked with', () => {
   assert.equal(run.meta.usage?.inputTokens, 1100, 'the retry does not wipe it');
   run.meterResult('worker-1', { input_tokens: 600, output_tokens: 5 }, RATES);
   assert.equal(run.meta.usage?.inputTokens, 1100, 'and one that ended is counted once');
+  run.meterResult('worker-1', { input_tokens: 700, output_tokens: 5 }, RATES);
+  assert.equal(run.meta.usage?.inputTokens, 1200, 'nor does it hide what the total has beyond the stream');
   // A subagent still answering is left alone when its agent starts another answer.
   run.meterStream('worker-1', { parent_tool_use_id: 't', event: { type: 'message_start', message: { usage: { input_tokens: 50 } } } }, RATES);
   answer(run, 'worker-1', {}, { input_tokens: 1 }, RATES);
   run.meterStream('worker-1', { parent_tool_use_id: 't', event: { type: 'message_delta', usage: { input_tokens: 50 } } }, RATES);
-  assert.equal(run.meta.usage?.inputTokens, 1151);
+  assert.equal(run.meta.usage?.inputTokens, 1251);
 });
 
 test('what the server says an answer cost outranks its price list, and arms the cap', () => {

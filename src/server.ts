@@ -1013,11 +1013,12 @@ async function planningEnvFor(
 
 /**
  * What a planning turn really cost. The SDK applies Claude's prices to every
- * model; off Claude the tokens are priced at the server's own rates, and a
+ * model; off Claude it is what the server says, or else the tokens at its own rates, and a
  * turn without published rates costs nothing that could be stated.
  */
-async function turnCost(resolved: ResolvedProvider, model: string | undefined, turn: { costUsd: number; usage?: unknown }): Promise<number> {
+async function turnCost(resolved: ResolvedProvider, model: string | undefined, turn: { costUsd: number; usage?: unknown; billed?: number }): Promise<number> {
   if (resolved.wire === 'anthropic-native') return turn.costUsd;
+  if (turn.billed !== undefined) return turn.billed;
   const { price } = await roleCost(resolved, model);
   return price ? priceUsage(price, normalizeUsage(turn.usage)) : 0;
 }
@@ -1708,14 +1709,14 @@ async function driveFleetTurn(text: string, via: 'telegram' | 'http'): Promise<{
     const agentEnv = await planningEnvFor(resolved, `chat:${FLEET_CHAT_ID}`, emit);
     const session = await planningSession(meta, resolved, agentEnv.codex?.home);
     const result = await runFleetTurn({
-      sessionId: session.sessionId, text: session.history + text, model, cwd, host: fleetHost, via,
+      sessionId: session.sessionId, sessionTotal: meta.sessionTotal, text: session.history + text, model, cwd, host: fleetHost, via,
       news: fleetNews(since), sinceMs: Date.now() - since,
       models: models.map((m) => ({ id: m.id, label: m.label, providerId: m.providerId, providerLabel: m.providerLabel, costBasis: m.costBasis, note: m.note, record: m.record })),
       agentEnv,
       emit, abort,
     });
     const turnUsd = await turnCost(resolved, model, result);
-    const next: ChatMeta = { ...meta, ...sessionAfter(session, result.sessionId), costUsd: meta.costUsd + turnUsd, updatedAt: Date.now() };
+    const next: ChatMeta = { ...meta, ...sessionAfter(session, result.sessionId), sessionTotal: result.sessionTotal, costUsd: meta.costUsd + turnUsd, updatedAt: Date.now() };
     await store.writeChatMeta(next);
     emit('chat_cost', { costUsd: next.costUsd, turnUsd });
     if (result.stopped) emit('chat_error', { error: 'Stopped — the rest of this reply was discarded.' });
@@ -2008,7 +2009,7 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
         providerLabel: m.providerLabel, costBasis: m.costBasis, note: m.note, record: m.record,
       })),
       anchor: await budgetAnchorFor(project).catch(() => ''),
-      sessionId: session.sessionId,
+      sessionId: session.sessionId, sessionTotal: meta.sessionTotal,
       folder: project.folder,
       text: session.history + text,
       model,
@@ -2019,7 +2020,7 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
     const turnUsd = await turnCost(resolved, model, result);
     const next: ChatMeta = {
       ...meta,
-      ...sessionAfter(session, result.sessionId),
+      ...sessionAfter(session, result.sessionId), sessionTotal: result.sessionTotal,
       costUsd: meta.costUsd + turnUsd,
       updatedAt: Date.now(),
       // A fresh proposal replaces an older unused one: the conversation moved

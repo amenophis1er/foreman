@@ -5,6 +5,7 @@
  * broadcast to connected SSE clients *and* appended to the run's event log,
  * so replaying a log reproduces exactly what a live client observed.
  */
+import type { SessionTotal } from './session-count.js';
 import type { Cadence } from './schedule.js';
 import type { CrewPreset, ReviewVerdict } from './crew.js';
 
@@ -320,6 +321,8 @@ export interface WorkerMeta {
   status: WorkerStatus;
   costUsd: number;
   sessionId?: string;
+  /** What that session had used at its last result, to tell a resumed one's share from it. */
+  sessionTotal?: SessionTotal;
   /**
    * The program `sessionId` belongs to, when it is not Claude Code: a session
    * of one cannot be continued by the other.
@@ -612,6 +615,8 @@ export interface RunMeta {
   createdAt: number;
   endedAt?: number;
   directorSessionId?: string;
+  /** What that session had used at its last result: see session-count.ts. */
+  directorTotal?: SessionTotal;
   workers: WorkerMeta[];
 }
 
@@ -630,6 +635,8 @@ export interface ChatMeta {
   projectId: string;
   /** Claude Code session to resume; absent until the first turn completes. */
   sessionId?: string;
+  /** What that session had used at its last result: see session-count.ts. */
+  sessionTotal?: SessionTotal;
   /** Session ownership: sessions cannot be resumed from another config profile. */
   providerKey?: string;
   /** Everything this conversation has cost, for the whole of its life. */

@@ -14,6 +14,7 @@
  *  - It costs what it costs, visibly: the caller folds the reported spend into
  *    the run's cost rather than hiding it.
  */
+import { StatedBill } from './session-count.js';
 import os from 'node:os';
 import { query, type SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { AMBIENT_CREDENTIAL_VARS, SERVER_ONLY_VARS, codexModel, queryEnv, type AgentEnv } from './provider.js';
@@ -125,16 +126,13 @@ export async function generateRunTitle(
     let text = '';
     let costUsd = 0;
     let usage: unknown;
-    let billed: number | undefined;
+    const bill = new StatedBill();
     for await (const msg of messages as AsyncIterable<unknown>) {
       const m = msg as Record<string, unknown>;
       if (m.type === 'assistant') {
         const content = (m.message as { content?: Array<Record<string, unknown>> })?.content ?? [];
         for (const b of content) if (b.type === 'text') text += String(b.text ?? '');
-      } else if (m.type === 'stream_event') {
-        const cost = (m.event as { usage?: { cost?: unknown } } | undefined)?.usage?.cost;
-        if (typeof cost === 'number') billed = cost;
-      } else if (m.type === 'result') {
+      } else if (!bill.take(m) && m.type === 'result') {
         if (typeof m.total_cost_usd === 'number') costUsd = m.total_cost_usd;
         if (codex || agentEnv.direct) usage = m.usage; // one call, so its own usage is all of it
         if (codex && !m.is_error) text = String(m.result ?? ''); // its last words, without what came before them
@@ -144,7 +142,7 @@ export async function generateRunTitle(
 
     const title = cleanTitle(text);
     if (!title) console.warn(`[title] ${timedOut ? `no answer within ${TIMEOUT_MS / 1000}s` : text.trim() ? `unusable reply: ${JSON.stringify(text.slice(0, 120))}` : 'empty reply'}`);
-    return title ? { title, costUsd, usage, billed } : null;
+    return title ? { title, costUsd, usage, billed: bill.usd } : null;
   } catch (e) {
     // A name is never worth failing a mission over — but a silent failure
     // left a run un-named twice with nothing to go on. Say why, once.
