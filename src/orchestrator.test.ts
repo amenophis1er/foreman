@@ -1007,6 +1007,7 @@ test('a real repeat still fires through the same path', () => {
 
 type Metered = {
   meterStream(agent: string, m: Record<string, unknown>, price?: ModelPrice): void;
+  meterHelper(agent: string, m: Record<string, unknown>, price?: ModelPrice): void;
   meterResult(agent: string, raw: unknown, price?: ModelPrice): void;
   addCost(usd: number, role?: string): void; interrupt(): Promise<void>; meta: RunMeta;
 };
@@ -1045,6 +1046,22 @@ test('a result counts the calls that were never streamed, over more than one tur
   run.meterResult('director', sessionUsage({ usage: { input_tokens: 50 }, modelUsage: { main: model(150), small: model(7) } }), RATES);
   assert.equal(run.meta.usage?.inputTokens, 157);
   assert.deepEqual(sessionUsage({ usage: { input_tokens: 3 } }), { input_tokens: 3 }, 'without a breakdown, what there is');
+});
+
+test('a subagent counts while it works, and exactly once its agent is done', () => {
+  const { run } = meteredRun({ costBasis: 'priced' });
+  const part = { type: 'assistant', parent_tool_use_id: 't', message: { id: 'a1', usage: { input_tokens: 1000 } } };
+  run.meterHelper('worker-1', part, RATES);
+  run.meterHelper('worker-1', part, RATES);
+  run.meterHelper('worker-1', { ...part, parent_tool_use_id: null, message: { ...part.message, id: 'a2' } }, RATES);
+  assert.equal(run.meta.usage?.inputTokens, 1000, 'once for an answer in two parts, and not for the agent itself');
+  assert.ok(run.meta.costUsd > 0, 'a budget sees it');
+  // Most of it turns out to have come from the cache.
+  run.meterResult('worker-1', { input_tokens: 200, cache_read_input_tokens: 800, output_tokens: 10 }, RATES);
+  assert.deepEqual(run.meta.usage, { inputTokens: 200, outputTokens: 10, cacheReadTokens: 800, cacheWriteTokens: 0 });
+  const exact = meteredRun({ costBasis: 'priced' }).run;
+  exact.meterResult('worker-1', { input_tokens: 200, cache_read_input_tokens: 800, output_tokens: 10 }, RATES);
+  assert.ok(Math.abs(run.meta.costUsd - exact.meta.costUsd) < 1e-9);
 });
 
 test('an answer that breaks off is counted by what it was asked with', () => {

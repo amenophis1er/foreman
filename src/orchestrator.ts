@@ -153,6 +153,13 @@ function usageSince(before: TokenUsage, now: TokenUsage): TokenUsage {
   };
 }
 
+function negative(u: TokenUsage): TokenUsage {
+  return {
+    inputTokens: -u.inputTokens, outputTokens: -u.outputTokens,
+    cacheReadTokens: -u.cacheReadTokens, cacheWriteTokens: -u.cacheWriteTokens,
+  };
+}
+
 function sumUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
   return {
     inputTokens: a.inputTokens + b.inputTokens, outputTokens: a.outputTokens + b.outputTokens,
@@ -1031,6 +1038,8 @@ export class MissionRun {
   private metered = new Map<string, { usage: TokenUsage; usd: number }>();
   /** The answer each metered agent is giving, by agent and the subagent it comes from. */
   private streaming = new Map<string, StreamedAnswer>();
+  /** What each metered agent's own subagents are taken to have used, until its result says it exactly. */
+  private helping = new Map<string, { answers: Set<string>; usage: TokenUsage; usd: number }>();
   private rebaseline = false;
   private ledgerTimer?: ReturnType<typeof setInterval>;
   private capTimer?: ReturnType<typeof setInterval>;
@@ -1497,6 +1506,7 @@ export class MissionRun {
       for await (const msg of this.directorQ as AsyncIterable<SDKMessage>) {
         const m = msg as Record<string, unknown>;
         if (m.type === 'stream_event') { this.meterStream('director', m, this.prices.director); continue; }
+        if (this.agentEnv.director.direct) this.meterHelper('director', m, this.prices.director);
         if (typeof m.session_id === 'string') this.meta.directorSessionId = m.session_id;
         for (const t of toolUsesOf(m)) observeToolUse(repeats, t.name, t.input);
         if (m.type === 'result') {
@@ -1564,6 +1574,7 @@ export class MissionRun {
       this.cancelAllAsks();
       this.meterUnfinished('director', this.prices.director);
       this.metered.delete('director');
+      this.helping.delete('director');
       this.interimUsage = emptyUsage();
       // "Always allow" makes the SDK write .claude/settings.local.json into the
       // mission folder, which appears only once a grant happens — so this runs
@@ -1862,8 +1873,32 @@ export class MissionRun {
   /** An agent's own total since it was started: only what is not counted yet is added. */
   private meterResult(agent: string, raw: unknown, price?: ModelPrice): void {
     this.meta.turns = this.turns;
+    const helped = this.helping.get(agent);
+    if (helped) {
+      this.helping.delete(agent);
+      this.meter(agent, negative(helped.usage), price, -helped.usd);
+    }
     this.meter(agent, usageSince(this.metered.get(agent)?.usage ?? emptyUsage(), normalizeUsage(raw)), price);
     this.meterUnfinished(agent, price);
+  }
+
+  /**
+   * The answers of an agent's own subagents are not streamed: each arrives
+   * whole, with what it was asked with and not what it wrote. That is counted
+   * at once, so a budget sees a subagent at work, and the result's exact
+   * figures take its place.
+   */
+  private meterHelper(agent: string, m: Record<string, unknown>, price?: ModelPrice): void {
+    if (m.type !== 'assistant' || !m.parent_tool_use_id) return;
+    const { id, usage } = (m.message ?? {}) as { id?: string; usage?: unknown };
+    const so = this.helping.get(agent) ?? { answers: new Set<string>(), usage: emptyUsage(), usd: 0 };
+    // One answer comes as a message for each of its parts.
+    if (!id || !usage || so.answers.has(id)) return;
+    so.answers.add(id);
+    const used = normalizeUsage(usage);
+    this.helping.set(agent, so);
+    so.usage = sumUsage(so.usage, used);
+    so.usd += this.meter(agent, used, price);
   }
 
   /** An answer that broke off never says what it used in all; what it was asked with is used all the same. */
@@ -2647,6 +2682,7 @@ export class MissionRun {
         }
         if (typeof m.session_id === 'string') w.sessionId = m.session_id;
         this.noteActivity(w, m);
+        if (metered) this.meterHelper(workerId, m, price);
         for (const t of toolUsesOf(m)) observeToolUse(repeats, t.name, t.input);
         if (m.type === 'result') {
           report = String(m.result ?? '');
@@ -2677,6 +2713,7 @@ export class MissionRun {
       this.meterUnfinished(workerId, price);
       w.costUsd += this.metered.get(workerId)?.usd ?? 0;
       this.metered.delete(workerId);
+      this.helping.delete(workerId);
     }
 
     // A worker stopped by the turn cap mid-task is not a failed worker. Its
