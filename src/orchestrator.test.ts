@@ -18,6 +18,7 @@ import { captureBaseline } from './deck.js';
 import { changeFingerprint } from './gitwork.js';
 import type { CanUseTool } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentEnv } from './provider.js';
+import type { ModelPrice } from './prices.js';
 import type { RunMeta, ToolPolicy } from './types.js';
 
 function meta(over: Partial<RunMeta> = {}): RunMeta {
@@ -1003,49 +1004,66 @@ test('a real repeat still fires through the same path', () => {
 // An upstream that states its own cost outranks the rated figure
 // ---------------------------------------------------------------------------
 
-test('a ledger-reported cost replaces the rated cost for gateway tokens and arms the cap', async () => {
+type Metered = {
+  meterStream(agent: string, m: Record<string, unknown>, price?: ModelPrice): void;
+  meterResult(agent: string, raw: unknown, price?: ModelPrice): void;
+  addCost(usd: number, role?: string): void; interrupt(): Promise<void>; meta: RunMeta;
+};
+const answer = (run: Metered, agent: string, start: object, delta: object, price?: ModelPrice, parent: string | null = null) => {
+  run.meterStream(agent, { parent_tool_use_id: parent, event: { type: 'message_start', message: { usage: start } } }, price);
+  run.meterStream(agent, { parent_tool_use_id: parent, event: { type: 'message_delta', usage: delta } }, price);
+};
+const meteredRun = (m: Partial<RunMeta> = {}) => {
   const events: Array<{ event: string; data: any }> = [];
-  let ledgerCost: number | undefined;
-  const run = new MissionRun(
-    meta({ costBasis: 'unpriced', budgetUsd: 5 }), (event, data) => events.push({ event, data }), () => {},
-    noopAgentEnv, { worker: { input: 0.000002, output: 0.00001 } },
-    { key: 'r.0', roles: { director: false, worker: true }, read: async () => ({
-      inputTokens: 1000, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, calls: 1, costUsd: ledgerCost,
-    }) },
-  ) as unknown as {
-    addUsage(raw: unknown, role?: string): void; addCost(usd: number, role?: string): void;
-    pollLedger(): Promise<void>; meta: RunMeta;
-  };
+  const run = new MissionRun(meta(m), (event, data) => events.push({ event, data }), () => {}, noopAgentEnv) as unknown as Metered;
+  return { run, events };
+};
 
-  // Rated path first: worker tokens priced from the table.
-  run.addUsage({ input_tokens: 1000 }, 'worker');
-  assert.ok(Math.abs(run.meta.costUsd - 0.002) < 1e-9);
-  assert.equal(run.meta.costBasis, 'unpriced', 'a rated figure alone does not change the recorded basis here');
-
-  // Then the upstream states what it actually charged for the same tokens.
-  ledgerCost = 0.0031;
-  await run.pollLedger();
-  assert.ok(Math.abs(run.meta.costUsd - 0.0031) < 1e-9, `the bill-sender's figure replaces the rated one, got ${run.meta.costUsd}`);
-  assert.equal(run.meta.costBasis, 'priced');
-  assert.ok(events.some((e) => e.event === 'settings_changed' && /now priced/.test(e.data.changes?.[0] ?? '')),
-    'the flip to priced is announced, because the dollar cap arms with it');
-  assert.deepEqual(run.meta.costParts, { native: 0, rated: 0.002, ledger: 0.0031 });
-
-  // Native (Anthropic) cost still adds on top; it prices different tokens.
-  run.addCost(0.5, 'director');
-  assert.ok(Math.abs(run.meta.costUsd - 0.5031) < 1e-9);
+test('a direct agent is counted answer by answer, and its result adds only what is missing', () => {
+  const { run } = meteredRun({ costBasis: 'priced' });
+  answer(run, 'worker-1', { input_tokens: 90, output_tokens: 0 }, { input_tokens: 100, output_tokens: 10 }, RATES);
+  assert.equal(run.meta.usage?.inputTokens, 100, 'the closing figure, not the opening one');
+  // Input tokens in the opening only; two agents and a subagent at once.
+  answer(run, 'worker-1', { input_tokens: 200 }, { input_tokens: null, output_tokens: 20 }, RATES, 'task-1');
+  answer(run, 'worker-2', { input_tokens: 1 }, { output_tokens: 1 }, RATES);
+  assert.equal(run.meta.usage?.inputTokens, 301);
+  const before = run.meta.costUsd;
+  assert.ok(before > 0);
+  run.meterResult('worker-1', { input_tokens: 300, output_tokens: 35 }, RATES);
+  assert.deepEqual([run.meta.usage?.inputTokens, run.meta.usage?.outputTokens], [301, 36]);
+  assert.ok(Math.abs(run.meta.costUsd - before - 5 * RATES.output) < 1e-12);
 });
 
-test('a resumed run adds this attempt’s ledger cost to what earlier attempts persisted', async () => {
-  const run = new MissionRun(
-    meta({ costBasis: 'priced', costUsd: 1.25, costParts: { native: 0.25, rated: 0, ledger: 1.0 } }),
-    () => {}, () => {}, noopAgentEnv, {},
-    { key: 'r.1', roles: { director: false, worker: true }, read: async () => ({
-      inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, calls: 1, costUsd: 0.4,
-    }) },
-  ) as unknown as { pollLedger(): Promise<void>; meta: RunMeta };
-  await run.pollLedger();
-  assert.ok(Math.abs(run.meta.costUsd - 1.65) < 1e-9, `0.25 native + (1.0 earlier + 0.4 now), got ${run.meta.costUsd}`);
+test('what the server says an answer cost outranks its price list, and arms the cap', () => {
+  const { run, events } = meteredRun({ costBasis: 'unpriced', budgetUsd: 5 });
+  answer(run, 'director', {}, { input_tokens: 1000, output_tokens: 1, cost: 0.0031 }, RATES);
+  assert.ok(Math.abs(run.meta.costUsd - 0.0031) < 1e-12);
+  assert.equal(run.meta.costBasis, 'priced');
+  assert.ok(events.some((e) => e.event === 'settings_changed' && /now priced/.test(e.data.changes[0])));
+  // A later figure for the same answer replaces the first.
+  run.meterStream('director', { event: { type: 'message_delta', usage: { input_tokens: 1000, output_tokens: 1, cost: 0.004 } } }, RATES);
+  run.meterResult('director', { input_tokens: 1000, output_tokens: 1 }, RATES);
+  assert.ok(Math.abs(run.meta.costUsd - 0.004) < 1e-12);
+  // Claude's own dollars are for other tokens and add up.
+  run.addCost(0.5, 'worker');
+  assert.ok(Math.abs(run.meta.costUsd - 0.504) < 1e-12);
+});
+
+test('a budget stops an agent in the middle of its work, before any result', () => {
+  const { run, events } = meteredRun({ costBasis: 'priced', budgetUsd: 1 });
+  let stopped = false;
+  run.interrupt = async () => { stopped = true; };
+  answer(run, 'worker-1', {}, { input_tokens: 1, cost: 1.1 });
+  assert.equal(stopped, false);
+  answer(run, 'worker-1', {}, { input_tokens: 1, cost: 0.2 });
+  assert.equal(stopped, true);
+  assert.ok(events.some((e) => e.event === 'budget_alert' && e.data.level === 'exceeded'));
+});
+
+test('a run of an older version keeps the cost its server stated', () => {
+  const { run } = meteredRun({ costBasis: 'priced', costUsd: 1.25, costParts: { native: 0.25, rated: 0.7, ledger: 1.0 } });
+  answer(run, 'worker-1', {}, { input_tokens: 1, cost: 0.4 });
+  assert.ok(Math.abs(run.meta.costUsd - 1.65) < 1e-9, `got ${run.meta.costUsd}`);
 });
 
 // ---------------------------------------------------------------------------

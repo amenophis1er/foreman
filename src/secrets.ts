@@ -22,7 +22,8 @@
 import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { ownedConfigDir } from './provider.js';
+import { signOutCodex } from './codex-key.js';
+import { keyCodexHome, ownedConfigDir } from './provider.js';
 
 /** Mode 0600: readable by the user who runs Foreman, nobody else. */
 const KEY_MODE = 0o600;
@@ -78,4 +79,5 @@ export async function secretHint(
 /** Forgets a provider's key. Absent is success: the caller wanted it gone. */
 export async function deleteSecret(root: string, providerId: string): Promise<void> {
   await rm(keyFile(root, providerId), { force: true });
+  await signOutCodex(keyCodexHome(root, providerId));
 }

@@ -146,7 +146,7 @@ export type ProviderRef =
  * Mirrors `ConnectionHealth` in src/types.ts.
  */
 export type ConnectionHealth = {
-  state: 'ok' | 'stale-login' | 'unreachable' | 'no-key' | 'broken-gateway';
+  state: 'ok' | 'stale-login' | 'unreachable' | 'no-key' | 'broken-gateway' | 'unsupported';
   /** One line, safe to show. */
   detail: string;
   models?: number;

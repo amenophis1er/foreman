@@ -50,19 +50,19 @@ function stubUpstream(): Promise<{
   });
 }
 
+/** The gateway is tested against any endpoint, as it was used before agents went to one directly. */
+const onGateway = async (...args: Parameters<typeof resolveProvider>) =>
+  ({ ...await resolveProvider(...args), wire: 'gateway-openai' as const });
+
 test('a gateway starts, translates, and carries the agent credential through', async (t) => {
   const upstream = await stubUpstream();
   t.after(async () => { stopGateways(); await upstream.close(); });
 
-  const provider = await resolveProvider(
-    { kind: 'openai-compatible', id: 'stub', baseUrl: upstream.url, apiKeyEnv: 'TEST_GW_KEY' },
-    ROOT,
-  );
   process.env.TEST_GW_KEY = 'sk-stub-key';
-  const withKey = { ...(await resolveProvider(
+  const withKey = { ...(await onGateway(
     { kind: 'openai-compatible', id: 'stub', baseUrl: upstream.url, apiKeyEnv: 'TEST_GW_KEY' }, ROOT)) };
   assert.equal(withKey.problem, undefined);
-  assert.equal(provider.wire, 'gateway-openai');
+  assert.equal((await resolveProvider({ kind: 'openai-compatible', id: 'stub', baseUrl: upstream.url }, ROOT)).wire, 'anthropic-direct', 'only OpenAI itself still resolves to the gateway');
 
   const gatewayUrl = await ensureGateway(withKey);
   assert.match(gatewayUrl, /^http:\/\/127\.0\.0\.1:\d+$/);
@@ -98,7 +98,7 @@ test('the same upstream is served by one process, a different one by another', a
   t.after(async () => { stopGateways(); await a.close(); await b.close(); });
 
   const mk = (url: string, id: string) =>
-    resolveProvider({ kind: 'openai-compatible', id, baseUrl: url }, ROOT);
+    onGateway({ kind: 'openai-compatible', id, baseUrl: url }, ROOT);
 
   const first = await ensureGateway(await mk(a.url, 'a'));
   const same = await ensureGateway(await mk(a.url, 'a2'));
@@ -114,7 +114,7 @@ test('an agent env built for a gateway points at that gateway', async (t) => {
   const upstream = await stubUpstream();
   t.after(async () => { stopGateways(); await upstream.close(); });
 
-  const p = await resolveProvider(
+  const p = await onGateway(
     { kind: 'openai-compatible', id: 'e2e', baseUrl: upstream.url, model: 'llama3' }, ROOT);
   const url = await ensureGateway(p);
   const { env } = providerEnv(p, url);
@@ -127,7 +127,7 @@ test('a gateway a run still holds is never reaped, however quiet', async (t) => 
   const upstream = await stubUpstream();
   t.after(async () => { stopGateways(); await upstream.close(); });
 
-  const p = await resolveProvider(
+  const p = await onGateway(
     { kind: 'openai-compatible', id: 'held', baseUrl: upstream.url }, ROOT);
 
   // Idle time moves when an agent env is BUILT, which happens once at
@@ -156,7 +156,7 @@ test('two runs holding one gateway: the first to finish does not kill it', async
   const upstream = await stubUpstream();
   t.after(async () => { stopGateways(); await upstream.close(); });
 
-  const p = await resolveProvider(
+  const p = await onGateway(
     { kind: 'openai-compatible', id: 'shared', baseUrl: upstream.url }, ROOT);
   await ensureGateway(p, 'run-a');
   await ensureGateway(p, 'run-b');
@@ -178,7 +178,7 @@ test('a run key on the path is stripped, attributed, and never sent upstream', a
   const upstream = await stubUpstream();
   t.after(async () => { stopGateways(); await upstream.close(); });
 
-  const p = await resolveProvider(
+  const p = await onGateway(
     { kind: 'openai-compatible', id: 'ledger', baseUrl: upstream.url }, ROOT);
   const url = await ensureGateway(p, 'run-x');
 
@@ -212,7 +212,7 @@ test('an unkeyed request is still served, just not counted', async (t) => {
   const upstream = await stubUpstream();
   t.after(async () => { stopGateways(); await upstream.close(); });
 
-  const p = await resolveProvider(
+  const p = await onGateway(
     { kind: 'openai-compatible', id: 'unkeyed', baseUrl: upstream.url }, ROOT);
   const url = await ensureGateway(p, 'run-y');
 

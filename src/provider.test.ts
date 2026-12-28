@@ -15,7 +15,7 @@ import http from 'node:http';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import {
   ANTHROPIC_NATIVE_BASE_URL, GATEWAY_INVARIANT, normalizeOpenAiBaseUrl,
-  ownedConfigDir, providerEnv, providerFromLegacy, providerOf, providerProblem, resolveProvider, roleCost, withRoleModel,
+  ownedConfigDir, providerEnv, queryEnv, providerFromLegacy, providerOf, providerProblem, resolveProvider, roleCost, withRoleModel,
 } from './provider.js';
 import type { ProviderRef } from './types.js';
 
@@ -54,8 +54,7 @@ const AMBIENT = {
 
 test('gateway wires never forward an ambient credential', async () => {
   const refs: ProviderRef[] = [
-    { kind: 'openai-compatible', id: 'ollama', baseUrl: 'http://127.0.0.1:11434', label: 'Ollama' },
-    { kind: 'openai-compatible', id: 'or', baseUrl: 'https://openrouter.ai/api', apiKeyEnv: 'TEST_OR_KEY' },
+    { kind: 'openai-compatible', id: 'oa', baseUrl: 'https://api.openai.com', apiKeyEnv: 'TEST_OR_KEY' },
     { kind: 'codex', id: 'codex' },
   ];
 
@@ -84,7 +83,7 @@ test('gateway wires never forward an ambient credential', async () => {
 
 test('a gateway wire with no credential throws rather than falling back', async () => {
   const p = await resolveProvider(
-    { kind: 'openai-compatible', id: 'x', baseUrl: 'https://example.test', apiKeyEnv: 'TEST_ABSENT_KEY' },
+    { kind: 'openai-compatible', id: 'x', baseUrl: 'https://api.openai.com', apiKeyEnv: 'TEST_ABSENT_KEY' },
     ROOT,
   );
   await withEnv({ TEST_ABSENT_KEY: undefined, ...AMBIENT }, async () => {
@@ -108,14 +107,14 @@ test('an endpoint needing no key still satisfies the invariant', async () => {
     { kind: 'openai-compatible', id: 'ollama', baseUrl: 'http://127.0.0.1:11434' }, ROOT);
   await withEnv(AMBIENT, async () => {
     const { env } = providerEnv(p, GW);
-    assert.ok(env?.ANTHROPIC_API_KEY);
-    assert.ok(!Object.values(AMBIENT).includes(env!.ANTHROPIC_API_KEY as string));
+    assert.ok(env?.ANTHROPIC_AUTH_TOKEN);
+    assert.ok(!Object.values(AMBIENT).includes(env!.ANTHROPIC_AUTH_TOKEN as string));
   });
 });
 
 test('gateway wires pin every model alias, or workers 400', async () => {
   const p = await resolveProvider(
-    { kind: 'openai-compatible', id: 'or', baseUrl: 'https://openrouter.ai/api', model: 'gpt-5' }, ROOT);
+    { kind: 'openai-compatible', id: 'or', baseUrl: 'https://api.openai.com', model: 'gpt-5' }, ROOT);
   const { env } = providerEnv(p, GW);
   assert.equal(env?.ANTHROPIC_DEFAULT_HAIKU_MODEL, 'gpt-5');
   assert.equal(env?.ANTHROPIC_DEFAULT_SONNET_MODEL, 'gpt-5');
@@ -127,8 +126,48 @@ test('a gateway wire with no gateway running refuses to build an env', async () 
   // The supervisor allocates the port, so an env built without one would point
   // the agent at nothing — or, worse, at whatever else answers on a guess.
   const p = await resolveProvider(
-    { kind: 'openai-compatible', id: 'ollama', baseUrl: 'http://127.0.0.1:11434' }, ROOT);
+    { kind: 'openai-compatible', id: 'oa', baseUrl: 'https://api.openai.com' }, ROOT);
   assert.throws(() => providerEnv(p), /gateway wire must set an explicit/);
+});
+
+// ---------------------------------------------------------------------------
+// Straight to a server that accepts Claude's format
+// ---------------------------------------------------------------------------
+
+test('a direct agent carries its own key to its own server and nothing of the user\'s', async () => {
+  const theirs = {
+    ANTHROPIC_CUSTOM_HEADERS: 'x-secret: mine', CLAUDE_CODE_USE_BEDROCK: '1', ANTHROPIC_MODEL: 'opus',
+    ANTHROPIC_BASE_URL: 'https://elsewhere.test',
+  };
+  await withEnv({ ...AMBIENT, ...theirs, TEST_OR_KEY: 'sk-or-test' }, async () => {
+    const p = await resolveProvider({ kind: 'openai-compatible', id: 'or', baseUrl: 'openrouter.ai/api/v1', apiKeyEnv: 'TEST_OR_KEY', model: 'some/model' }, ROOT);
+    assert.equal(p.wire, 'anthropic-direct');
+    const built = providerEnv(p);
+    const env = built.env!;
+    assert.equal(built.direct, true);
+    assert.ok(!('direct' in queryEnv(built)), 'not an option of query()');
+    assert.equal(env.ANTHROPIC_BASE_URL, 'https://openrouter.ai/api');
+    assert.equal(env.ANTHROPIC_AUTH_TOKEN, 'sk-or-test');
+    assert.equal(env.ANTHROPIC_API_KEY, '', 'blank, so that nothing fills it in');
+    assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL, 'some/model');
+    assert.ok(env.CLAUDE_CONFIG_DIR?.startsWith(ROOT));
+    for (const v of Object.values(AMBIENT)) assert.ok(!Object.values(env).includes(v), `${v} went along`);
+    for (const k of Object.keys(theirs)) assert.ok(k === 'ANTHROPIC_BASE_URL' || env[k] === undefined, `${k} went along`);
+    await assert.rejects(async () => providerEnv({ ...p, apiKey: undefined }), /needs a key/);
+  });
+});
+
+test('an OpenAI key gets a Codex home of its own; no other endpoint does', async () => {
+  await withEnv({ TEST_OA_KEY: 'sk-oa' }, async () => {
+    const at = (baseUrl: string, apiKeyEnv = 'TEST_OA_KEY') => resolveProvider({ kind: 'openai-compatible', id: 'oa', baseUrl, apiKeyEnv }, ROOT);
+    const openai = await at('https://api.openai.com/v1');
+    assert.equal(openai.codexKey, 'sk-oa');
+    assert.ok(openai.codexHome?.startsWith(ownedConfigDir(ROOT, 'oa')));
+    for (const p of [await at('https://eu.api.openai.com'), await at('https://openrouter.ai/api'), await at('https://api.openai.com', 'TEST_NONE')]) {
+      assert.equal(p.codexHome, undefined);
+      assert.equal(p.codexKey, undefined);
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------

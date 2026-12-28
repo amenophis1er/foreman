@@ -132,7 +132,7 @@ export function SetupView({ onDone, onSettings }: {
                 <ol style={{ margin: 'var(--sp-2) 0 0', paddingLeft: '1.2em', display: 'flex', flexDirection: 'column', gap: 4 }}>
                   <li>In a terminal, run <Code>claude</Code>, then <Code>/login</Code>. Restart Foreman and press <em>Check again</em>.</li>
                   <li>Start Foreman with <Code>ANTHROPIC_API_KEY</Code> set. The key is billed per token.</li>
-                  <li>Link a project, then give it an Anthropic API key, a Codex login or any OpenAI-compatible endpoint in Settings → Provider.</li>
+                  <li>Link a project, then give it an Anthropic API key, a Codex login or any server that accepts Claude’s API format in Settings → Provider.</li>
                 </ol>
               </Fact>
             )}

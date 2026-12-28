@@ -13,12 +13,13 @@ import { shortPath } from '../core/path';
  * One click fills the base URL and the key-variable convention; "Custom
  * endpoint" is there for everything else. Roots only — the server normalises
  * a trailing `/v1` either way (normalizeOpenAiBaseUrl in src/provider.ts).
+ * Only services that accept Claude's API format, which agents speak to them
+ * directly; OpenAI is the exception, whose key goes to the installed Codex.
  */
 export const CONNECTION_PRESETS = [
+  { id: 'openai', name: 'OpenAI', kind: 'openai-compatible', baseUrl: 'https://api.openai.com', apiKeyEnv: 'OPENAI_API_KEY', needsKey: true },
   { id: 'openrouter', name: 'OpenRouter', kind: 'openai-compatible', baseUrl: 'https://openrouter.ai/api', apiKeyEnv: 'OPENROUTER_API_KEY', needsKey: true },
-  { id: 'groq', name: 'Groq', kind: 'openai-compatible', baseUrl: 'https://api.groq.com/openai', apiKeyEnv: 'GROQ_API_KEY', needsKey: true },
-  { id: 'gemini', name: 'Gemini', kind: 'openai-compatible', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', apiKeyEnv: 'GEMINI_API_KEY', needsKey: true },
-  { id: 'deepseek', name: 'DeepSeek', kind: 'openai-compatible', baseUrl: 'https://api.deepseek.com', apiKeyEnv: 'DEEPSEEK_API_KEY', needsKey: true },
+  { id: 'deepseek', name: 'DeepSeek', kind: 'openai-compatible', baseUrl: 'https://api.deepseek.com/anthropic', apiKeyEnv: 'DEEPSEEK_API_KEY', needsKey: true },
   { id: 'together', name: 'Together', kind: 'openai-compatible', baseUrl: 'https://api.together.xyz', apiKeyEnv: 'TOGETHER_API_KEY', needsKey: true },
   { id: 'mistral', name: 'Mistral', kind: 'openai-compatible', baseUrl: 'https://api.mistral.ai', apiKeyEnv: 'MISTRAL_API_KEY', needsKey: true },
   { id: 'xai', name: 'xAI', kind: 'openai-compatible', baseUrl: 'https://api.x.ai', apiKeyEnv: 'XAI_API_KEY', needsKey: true },
@@ -65,7 +66,7 @@ export function ConnectionsPanel({
     <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--sp-3)', ...style }}>
       <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--ink-1)', lineHeight: 'var(--lh-prose)' }}>
         Everything a mission can run on. Rows found on this machine come first and cannot be edited — sign in or out
-        where they live. Added connections are yours: an Anthropic API key or any OpenAI-compatible endpoint, with its
+        where they live. Added connections are yours: an Anthropic API key or any server that accepts Claude’s API format, with its
         key stored here. A project picks its default under its own <b style={{ color: 'var(--ink-0)' }}>Provider</b> tab;
         each role can pick another under Models.
       </div>
@@ -307,7 +308,7 @@ function PresetTile({ p, selected, onClick }) {
   const [hover, setHover] = useState(false);
   return (
     <button type="button" onClick={onClick} onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}
-      title={p.baseUrl || (p.kind === 'anthropic-api' ? 'Anthropic’s own API, billed per token' : 'Any OpenAI-compatible URL')}
+      title={p.baseUrl || (p.kind === 'anthropic-api' ? 'Anthropic’s own API, billed per token' : 'Any server that accepts Claude’s API format')}
       style={{
         display: 'flex', alignItems: 'center', gap: 6, padding: '6px 8px', textAlign: 'left', font: 'inherit',
         fontSize: 'var(--fs-sm)', color: 'var(--ink-0)', cursor: 'pointer', borderRadius: 'var(--r-sm)',

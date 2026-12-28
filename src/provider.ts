@@ -49,7 +49,11 @@ export const ANTHROPIC_NATIVE_BASE_URL = 'https://api.anthropic.com';
  */
 
 /** How an agent's requests reach a model. */
-export type Wire = 'anthropic-native' | 'gateway-openai' | 'gateway-codex';
+export type Wire =
+  | 'anthropic-native'
+  /** Claude's format, straight to a server that is not Anthropic's: Ollama, OpenRouter, … */
+  | 'anthropic-direct'
+  | 'gateway-openai' | 'gateway-codex';
 
 /**
  * Credentials Claude Code would find on its own, in precedence order. A
@@ -65,6 +69,15 @@ export const AMBIENT_CREDENTIAL_VARS = [
   'ANTHROPIC_AUTH_TOKEN',
   'CLAUDE_CODE_OAUTH_TOKEN',
 ] as const;
+
+/**
+ * Variables that would send a direct agent somewhere else, or something of the
+ * user's along with it. None of them is a credential of its own.
+ */
+const REROUTING_VARS = [
+  'ANTHROPIC_CUSTOM_HEADERS', 'ANTHROPIC_MODEL', 'ANTHROPIC_SMALL_FAST_MODEL',
+  'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
+];
 
 /**
  * The one rule this module exists to keep, stated so a test can name it:
@@ -94,7 +107,7 @@ export interface ResolvedProvider {
   useDefaultConfig?: boolean;
   /** Claude Code executable; the SDK's bundled one when absent. */
   executable?: string;
-  /** Upstream the gateway forwards to. Absent on the native wire. */
+  /** The server that serves the model: what the gateway forwards to, or where a direct agent goes. Absent on the native wire. */
   upstreamUrl?: string;
   /**
    * The credential to hand the agent. Present for every wire except a
@@ -115,6 +128,8 @@ export interface ResolvedProvider {
    * connection names an upstream, which only the gateway can send requests to.
    */
   codexHome?: string;
+  /** An OpenAI key to sign {@link codexHome} in with, when that home is Foreman's own (see codex-key.ts). */
+  codexKey?: string;
   /**
    * `claude-code` only: strip inherited key credentials so the install's own
    * stored login pays. The original per-project billing lever.
@@ -188,6 +203,9 @@ function clean(value: string | undefined): string | undefined {
 export function ownedConfigDir(root: string, id: string): string {
   return path.join(root, 'instances', id.replace(/[^A-Za-z0-9_-]/g, '_'));
 }
+
+/** The Codex home that belongs to an OpenAI key, kept with the key. */
+export const keyCodexHome = (root: string, id: string): string => path.join(ownedConfigDir(root, id), 'codex');
 
 /**
  * Resolves a provider reference against the environment.
@@ -268,9 +286,16 @@ export async function resolveProvider(ref: ProviderRef, root: string): Promise<R
       const key = ref.apiKeyEnv || ref.needsKey
         ? await providerKey(root, ref.id, ref.apiKeyEnv)
         : 'no-key-required';
+      const upstreamUrl = normalizeOpenAiBaseUrl(ref.baseUrl);
+      // OpenAI does not accept Claude's format. Codex takes its key instead;
+      // the gateway serves the roles that do not run as Codex yet.
+      const openAi = isOpenAiHost(upstreamUrl);
       return {
         kind: ref.kind,
-        wire: 'gateway-openai',
+        wire: openAi ? 'gateway-openai' : 'anthropic-direct',
+        // Codex talks to api.openai.com and nowhere else, so not to a regional address.
+        ...(openAi && key && new URL(upstreamUrl).hostname === 'api.openai.com'
+          ? { codexHome: keyCodexHome(root, ref.id), codexKey: key } : {}),
         // An endpoint on this machine is the operator's own hardware and
         // costs nothing per token. Anything reachable only over the network
         // is somebody's paid service — unpriced until a price source says
@@ -279,7 +304,7 @@ export async function resolveProvider(ref: ProviderRef, root: string): Promise<R
         ...basis(isPrivateHost(hostOf(ref.baseUrl)) ? 'free' : 'unpriced'),
         label: `${ref.label ?? 'OpenAI-compatible'} · ${ref.baseUrl}`,
         configDir: ownedConfigDir(root, ref.id),
-        upstreamUrl: normalizeOpenAiBaseUrl(ref.baseUrl),
+        upstreamUrl,
         apiKey: key,
         model: ref.model,
         problem: key ? undefined : missingKey(ref.apiKeyEnv),
@@ -430,6 +455,12 @@ export interface AgentEnv {
    * with {@link queryEnv} there.
    */
   codex?: CodexRoute;
+  /**
+   * Set when the agent talks to a server that is not Anthropic's. The SDK's
+   * dollars are then fiction, and what was used is read off the answers as
+   * they come. Not an option of `query()` either.
+   */
+  direct?: true;
 }
 
 /** How to run an agent as Codex itself. `load` is for tests. */
@@ -444,7 +475,7 @@ export const codexModel = (wanted: string | undefined, codex: CodexRoute): strin
   (wanted && !ANTHROPIC_MODELS.some((m) => m.id === wanted || m.model === wanted) ? wanted : codex.model) || undefined;
 
 /** The part of an agent's env that `query()` takes. */
-export function queryEnv({ codex: _, ...options }: AgentEnv): Omit<AgentEnv, 'codex'> {
+export function queryEnv({ codex: _, direct: __, ...options }: AgentEnv): Omit<AgentEnv, 'codex' | 'direct'> {
   return options;
 }
 
@@ -492,6 +523,16 @@ export function providerEnv(p: ResolvedProvider, gatewayUrl?: string): AgentEnv 
       delete env.CLAUDE_CODE_OAUTH_TOKEN;
       env.ANTHROPIC_BASE_URL = ANTHROPIC_NATIVE_BASE_URL;
     }
+  } else if (p.wire === 'anthropic-direct') {
+    // The same rule as a gateway's, with the key as a bearer token: that is
+    // what Ollama and OpenRouter read. A token outranks a stored login, and
+    // the API key is blank rather than absent so that nothing fills it in.
+    if (!p.apiKey || !p.upstreamUrl) throw new Error(`a direct connection needs a key and an address (provider: ${p.kind})`);
+    for (const v of [...AMBIENT_CREDENTIAL_VARS, ...REROUTING_VARS]) delete env[v];
+    env.ANTHROPIC_AUTH_TOKEN = p.apiKey;
+    env.ANTHROPIC_API_KEY = '';
+    env.ANTHROPIC_BASE_URL = p.upstreamUrl;
+    pinAliases(env, p.model);
   } else {
     // Gateway wires. Every ambient credential is displaced by an explicit one
     // — see GATEWAY_INVARIANT for why deleting them is not enough.
@@ -499,25 +540,28 @@ export function providerEnv(p: ResolvedProvider, gatewayUrl?: string): AgentEnv 
     env.ANTHROPIC_API_KEY = p.apiKey;
     env.ANTHROPIC_BASE_URL = gatewayUrl;
 
-    // Model aliases. Foreman's cost model IS these aliases — director opus,
-    // workers sonnet, run titles haiku — and on a gateway wire the SDK would
-    // otherwise resolve them to claude-* ids the upstream rejects, failing
-    // every worker.
-    if (p.model) {
-      env.ANTHROPIC_DEFAULT_HAIKU_MODEL = p.model;
-      env.ANTHROPIC_DEFAULT_SONNET_MODEL = p.model;
-      env.ANTHROPIC_DEFAULT_OPUS_MODEL = p.model;
-      env.LLM_GATEWAY_DEFAULT_MODEL = p.model;
-    }
+    pinAliases(env, p.model);
+    if (p.model) env.LLM_GATEWAY_DEFAULT_MODEL = p.model;
 
     if (!env.ANTHROPIC_API_KEY || !gatewayUrl) {
       throw new Error(`${GATEWAY_INVARIANT} (provider: ${p.kind})`);
     }
   }
 
-  const out: AgentEnv = { env };
+  const out: AgentEnv = { env, ...(p.wire === 'anthropic-direct' && { direct: true as const }) };
   if (p.executable) out.pathToClaudeCodeExecutable = p.executable;
   return out;
+}
+
+/**
+ * Model aliases. Foreman's cost model IS these aliases — director opus,
+ * workers sonnet, run titles haiku — and off Anthropic's own servers the SDK
+ * would otherwise resolve them to claude-* ids the server rejects, failing
+ * every worker.
+ */
+function pinAliases(env: Record<string, string | undefined>, model: string | undefined): void {
+  if (!model) return;
+  for (const alias of ['HAIKU', 'SONNET', 'OPUS']) env[`ANTHROPIC_DEFAULT_${alias}_MODEL`] = model;
 }
 
 /**

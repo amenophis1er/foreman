@@ -94,7 +94,7 @@ import { BROWSER_OUTPUT, WORK_DIR, makePolicy, policyQueryOptions, type PendingP
 import { PLAYWRIGHT_MCP_CLI } from './browser.js';
 import { AMBIENT_CREDENTIAL_VARS, SERVER_ONLY_VARS, codexModel, queryEnv, type AgentEnv, type CodexRoute } from './provider.js';
 import { codexGate } from './codex-gate.js';
-import { CALL_OPEN, codexWorker, yokeTools, type BrowserServer, type WorkerQuery } from './yoke-worker.js';
+import { CALL_OPEN, USED, codexWorker, yokeTools, type BrowserServer, type WorkerQuery } from './yoke-worker.js';
 import { generateRunTitle } from './title.js';
 import { combineBasis, costBasisOf, isPriced, type CostBasis } from './types.js';
 import { priceUsage, type ModelPrice } from './prices.js';
@@ -122,13 +122,7 @@ function emptyUsage(): TokenUsage {
  * error or a poisoned NaN that a partial sum would otherwise carry forever.
  */
 export function accumulateUsage(current: TokenUsage, raw: unknown): TokenUsage {
-  const d = normalizeUsage(raw);
-  return {
-    inputTokens: current.inputTokens + d.inputTokens,
-    outputTokens: current.outputTokens + d.outputTokens,
-    cacheReadTokens: current.cacheReadTokens + d.cacheReadTokens,
-    cacheWriteTokens: current.cacheWriteTokens + d.cacheWriteTokens,
-  };
+  return sumUsage(current, normalizeUsage(raw));
 }
 
 /**
@@ -149,6 +143,25 @@ export function normalizeUsage(raw: unknown): TokenUsage {
     cacheWriteTokens: num(u.cache_creation_input_tokens),
   };
 }
+
+/** What `now` has over `before`, never below nothing. */
+function usageSince(before: TokenUsage, now: TokenUsage): TokenUsage {
+  const over = (k: keyof TokenUsage) => Math.max(0, now[k] - before[k]);
+  return {
+    inputTokens: over('inputTokens'), outputTokens: over('outputTokens'),
+    cacheReadTokens: over('cacheReadTokens'), cacheWriteTokens: over('cacheWriteTokens'),
+  };
+}
+
+function sumUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
+  return {
+    inputTokens: a.inputTokens + b.inputTokens, outputTokens: a.outputTokens + b.outputTokens,
+    cacheReadTokens: a.cacheReadTokens + b.cacheReadTokens, cacheWriteTokens: a.cacheWriteTokens + b.cacheWriteTokens,
+  };
+}
+
+/** One answer of a model as it streams in, and what of it is counted already. */
+interface StreamedAnswer { start: Record<string, unknown>; counted: TokenUsage; billed: number }
 
 /**
  * What Foreman keeps out of git inside a mission folder's .claude/.
@@ -995,13 +1008,13 @@ export class MissionRun {
   /** Gateway tokens seen since the last confirmed result. Never persisted. */
   private interimUsage: TokenUsage = emptyUsage();
   /** The ledger reading the interim is measured against. */
-  private ledgerBaseline: (TokenUsage & { calls: number; costUsd?: number }) | null = null;
-  /** The three piles `meta.costUsd` is the sum of — see RunMeta.costParts. */
-  private costParts: { native: number; rated: number; ledger: number };
-  /** Ledger cost persisted by earlier attempts; this attempt's ledger starts at zero. */
-  private ledgerBefore = 0;
-  /** Once an upstream has stated a cost, its figure outranks the rated one for gateway tokens. */
-  private ledgerReportsCost = false;
+  private ledgerBaseline: TokenUsage | null = null;
+  /** The piles `meta.costUsd` is the sum of — see RunMeta.costParts. */
+  private costParts: { native: number; rated: number };
+  /** What each metered agent has used since its last result, all of it in the run's totals already. */
+  private metered = new Map<string, { usage: TokenUsage; usd: number }>();
+  /** The answer each metered agent is giving, by agent and the subagent it comes from. */
+  private streaming = new Map<string, StreamedAnswer>();
   private rebaseline = false;
   private ledgerTimer?: ReturnType<typeof setInterval>;
   private capTimer?: ReturnType<typeof setInterval>;
@@ -1060,7 +1073,7 @@ export class MissionRun {
         /** True when any crew preset runs on a gateway of its own — its tokens reach the same ledger. */
         crew?: boolean;
       };
-      read: (key: string) => Promise<TokenUsage & { calls: number; costUsd?: number } | null>;
+      read: (key: string) => Promise<TokenUsage & { calls: number } | null>;
     },
     /**
      * Each role's cost basis, so a mid-run change of provider — a worker
@@ -1079,7 +1092,7 @@ export class MissionRun {
        * the preset's own basis is what counts its spend and what folds into
        * the run's.
        */
-      crew?: Record<string, { basis: CostBasis; native: boolean }>;
+      crew?: Record<string, { basis: CostBasis; native: boolean; price?: ModelPrice }>;
     },
     /**
      * What the host lends the run beyond the model: today, putting a dev
@@ -1094,12 +1107,12 @@ export class MissionRun {
     } = {},
   ) {
     this.meta = meta;
-    // Cost kept as parts, so a resume adds to the right pile and an upstream
-    // that reports its own figure can outrank the rated one for the same
-    // tokens. A run recorded before parts existed has its whole total treated
-    // as native, which changes nothing about what it shows.
-    this.costParts = meta.costParts ?? { native: meta.costUsd ?? 0, rated: 0, ledger: 0 };
-    this.ledgerBefore = this.costParts.ledger;
+    // Cost kept as parts, so a resume adds to the right pile. A run recorded
+    // before parts existed has its whole total treated as native, which
+    // changes nothing about what it shows; in one where a server stated its
+    // own cost, that figure stood in for the rated one and still does.
+    const parts: NonNullable<RunMeta['costParts']> = meta.costParts ?? { native: meta.costUsd ?? 0, rated: 0 };
+    this.costParts = { native: parts.native, rated: parts.ledger || parts.rated };
     // Usage and turns are counted from zero on a fresh run, but a resumed one
     // must keep the running total rather than quietly under-reporting
     // everything before the restart — same reasoning as the workers map below.
@@ -1426,6 +1439,7 @@ export class MissionRun {
           maxTurns: 150,
           systemPrompt: { type: 'preset', preset: 'claude_code', append: DIRECTOR_CHARTER },
           ...queryEnv(this.agentEnv.director),
+          includePartialMessages: this.agentEnv.director.direct,
           mcpServers: { foreman: this.makeTools(), ...this.browserServers() },
           ...policyQueryOptions(this.meta.toolPolicy),
           canUseTool: this.policyFor('director'),
@@ -1466,12 +1480,17 @@ export class MissionRun {
       let lastTurnFailed = false;
       for await (const msg of this.directorQ as AsyncIterable<SDKMessage>) {
         const m = msg as Record<string, unknown>;
+        if (m.type === 'stream_event') { this.meterStream('director', m, this.prices.director); continue; }
         if (typeof m.session_id === 'string') this.meta.directorSessionId = m.session_id;
         for (const t of toolUsesOf(m)) observeToolUse(repeats, t.name, t.input);
         if (m.type === 'result') {
           // Cumulative per query() call — record only the delta per turn.
           const total = m.total_cost_usd as number | undefined;
-          if (typeof total === 'number') {
+          if (this.agentEnv.director.direct) {
+            this.turns++;
+            this.meterResult('director', m.usage, this.prices.director);
+            this.metered.delete('director');
+          } else if (typeof total === 'number') {
             // Usage first: addCost emits the `cost` event carrying it, so
             // folding it in afterwards ships a snapshot one turn stale — the
             // meter showed `0 tok` on a run that had just spent 123k of them.
@@ -1780,15 +1799,79 @@ export class MissionRun {
   }
 
 
-  /**
-   * `costUsd` from its parts. The upstream's own figure, once it has given
-   * one, replaces the rated figure for gateway tokens rather than adding to
-   * it — they price the same tokens, and the party that sends the bill wins.
-   */
   private recomputeCost(): void {
-    const p = this.costParts;
-    this.meta.costUsd = p.native + (this.ledgerReportsCost ? p.ledger : p.rated);
-    this.meta.costParts = { ...p };
+    this.meta.costUsd = this.costParts.native + this.costParts.rated;
+    this.meta.costParts = { ...this.costParts };
+  }
+
+  /**
+   * Adds what an agent has just used to the run, while it works.
+   *
+   * For the agents whose figures Foreman reads itself: those that talk to a
+   * server directly, and Codex. It goes into the totals at once, so a budget
+   * stops an agent in the middle of its work, and what one used before it was
+   * stopped or crashed is not lost with the result it never gave.
+   *
+   * `billed` is what the server says this cost. The party that sends the bill
+   * outranks any list of prices.
+   */
+  private meter(agent: string, used: TokenUsage, price?: ModelPrice, billed?: number): void {
+    const usd = billed ?? (price ? priceUsage(price, used) : 0);
+    if (usd === 0 && Object.values(used).every((n) => n === 0)) return;
+    const so = this.metered.get(agent) ?? { usage: emptyUsage(), usd: 0 };
+    this.metered.set(agent, { usage: sumUsage(so.usage, used), usd: so.usd + usd });
+    this.meta.usage = sumUsage(this.meta.usage ?? emptyUsage(), used);
+    this.costParts.rated += usd;
+    this.recomputeCost();
+    // A bill where none was expected: the run costs real money after all, and
+    // says so, because the dollar cap arms with it.
+    if (billed && !isPriced(this.meta)) {
+      this.meta.costBasis = 'priced';
+      this.meta.metered = true;
+      this.emit('settings_changed', {
+        changes: ['the server states what each answer costs — this run is now priced and the dollar cap is live'],
+        browserTools: Boolean(this.meta.browserTools), budgetUsd: this.meta.budgetUsd,
+      });
+    }
+    this.saveMeta(this.meta);
+    this.emitEconomics();
+    if (usd) this.enforceBudget();
+  }
+
+  /** An agent's own total since its last result: only what is not counted yet is added. */
+  private meterResult(agent: string, raw: unknown, price?: ModelPrice): void {
+    this.meta.turns = this.turns;
+    this.meter(agent, usageSince(this.metered.get(agent)?.usage ?? emptyUsage(), normalizeUsage(raw)), price);
+    for (const key of this.streaming.keys()) if (key.startsWith(`${agent}\0`)) this.streaming.delete(key);
+  }
+
+  /**
+   * Reads what an answer used off the stream of a direct agent. The figures
+   * are final only in `message_delta`; a server may give the input tokens in
+   * `message_start` alone.
+   */
+  private meterStream(agent: string, m: Record<string, unknown>, price?: ModelPrice): void {
+    const e = m.event as { type?: string; usage?: Record<string, unknown>; message?: { usage?: Record<string, unknown> } } | undefined;
+    const key = `${agent}\0${m.parent_tool_use_id ?? ''}`;
+    if (e?.type === 'message_start') {
+      this.streaming.set(key, { start: e.message?.usage ?? {}, counted: emptyUsage(), billed: 0 });
+    } else if (e?.type === 'message_delta' && e.usage) {
+      const answer = this.streaming.get(key) ?? { start: {}, counted: emptyUsage(), billed: 0 };
+      this.streaming.set(key, answer);
+      const given = Object.fromEntries(Object.entries(e.usage).filter(([, v]) => v !== null && v !== undefined));
+      const final = { ...answer.start, ...given } as Record<string, unknown>;
+      const used = usageSince(answer.counted, normalizeUsage(final));
+      const cost = typeof final.cost === 'number' && Number.isFinite(final.cost) && final.cost >= 0 ? final.cost : undefined;
+      const billed = cost === undefined ? undefined : Math.max(0, cost - answer.billed);
+      answer.counted = sumUsage(answer.counted, used);
+      answer.billed += billed ?? 0;
+      this.meter(agent, used, price, billed);
+    }
+  }
+
+  /** The rates of the server an agent is on: its own as a reviewer with a connection of its own, else its role's. */
+  private priceFor(o?: WorkerOverrides): ModelPrice | undefined {
+    return o?.ownProvider ? this.roleBasis?.crew?.[o.crewPresetId ?? '']?.price : this.prices[o?.priceRole ?? 'worker'];
   }
 
   private addCost(
@@ -1861,38 +1944,13 @@ export class MissionRun {
     if (!this.ledger) return;
     const now = await this.ledger.read(this.ledger.key).catch(() => null);
     if (!now) return;
-    // An upstream that states its own cost per response (OpenRouter does) is
-    // the most authoritative figure there is for those tokens: it replaces
-    // the rated figure rather than adding to it. A run that was `unpriced`
-    // becomes `priced` the moment a real bill shows up — and says so, because
-    // the dollar cap arms with it.
-    if (typeof now.costUsd === 'number' && Number.isFinite(now.costUsd)) {
-      const before = this.meta.costUsd;
-      this.ledgerReportsCost = true;
-      this.costParts.ledger = this.ledgerBefore + now.costUsd;
-      if (!isPriced(this.meta)) {
-        this.meta.costBasis = 'priced';
-        this.meta.metered = true;
-        this.emit('settings_changed', {
-          changes: ['the upstream reports its own cost per response — this run is now priced and the dollar cap is live'],
-          browserTools: Boolean(this.meta.browserTools), budgetUsd: this.meta.budgetUsd,
-        });
-      }
-      this.recomputeCost();
-      if (this.meta.costUsd !== before) { this.saveMeta(this.meta); this.enforceBudget(); }
-    }
     if (!this.ledgerBaseline || this.rebaseline) {
       this.ledgerBaseline = now;
       this.rebaseline = false;
       return;
     }
     const b = this.ledgerBaseline;
-    const grew = {
-      inputTokens: Math.max(0, now.inputTokens - b.inputTokens),
-      outputTokens: Math.max(0, now.outputTokens - b.outputTokens),
-      cacheReadTokens: Math.max(0, now.cacheReadTokens - b.cacheReadTokens),
-      cacheWriteTokens: Math.max(0, now.cacheWriteTokens - b.cacheWriteTokens),
-    };
+    const grew = usageSince(b, now);
     const changed = Object.keys(grew).some(
       (k) => grew[k as keyof TokenUsage] !== this.interimUsage[k as keyof TokenUsage],
     );
@@ -1902,14 +1960,7 @@ export class MissionRun {
 
   /** Confirmed usage plus whatever the gateway has seen since. */
   private liveUsage(): TokenUsage {
-    const c = this.meta.usage ?? emptyUsage();
-    const i = this.interimUsage;
-    return {
-      inputTokens: c.inputTokens + i.inputTokens,
-      outputTokens: c.outputTokens + i.outputTokens,
-      cacheReadTokens: c.cacheReadTokens + i.cacheReadTokens,
-      cacheWriteTokens: c.cacheWriteTokens + i.cacheWriteTokens,
-    };
+    return sumUsage(this.meta.usage ?? emptyUsage(), this.interimUsage);
   }
 
   private addUsage(raw: unknown, role: AgentRole = 'director', priced = false): void {
@@ -2453,6 +2504,10 @@ export class MissionRun {
     const real = (p: string) => { try { return realpathSync(p); } catch { return p; } };
     const folder = codex ? real(this.meta.folder) : this.meta.folder;
     const roots = new Set(codex ? [...granted, ...granted.map(real), this.meta.folder] : []);
+    const env = overrides?.env ?? this.agentEnv.worker;
+    // Codex, and an agent on a server of its own, are metered as they work.
+    const metered = codex !== undefined || env.direct === true;
+    const price = this.priceFor(overrides);
     const q: WorkerQuery | Query = codex ? codexWorker({
       prompt, codexHome: codex.home, load: codex.load,
       folder,
@@ -2487,7 +2542,8 @@ export class MissionRun {
           type: 'preset', preset: 'claude_code',
           append: WORKER_CHARTER + (readsOnly(overrides?.toolPolicy) ? REVIEWER_TOOLS_NOTE : ''),
         },
-        ...queryEnv(overrides?.env ?? this.agentEnv.worker),
+        ...queryEnv(env),
+        includePartialMessages: env.direct,
         // Built per worker: the report_progress handler closes over this id,
         // which is how a report lands on the right record without the worker
         // having to know its own name.
@@ -2553,6 +2609,12 @@ export class MissionRun {
           continue;
         }
         watchdog.touch();
+        if (m.type === USED || m.type === 'stream_event') {
+          w.lastActivityAt = Date.now();
+          if (m.type === USED) this.meterResult(workerId, m.usage, price);
+          else this.meterStream(workerId, m, price);
+          continue;
+        }
         if (typeof m.session_id === 'string') w.sessionId = m.session_id;
         this.noteActivity(w, m);
         for (const t of toolUsesOf(m)) observeToolUse(repeats, t.name, t.input);
@@ -2565,11 +2627,14 @@ export class MissionRun {
           // usage, so usage has to be current before it is emitted.
           // A worker retried on the director's provider is priced with the
           // director's rates: the tokens went through that gateway.
-          this.addUsage(m.usage, overrides?.priceRole ?? 'worker',
-            overrides?.nativeCost === true || overrides?.ownProvider === true);
-          this.addCost(m.total_cost_usd as number | undefined, overrides?.priceRole ?? 'worker',
-            overrides?.nativeCost === true, overrides?.ownProvider === true);
-          w.costUsd += (m.total_cost_usd as number | undefined) ?? 0;
+          if (metered) this.meterResult(workerId, m.usage, price);
+          else {
+            this.addUsage(m.usage, overrides?.priceRole ?? 'worker',
+              overrides?.nativeCost === true || overrides?.ownProvider === true);
+            this.addCost(m.total_cost_usd as number | undefined, overrides?.priceRole ?? 'worker',
+              overrides?.nativeCost === true, overrides?.ownProvider === true);
+            w.costUsd += (m.total_cost_usd as number | undefined) ?? 0;
+          }
         }
         this.emit('message', { agent: workerId, msg });
       }
@@ -2579,6 +2644,8 @@ export class MissionRun {
     } finally {
       watchdog.stop();
       w.q = undefined;
+      w.costUsd += this.metered.get(workerId)?.usd ?? 0;
+      this.metered.delete(workerId);
     }
 
     // A worker stopped by the turn cap mid-task is not a failed worker. Its
@@ -2905,12 +2972,7 @@ export class MissionRun {
       // was deleted after the crew was chosen would strand the run at the one
       // step that lets it be called done.
       //
-      // Its tokens are still priced at the WORKER role's rates, deliberately.
-      // Per-preset pricing would mean a fourth rate card and a fourth gateway
-      // bucket for a handful of turns; a mixed run already resolves to the
-      // dearer basis rather than the cheaper one (see combineBasis in types.ts),
-      // so the error this leaves behind overstates spend, which is the side a
-      // cost cap should be wrong on.
+      // Its tokens are priced at that provider's own rates (see priceFor).
       env: this.agentEnv.crew?.[preset.id],
       // A preset with an env of its own is served by that provider, so its
       // basis — not the worker role's — decides whether its dollars are real.

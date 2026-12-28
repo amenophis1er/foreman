@@ -17,6 +17,7 @@ import path from 'node:path';
 import { WORK_DIR } from './policy.js';
 import { z } from 'zod';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
+import { signInCodex } from './codex-key.js';
 import type { CodexCall, CodexDecision } from './codex-gate.js';
 
 /** Whether this Foreman runs its Codex workers through yoke. */
@@ -32,6 +33,8 @@ export type YokeEvent =
   | { type: 'tool_result'; id: string; text: string; isError: boolean }
   /** Every 30 seconds for a call without a result: it is open, not that it advances. */
   | { type: 'tool_open'; id: string; seconds: number }
+  /** What the run has used so far: totals, after each answer of the model. */
+  | { type: 'usage'; usage: YokeUsage }
   | {
     type: 'done'; status: 'success' | 'waiting_approval' | 'stopped' | 'limit' | 'error';
     error?: string; limitedBy?: 'maxToolCalls' | 'agent'; failure?: { kind: string }; usage?: YokeUsage;
@@ -61,7 +64,7 @@ export type YokeRunnerFactory = (
 
 export interface Yoke {
   runner: YokeRunnerFactory;
-  detect(options: { env: Record<string, string | undefined> }): Promise<{ id: string; version: string; testedVersion: string; versionIs: string; can: { gate: string; readOnly?: boolean; mcpServers?: boolean } }[]>;
+  detect(options: { env: Record<string, string | undefined> }): Promise<{ id: string; path: string; version: string; testedVersion: string; versionIs: string; can: { gate: string; readOnly?: boolean; mcpServers?: boolean } }[]>;
 }
 
 async function loadYoke(): Promise<Yoke> {
@@ -73,15 +76,20 @@ async function loadYoke(): Promise<Yoke> {
   }
 }
 
-/** Why workers cannot be run through yoke on this machine, or null. Asked before a run starts its first one. */
-export async function yokeProblem(codexHome: string, load = loadYoke): Promise<string | null> {
+/**
+ * Why workers cannot be run through yoke on this machine, or null. Asked
+ * before a run starts its first one. With `key`, an OpenAI key, the home is
+ * Foreman's own and is signed in with it.
+ */
+export async function yokeProblem(codexHome: string, key?: string, load = loadYoke): Promise<string | null> {
   try {
+    if (key) await mkdir(codexHome, { recursive: true });
     const codex = (await (await load()).detect({ env: { CODEX_HOME: codexHome } })).find((a) => a.id === 'codex');
     if (!codex) return 'Codex is not installed';
     // Not `versionIs`: an early build of the tested version is older, and good enough.
     if (!codex.can.readOnly || !codex.can.mcpServers) return 'this yoke is too old: it needs read-only runs and MCP servers';
-    return codex.can.gate === 'every-call' ? null
-      : `Codex ${codex.version} does not ask about every call; yoke needs ${codex.testedVersion}`;
+    if (codex.can.gate !== 'every-call') return `Codex ${codex.version} does not ask about every call; yoke needs ${codex.testedVersion}`;
+    return key ? await signInCodex(codex.path, codexHome, key) : null;
   } catch (err) {
     return err instanceof Error ? err.message : String(err);
   }
@@ -183,6 +191,9 @@ export function sdkUsage(u: YokeUsage = {}): Record<string, number> {
  */
 export const CALL_OPEN = 'call_open';
 
+/** Not one of the SDK's either: the `usage` of the run so far. The result has the last of them. */
+export const USED = 'used';
+
 /** A running worker: its messages, and the way to stop it — the two things runWorker uses of the SDK's Query. */
 export interface WorkerQuery extends AsyncIterable<Record<string, unknown>> { interrupt(): Promise<void> }
 
@@ -244,6 +255,9 @@ export function codexWorker(o: CodexWorkerOptions): WorkerQuery {
           break;
         case 'tool_open':
           yield { type: CALL_OPEN, session_id: session, seconds: e.seconds };
+          break;
+        case 'usage':
+          yield { type: USED, session_id: session, usage: sdkUsage(e.usage) };
           break;
         case 'log':
           yield { type: 'system', subtype: 'agent_log', session_id: session, text: e.text };
@@ -331,7 +345,7 @@ export async function* codexDesk({ tools = [], reads, signal, ...o }: CodexDeskO
   signal?.addEventListener('abort', stop);
   if (signal?.aborted) stop();
   try {
-    for await (const m of q) if (m.type !== CALL_OPEN) yield m;
+    for await (const m of q) if (m.type !== CALL_OPEN && m.type !== USED) yield m;
   } finally {
     signal?.removeEventListener('abort', stop);
   }

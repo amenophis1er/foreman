@@ -118,7 +118,8 @@ machine:
 | Claude Code | its own login — subscription or `ANTHROPIC_API_KEY` | Anthropic |
 | Anthropic API | a key named by environment variable, never stored | Anthropic |
 | Codex | the `codex login` in `~/.codex` | OpenAI-compatible, through a local gateway |
-| OpenAI-compatible | whatever the endpoint wants | Ollama (local or cloud), OpenRouter, vLLM, OpenAI, … |
+| Custom endpoint | whatever the endpoint wants | Anthropic's format, straight to it: Ollama (local or cloud), OpenRouter, vLLM, LM Studio, … A server that does not accept that format cannot be used |
+| OpenAI API | an OpenAI key | the installed Codex, signed in with it in a home of its own; the director still goes through the local gateway |
 
 The director and the workers can run on different providers; a mission on
 Sonnet with workers on a local model is one click in the composer, and the

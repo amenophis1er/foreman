@@ -13,6 +13,7 @@ export const HEALTH_META = {
   'no-key': { color: 'var(--status-warning)', label: 'no key' },
   unreachable: { color: 'var(--status-critical)', label: 'unreachable' },
   'broken-gateway': { color: 'var(--status-critical)', label: 'gateway down' },
+  unsupported: { color: 'var(--status-critical)', label: 'cannot be used' },
 };
 const UNCHECKED = { color: 'var(--ink-2)', label: 'checking' };
 const MISSING = { color: 'var(--status-critical)', label: 'missing' };

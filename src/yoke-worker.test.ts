@@ -112,11 +112,11 @@ test('interrupt aborts the run', async () => {
 });
 
 test('a machine that cannot run it says why before a worker is started', async () => {
-  assert.match(await yokeProblem('/codex', async () => { throw new Error('no yoke'); }) ?? '', /no yoke/);
-  const having = (...found: { id: string; version: string; testedVersion: string; versionIs: string; can: { gate: string; readOnly?: boolean; mcpServers?: boolean } }[]) =>
-    yokeProblem('/codex', async () => ({ runner: () => { throw new Error('not run'); }, detect: async () => found }));
+  assert.match(await yokeProblem('/codex', undefined, async () => { throw new Error('no yoke'); }) ?? '', /no yoke/);
+  const having = (...found: { id: string; path: string; version: string; testedVersion: string; versionIs: string; can: { gate: string; readOnly?: boolean; mcpServers?: boolean } }[]) =>
+    yokeProblem('/codex', undefined, async () => ({ runner: () => { throw new Error('not run'); }, detect: async () => found }));
   assert.match(await having() ?? '', /not installed/);
-  const old = { id: 'codex', version: '0.1', testedVersion: '0.2', versionIs: 'older', can: { gate: 'partial', readOnly: true, mcpServers: true } };
+  const old = { id: 'codex', path: '/none', version: '0.1', testedVersion: '0.2', versionIs: 'older', can: { gate: 'partial', readOnly: true, mcpServers: true } };
   assert.match(await having(old) ?? '', /every call/);
   assert.equal(await having({ ...old, version: '0.2-alpha.1', can: { ...old.can, gate: 'every-call' } }), null);
   assert.match(await having({ ...old, can: { gate: 'every-call' } }) ?? '', /too old/);
@@ -223,6 +223,30 @@ async function scripted(script: (o: YokeRunOptions) => AsyncIterable<YokeEvent>,
   };
   return { run, runs, seen };
 }
+
+test('Codex is priced and held to the budget while it works, a reviewer at its own rates', async () => {
+  const spend = async function* (o: YokeRunOptions): AsyncGenerator<YokeEvent> {
+    yield { type: 'usage', usage: { inputTokens: 100, cacheReadTokens: 40, outputTokens: 1 } };
+    for (let i = 2; i < 50 && !o.signal.aborted; i++) {
+      yield { type: 'usage', usage: { inputTokens: 100 * i, cacheReadTokens: 40, outputTokens: i } };
+      await new Promise((r) => setTimeout(r, 1));
+    }
+    yield { type: 'done', status: o.signal.aborted ? 'stopped' : 'success' };
+  };
+  const { run, seen } = await scripted(spend, { costBasis: 'priced' });
+  const inner = run as unknown as { prices: object; roleBasis: object; agentEnv: { crew?: object; worker: object } };
+  inner.prices = { worker: { input: 0.001, output: 0 } };
+  assert.equal((await run.launchWorker('worker-1', 'x').promise).isError, true);
+  assert.ok(run.meta.costUsd >= 1.25 && run.meta.costUsd < 1.6, `stopped soon after 125%: ${run.meta.costUsd}`);
+  assert.equal(run.meta.workers[0].costUsd, run.meta.costUsd);
+  assert.equal(run.meta.usage?.cacheReadTokens, 40);
+  assert.ok(!JSON.stringify(seen.filter((e) => e.event === 'message')).includes('"used"'), 'not logged');
+
+  const review = await scripted(events({ type: 'done', status: 'success', usage: { inputTokens: 10 } }), { costBasis: 'priced' });
+  Object.assign(review.run, { prices: { worker: { input: 9, output: 9 } }, roleBasis: { crew: { c: { basis: 'priced', native: false, price: { input: 0.01, output: 0 } } } } });
+  await review.run.launchWorker('worker-1', 'x', undefined, { ownProvider: true, crewPresetId: 'c' }).promise;
+  assert.ok(Math.abs(review.run.meta.costUsd - 0.1) < 1e-9, 'not at the workers\' rates');
+});
 
 test('a reviewer on Codex reads with its shell and is given no way to write', async () => {
   const answers: Record<string, string> = {};

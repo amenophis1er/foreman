@@ -129,6 +129,7 @@ import { codexHome, codexModels, readCodexAuth } from './codex.js';
 import { costRank, describeModel, type EndpointModel } from './models.js';
 import { isOpenAiHost, openaiPrice, openaiPriceNote } from './openai-prices.js';
 import type { ResolvedProvider } from './provider.js';
+import { claudeFormatProblem } from './claude-format.js';
 import { yokeEnabled, yokeProblem } from './yoke-worker.js';
 import type { ModelPrice } from './prices.js';
 import {
@@ -944,6 +945,11 @@ async function agentEnvFor(
 ): Promise<ReturnType<typeof providerEnv>> {
   await mkdir(resolved.configDir, { recursive: true }).catch(() => {});
   if (resolved.wire === 'anthropic-native') return providerEnv(resolved);
+  if (resolved.wire === 'anthropic-direct') {
+    const problem = resolved.upstreamUrl ? await claudeFormatProblem(resolved.upstreamUrl, resolved.apiKey) : null;
+    if (problem) throw new Error(problem.detail);
+    return providerEnv(resolved);
+  }
   // `holder` keeps the gateway alive for as long as this run needs it — see
   // the reaper in gateway.ts.
   const url = await ensureGateway(resolved, holder);
@@ -965,7 +971,7 @@ function codexRoutes(emit: (event: string, data: unknown) => void) {
     const home = p.codexHome;
     if (!yokeEnabled() || !home) return env;
     if (!problems.has(home)) {
-      problems.set(home, yokeProblem(home).then((problem) => {
+      problems.set(home, yokeProblem(home, p.codexKey).then((problem) => {
         emit('run_note', {
           text: problem
             ? `Codex agents run through the gateway, not through yoke: ${problem}.`
@@ -994,9 +1000,10 @@ async function planningEnvFor(
 ): ReturnType<typeof agentEnvFor> {
   const home = resolved.codexHome;
   if (yokeEnabled() && home && (shell === undefined || shell === 'allow')) {
-    const problem = (usableCodex.get(home) ?? 0) > Date.now() ? null : await yokeProblem(home);
+    const known = `${home}\n${resolved.codexKey ?? ''}`;
+    const problem = (usableCodex.get(known) ?? 0) > Date.now() ? null : await yokeProblem(home, resolved.codexKey);
     if (!problem) {
-      usableCodex.set(home, Date.now() + 10 * 60_000);
+      usableCodex.set(known, Date.now() + 10 * 60_000);
       return { env: {}, codex: { home, model: resolved.model } };
     }
     emit('run_note', { text: `Codex runs through the gateway, not through yoke: ${problem}.` });
@@ -1040,10 +1047,10 @@ async function planningEnvFor(
  */
 async function crewBasesFor(
   meta: RunMeta, pinned?: Map<string, ProviderRef>,
-): Promise<Record<string, { basis: CostBasis; native: boolean }> | undefined> {
+): Promise<Record<string, { basis: CostBasis; native: boolean; price?: ModelPrice }> | undefined> {
   const wanted = pinned ? (meta.crew ?? []).filter((p) => pinned.has(p.id)) : (meta.crew ?? []).filter((p) => p.providerId);
   if (!wanted.length) return undefined;
-  const out: Record<string, { basis: CostBasis; native: boolean }> = {};
+  const out: Record<string, { basis: CostBasis; native: boolean; price?: ModelPrice }> = {};
   // The PROVIDER is cached by id — resolving one reads a key off disk — but the
   // BASIS is computed per preset, because roleCost answers about a provider AND
   // a model. One endpoint can serve a free local model beside a priced remote
@@ -1059,7 +1066,7 @@ async function crewBasesFor(
       const resolved = await resolveProvider(pinned.get(preset.id)!, store.root);
       const model = preset.model ?? meta.workerModel;
       out[preset.id] = {
-        basis: (await roleCost(withRoleModel(resolved, model), model)).basis,
+        ...(await roleCost(withRoleModel(resolved, model), model)),
         native: resolved.wire === 'anthropic-native',
       };
       continue;
@@ -1075,7 +1082,7 @@ async function crewBasesFor(
     if (!resolved) continue;
     const model = preset.model ?? meta.workerModel;
     out[preset.id] = {
-      basis: (await roleCost(withRoleModel(resolved, model), model)).basis,
+      ...(await roleCost(withRoleModel(resolved, model), model)),
       // Whether the SDK's dollar figure for this preset IS the bill, or
       // whether it is a gateway that reports through the run's ledger.
       native: resolved.wire === 'anthropic-native',
@@ -2200,7 +2207,7 @@ async function driveRun(
   let agentEnv;
   let roleBasis = resolved.costBasis;
   let prices: { director?: ModelPrice; worker?: ModelPrice } = {};
-  let roleBases: { director: CostBasis; worker: CostBasis; crew?: Record<string, { basis: CostBasis; native: boolean }> } | undefined;
+  let roleBases: { director: CostBasis; worker: CostBasis; crew?: Record<string, { basis: CostBasis; native: boolean; price?: ModelPrice }> } | undefined;
   let gatewayRoles: { director: boolean; worker: boolean; crew?: boolean } = { director: false, worker: false };
   try {
     // A run dispatched under connection pinning settles every role against

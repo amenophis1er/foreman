@@ -60,7 +60,7 @@ function conn(id: string, ref: ProviderRef, revision = 1): Connection {
  * A loopback OpenAI-compatible endpoint listing `ids`, counting list requests
  * and recording the bearer it was sent.
  */
-async function endpoint(ids: string[]): Promise<{
+async function endpoint(ids: string[], messages = 400): Promise<{
   url: string; hits: () => number; auth: () => string | undefined; close: () => Promise<void>;
 }> {
   let hits = 0;
@@ -72,7 +72,7 @@ async function endpoint(ids: string[]): Promise<{
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ data: ids.map((id) => ({ id })) }));
     } else {
-      res.writeHead(404);
+      res.writeHead(req.url === '/v1/messages' ? messages : 404);
       res.end();
     }
   });
@@ -126,6 +126,21 @@ test('endpoint: one that does not answer is unreachable, naming the host', async
     assert.equal(h.state, 'unreachable');
     assert.match(h.detail, new RegExp(new URL(url).host.replace(/\./g, '\\.')));
   });
+});
+
+test('endpoint: one that lists models but does not accept Claude\'s format cannot be used, and says so', async () => {
+  for (const [status, state, says] of [[404, 'unsupported', /Claude's API format/], [401, 'no-key', /refused the key/], [503, 'unreachable', /503/]] as const) {
+    const ep = await endpoint(['m'], status);
+    try {
+      await withRoot(async (root) => {
+        const h = await checkConnection(conn('cn-f', { kind: 'openai-compatible', id: 'cn-f', baseUrl: ep.url }), root);
+        assert.equal(h.state, state);
+        assert.match(h.detail, says);
+      });
+    } finally {
+      await ep.close();
+    }
+  }
 });
 
 test('endpoint: a keyed one with no key is no-key, and is not probed', async () => {

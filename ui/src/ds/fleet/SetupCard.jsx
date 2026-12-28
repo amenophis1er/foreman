@@ -81,7 +81,7 @@ export function SetupCard({ load, onSettings, onInstallBrowser, install, style }
         </div>
       )}
       <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', lineHeight: 'var(--lh)' }}>
-        A project can run on a provider of its own — an Anthropic API key, a Codex login or any OpenAI-compatible endpoint — from{' '}
+        A project can run on a provider of its own — an Anthropic API key, a Codex login or any server that accepts Claude’s API format — from{' '}
         <button type="button" onClick={onSettings} style={{ background: 'none', border: 'none', padding: 0, font: 'inherit', color: 'var(--brand)', cursor: 'pointer', textDecoration: 'underline' }}>Settings → Provider</button>
         {' '}once it is linked.
       </div>

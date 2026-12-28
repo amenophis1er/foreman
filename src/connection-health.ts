@@ -20,6 +20,7 @@
  * resolves and checks for itself), and it is never a reason to throw: every
  * probe is bounded, and a probe that fails says so in its verdict.
  */
+import { claudeFormatProblem } from './claude-format.js';
 import { codexHome, codexModels, isStale, readCodexAuth, refreshCodexAuth } from './codex.js';
 import { listConnections } from './connections.js';
 import { gatewayStatus } from './gateway.js';
@@ -106,8 +107,14 @@ async function probe(c: Connection, root: string, opts: CheckOptions): Promise<V
       const broken = brokenGateway('openai', resolved.upstreamUrl);
       if (broken) return { state: 'broken-gateway', detail: broken };
       const upstream = resolved.upstreamUrl ?? normalizeOpenAiBaseUrl(ref.baseUrl);
-      const models = await probeEndpoint(ref, resolved, PROBE_TIMEOUT_MS, c.id);
-      if (!models) {
+      const [models, format] = await Promise.all([
+        probeEndpoint(ref, resolved, PROBE_TIMEOUT_MS, c.id),
+        resolved.wire === 'anthropic-direct'
+          ? claudeFormatProblem(upstream, resolved.apiKey, { timeoutMs: PROBE_TIMEOUT_MS, fresh: true }) : null,
+      ]);
+      // Where nothing answers at all, that is said below.
+      if (format && (models || format.state !== 'unreachable')) return format;
+      if (!models && (format || resolved.wire !== 'anthropic-direct')) {
         const host = hostOf(upstream);
         const keyed = Boolean(ref.apiKeyEnv || ref.needsKey);
         return {
@@ -117,7 +124,7 @@ async function probe(c: Connection, root: string, opts: CheckOptions): Promise<V
           detail: keyed ? `no model list from ${host} — unreachable, or it refused the key` : `cannot reach ${host}`,
         };
       }
-      return ok(models.length ? `${models.length} models` : 'reachable · no models listed', models.length);
+      return ok(models?.length ? `${models.length} models` : 'reachable · no models listed', models?.length);
     }
   }
 }
