@@ -69,7 +69,7 @@ import os from 'node:os';
 import { mkdir, readFile, readdir, realpath, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MissionRun } from './orchestrator.js';
+import { MissionRun, normalizeUsage } from './orchestrator.js';
 import {
   DEFAULT_PLANNER_MODEL, answerChatQuestion, pendingChatQuestion, runPlanningTurn,
   forkSeed,
@@ -131,7 +131,7 @@ import { isOpenAiHost, openaiPrice, openaiPriceNote } from './openai-prices.js';
 import type { ResolvedProvider } from './provider.js';
 import { claudeFormatProblem } from './claude-format.js';
 import { yokeEnabled, yokeProblem } from './yoke-worker.js';
-import type { ModelPrice } from './prices.js';
+import { priceUsage, type ModelPrice } from './prices.js';
 import {
   dirHasCredentials, detectAuth, hasKeychainCredentials, readAccount, type AuthMode,
 } from './preflight.js';
@@ -1012,6 +1012,17 @@ async function planningEnvFor(
 }
 
 /**
+ * What a planning turn really cost. The SDK applies Claude's prices to every
+ * model; off Claude the tokens are priced at the server's own rates, and a
+ * turn without published rates costs nothing that could be stated.
+ */
+async function turnCost(resolved: ResolvedProvider, model: string | undefined, turn: { costUsd: number; usage?: unknown }): Promise<number> {
+  if (resolved.wire === 'anthropic-native') return turn.costUsd;
+  const { price } = await roleCost(resolved, model);
+  return price ? priceUsage(price, normalizeUsage(turn.usage)) : 0;
+}
+
+/**
  * An agent env per crew preset that named a provider of its own, keyed by
  * preset id — the third kind of env a run can need, after its two roles. A
  * reviewer pinned to another provider is a real request: the point of a second
@@ -1703,16 +1714,17 @@ async function driveFleetTurn(text: string, via: 'telegram' | 'http'): Promise<{
       agentEnv,
       emit, abort,
     });
-    const next: ChatMeta = { ...meta, ...sessionAfter(session, result.sessionId), costUsd: meta.costUsd + result.costUsd, updatedAt: Date.now() };
+    const turnUsd = await turnCost(resolved, model, result);
+    const next: ChatMeta = { ...meta, ...sessionAfter(session, result.sessionId), costUsd: meta.costUsd + turnUsd, updatedAt: Date.now() };
     await store.writeChatMeta(next);
-    emit('chat_cost', { costUsd: next.costUsd, turnUsd: result.costUsd });
+    emit('chat_cost', { costUsd: next.costUsd, turnUsd });
     if (result.stopped) emit('chat_error', { error: 'Stopped — the rest of this reply was discarded.' });
     else if (result.error) emit('chat_error', { error: planningError(result.error, provider) });
     if (via === 'telegram') {
       if (result.error) void notifyHub.say(`The fleet planner hit an error: ${escTg(result.error)}`);
       else if (result.said) void notifyHub.say(escTg(result.said.slice(0, 3500)));
     }
-    return { text: result.said, costUsd: result.costUsd, handedOff: result.handedOff, error: result.error };
+    return { text: result.said, costUsd: turnUsd, handedOff: result.handedOff, error: result.error };
   } catch (err) {
     // A planner pointed at a connection that does not resolve is refused in
     // the footer like any other provider problem; it is not a Foreman bug.
@@ -2004,10 +2016,11 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
       emit,
       abort,
     });
+    const turnUsd = await turnCost(resolved, model, result);
     const next: ChatMeta = {
       ...meta,
       ...sessionAfter(session, result.sessionId),
-      costUsd: meta.costUsd + result.costUsd,
+      costUsd: meta.costUsd + turnUsd,
       updatedAt: Date.now(),
       // A fresh proposal replaces an older unused one: the conversation moved
       // on, and offering the human two drafts of the same mission is worse
@@ -2015,7 +2028,7 @@ async function driveChatTurn(project: Project, text: string, shown: string = tex
       proposal: result.proposal ?? meta.proposal,
     };
     await store.writeChatMeta(next);
-    emit('chat_cost', { costUsd: next.costUsd, turnUsd: result.costUsd });
+    emit('chat_cost', { costUsd: next.costUsd, turnUsd });
     if (result.stopped) emit('chat_error', { error: 'Stopped — the rest of this reply was discarded.' });
     else if (result.error) emit('chat_error', { error: planningError(result.error, provider) });
     // The phone hears the planner's last words unless a card (question or

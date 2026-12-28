@@ -24,12 +24,12 @@ test('a server is asked whether it accepts Claude\'s format', async (t) => {
   assert.equal(await ask({ status: 200, body: '<html>' }), 'unsupported');
   assert.equal(await ask({ status: 302, location: `${url}/elsewhere` }), 'unsupported');
   assert.ok(seen.every((r) => r.url === '/v1/messages'), 'the key does not follow a redirect');
+  assert.equal(await ask({ status: 404, body: '{"type":"error","error":{"type":"not_found_error"}}' }), 'unsupported');
   assert.equal(await ask({ status: 401 }), 'no-key');
   assert.equal(await ask({ status: 502 }), 'unreachable');
   assert.equal(await ask({ status: 400, body: 'plain HTTP sent to HTTPS port' }), 'unsupported');
   assert.equal(await ask({ status: 400, body: '{"error":"bad"}', everywhere: true }), 'unsupported', 'it complains about any page');
   assert.equal(await ask({ status: 422, body: '{"detail":[]}' }), null, 'in its own words, and only about this page');
-  assert.equal(await ask({ status: 404, body: '{"type":"error","error":{"type":"not_found_error"}}' }), null);
   assert.equal(seen[0].auth, 'Bearer k');
   assert.equal(await ask({ status: 404 }, false), null, 'a yes is remembered for a while');
   assert.equal((await claudeFormatProblem('http://127.0.0.1:1', undefined))?.state, 'unreachable');

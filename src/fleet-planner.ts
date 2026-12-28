@@ -297,7 +297,10 @@ export interface FleetTurn {
 
 export interface FleetResult {
   sessionId?: string;
+  /** What the SDK makes of it: Claude's prices, so a fact on Claude only. */
   costUsd: number;
+  /** The turn's tokens, for pricing one that ran elsewhere. */
+  usage?: unknown;
   /** The reply's last words, for the phone. Empty when a handoff or a card spoke instead. */
   said: string;
   /** True when the turn ended by handing the conversation to a project planner. */
@@ -413,6 +416,7 @@ export async function runFleetTurn(turn: FleetTurn): Promise<FleetResult> {
 
   let sessionId = turn.sessionId;
   let costUsd = 0;
+  let usage: unknown;
   let said = '';
   let q: ReturnType<typeof query> | undefined;
 
@@ -456,18 +460,19 @@ export async function runFleetTurn(turn: FleetTurn): Promise<FleetResult> {
       }
       if (m.type === 'result') {
         if (typeof m.total_cost_usd === 'number') costUsd = m.total_cost_usd;
+        usage = m.usage;
         // Codex says why in the result, and nowhere else.
         if (m.is_error) failed = codex && typeof m.result === 'string' ? m.result : 'the turn ended with an error';
       }
       turn.emit('message', { agent: 'fleet', msg });
     }
-    if (turn.abort?.signal.aborted) return { sessionId, costUsd, said: '', stopped: true };
+    if (turn.abort?.signal.aborted) return { sessionId, costUsd, usage, said: '', stopped: true };
     // A card already said it: a proposal's text on the phone plus the same
     // words again from the desk reads as a stutter.
-    return { sessionId, costUsd, said: carded && !said ? '' : said, handedOff, error: failed };
+    return { sessionId, costUsd, usage, said: carded && !said ? '' : said, handedOff, error: failed };
   } catch (err) {
-    if (turn.abort?.signal.aborted) return { sessionId, costUsd, said: '', stopped: true };
-    return { sessionId, costUsd, said, handedOff, error: String(err) };
+    if (turn.abort?.signal.aborted) return { sessionId, costUsd, usage, said: '', stopped: true };
+    return { sessionId, costUsd, usage, said, handedOff, error: String(err) };
   } finally {
     await (q as AsyncGenerator<SDKMessage> | undefined)?.return?.(undefined as never).catch(() => {});
   }

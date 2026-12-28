@@ -161,7 +161,7 @@ function sumUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
 }
 
 /** One answer of a model as it streams in, and what of it is counted already. */
-interface StreamedAnswer { start: Record<string, unknown>; counted: TokenUsage; usd: number }
+interface StreamedAnswer { start: Record<string, unknown>; counted: TokenUsage; usd: number; closed?: true }
 
 /**
  * What Foreman keeps out of git inside a mission folder's .claude/.
@@ -1547,6 +1547,7 @@ export class MissionRun {
       if (this.ledgerTimer) clearInterval(this.ledgerTimer);
       if (this.capTimer) clearInterval(this.capTimer);
       this.cancelAllAsks();
+      this.meterUnfinished('director', this.prices.director);
       this.interimUsage = emptyUsage();
       // "Always allow" makes the SDK write .claude/settings.local.json into the
       // mission folder, which appears only once a grant happens — so this runs
@@ -1650,7 +1651,10 @@ export class MissionRun {
     if (!named || this.meta.title) return;
     this.meta.title = named.title;
     this.emit('run_titled', { title: named.title });
-    if (named.usage) this.addUsage(named.usage);
+    if (named.usage) {
+      this.meter('title', normalizeUsage(named.usage), this.prices.director, named.billed);
+      this.metered.delete('title');
+    }
     // addCost persists meta, so the title lands on disk with its own cost.
     if (named.costUsd > 0) this.addCost(named.costUsd);
     else this.saveMeta(this.meta);
@@ -1843,7 +1847,16 @@ export class MissionRun {
   private meterResult(agent: string, raw: unknown, price?: ModelPrice): void {
     this.meta.turns = this.turns;
     this.meter(agent, usageSince(this.metered.get(agent)?.usage ?? emptyUsage(), normalizeUsage(raw)), price);
-    for (const key of this.streaming.keys()) if (key.startsWith(`${agent}\0`)) this.streaming.delete(key);
+    this.meterUnfinished(agent, price);
+  }
+
+  /** An answer that broke off never says what it used in all; what it was asked with is used all the same. */
+  private meterUnfinished(agent: string, price?: ModelPrice, only?: string): void {
+    for (const [key, answer] of this.streaming) {
+      if (only !== undefined ? key !== only : !key.startsWith(`${agent}\0`)) continue;
+      this.streaming.delete(key);
+      if (!answer.closed) this.meter(agent, normalizeUsage(answer.start), price);
+    }
   }
 
   /**
@@ -1855,10 +1868,12 @@ export class MissionRun {
     const e = m.event as { type?: string; usage?: Record<string, unknown>; message?: { usage?: Record<string, unknown> } } | undefined;
     const key = `${agent}\0${m.parent_tool_use_id ?? ''}`;
     if (e?.type === 'message_start') {
+      this.meterUnfinished(agent, price, key);
       this.streaming.set(key, { start: e.message?.usage ?? {}, counted: emptyUsage(), usd: 0 });
     } else if (e?.type === 'message_delta' && e.usage) {
       const answer = this.streaming.get(key) ?? { start: {}, counted: emptyUsage(), usd: 0 };
       this.streaming.set(key, answer);
+      answer.closed = true;
       const given = Object.fromEntries(Object.entries(e.usage).filter(([, v]) => v !== null && v !== undefined));
       const final = { ...answer.start, ...given } as Record<string, unknown>;
       const used = usageSince(answer.counted, normalizeUsage(final));
@@ -2643,6 +2658,7 @@ export class MissionRun {
     } finally {
       watchdog.stop();
       w.q = undefined;
+      this.meterUnfinished(workerId, price);
       w.costUsd += this.metered.get(workerId)?.usd ?? 0;
       this.metered.delete(workerId);
     }

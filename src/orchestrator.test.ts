@@ -1034,6 +1034,20 @@ test('a direct agent is counted answer by answer, and its result adds only what 
   assert.ok(Math.abs(run.meta.costUsd - before - 5 * RATES.output) < 1e-12);
 });
 
+test('an answer that breaks off is counted by what it was asked with', () => {
+  const { run } = meteredRun({ costBasis: 'priced' });
+  run.meterStream('worker-1', { event: { type: 'message_start', message: { usage: { input_tokens: 500 } } } }, RATES);
+  answer(run, 'worker-1', { input_tokens: 1 }, { input_tokens: 600, output_tokens: 5 }, RATES);
+  assert.equal(run.meta.usage?.inputTokens, 1100, 'the retry does not wipe it');
+  run.meterResult('worker-1', { input_tokens: 600, output_tokens: 5 }, RATES);
+  assert.equal(run.meta.usage?.inputTokens, 1100, 'and one that ended is counted once');
+  // A subagent still answering is left alone when its agent starts another answer.
+  run.meterStream('worker-1', { parent_tool_use_id: 't', event: { type: 'message_start', message: { usage: { input_tokens: 50 } } } }, RATES);
+  answer(run, 'worker-1', {}, { input_tokens: 1 }, RATES);
+  run.meterStream('worker-1', { parent_tool_use_id: 't', event: { type: 'message_delta', usage: { input_tokens: 50 } } }, RATES);
+  assert.equal(run.meta.usage?.inputTokens, 1151);
+});
+
 test('what the server says an answer cost outranks its price list, and arms the cap', () => {
   const { run, events } = meteredRun({ costBasis: 'unpriced', budgetUsd: 5 });
   answer(run, 'director', {}, { input_tokens: 1000, output_tokens: 1, cost: 0.0031 }, RATES);

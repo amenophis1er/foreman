@@ -49,8 +49,8 @@ export async function claudeFormatProblem(
   try {
     const answer = await ask('messages');
     status = answer.status;
-    accepts = status >= 400 && (answer.body?.type === 'error'
-      || ((status === 400 || status === 422) && answer.body !== null && (await ask('foreman-no-such-page')).status !== status));
+    accepts = (status === 400 || status === 422) && answer.body !== null
+      && (answer.body.type === 'error' || (await ask('foreman-no-such-page')).status !== status);
   } catch {
     return { state: 'unreachable', detail: `cannot reach ${host}` };
   }

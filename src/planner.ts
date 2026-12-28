@@ -240,7 +240,10 @@ export interface PlanningResult {
   /** Session id to store, so the next message continues this conversation. */
   sessionId?: string;
   /** What this turn cost. */
+  /** What the SDK makes of it: Claude's prices, so a fact on Claude only. */
   costUsd: number;
+  /** The turn's tokens, for pricing one that ran elsewhere. */
+  usage?: unknown;
   /** Set when the planner proposed a mission during the turn. */
   proposal?: MissionProposal;
   /** Present when the turn failed; the conversation is still usable. */
@@ -399,6 +402,7 @@ export async function runPlanningTurn(turn: PlanningTurn): Promise<PlanningResul
 
   let sessionId = turn.sessionId;
   let costUsd = 0;
+  let usage: unknown;
   let q: ReturnType<typeof query> | undefined;
 
   try {
@@ -442,16 +446,17 @@ export async function runPlanningTurn(turn: PlanningTurn): Promise<PlanningResul
         // Cumulative across the turn, and a turn is one query() call, so the
         // reported total is this turn's cost outright — no delta to track.
         if (typeof m.total_cost_usd === 'number') costUsd = m.total_cost_usd;
+        usage = m.usage;
         // Codex says why in the result, and nowhere else.
         if (m.is_error) failed = codex && typeof m.result === 'string' ? m.result : 'the turn ended with an error';
       }
       turn.emit('message', { agent: 'foreman', msg });
     }
-    if (turn.abort?.signal.aborted) return { sessionId, costUsd, proposal, stopped: true };
-    return { sessionId, costUsd, proposal, error: failed };
+    if (turn.abort?.signal.aborted) return { sessionId, costUsd, usage, proposal, stopped: true };
+    return { sessionId, costUsd, usage, proposal, error: failed };
   } catch (err) {
-    if (turn.abort?.signal.aborted) return { sessionId, costUsd, proposal, stopped: true };
-    return { sessionId, costUsd, proposal, error: String(err) };
+    if (turn.abort?.signal.aborted) return { sessionId, costUsd, usage, proposal, stopped: true };
+    return { sessionId, costUsd, usage, proposal, error: String(err) };
   } finally {
     // A turn that ended with a question still open — crash, interrupt, SDK
     // error — must not leave a card the human can answer into nothing.

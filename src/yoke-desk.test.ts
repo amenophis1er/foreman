@@ -43,7 +43,7 @@ test('a planner on Codex reads, asks, waits for the answer and proposes', async 
     yield { type: 'tool_open', id: 't', seconds: 30 };
     await tools.propose_mission.run({ mission: 'Build it', done_when: ['a screenshot is saved'], budget_usd: 2 });
     yield { type: 'text', text: 'Proposed.' };
-    yield done;
+    yield { type: 'done', status: 'success', usage: { inputTokens: 7 } };
   });
   const events: Array<{ event: string; data: any }> = [];
   const result = await runPlanningTurn({
@@ -57,6 +57,7 @@ test('a planner on Codex reads, asks, waits for the answer and proposes', async 
   assert.match((said[0] as { text: string }).text, /B/);
   assert.equal((said[1] as { isError?: boolean }).isError, true, 'an input without its criteria is told to the model, not proposed');
   assert.equal(result.error, undefined);
+  assert.equal((result.usage as { input_tokens: number }).input_tokens, 7, 'for pricing the turn');
   assert.equal(result.sessionId, 's2');
   assert.equal(result.proposal?.mission, 'Build it');
   assert.equal(result.proposal?.browser, true);
