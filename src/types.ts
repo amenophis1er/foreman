@@ -617,6 +617,10 @@ export interface RunMeta {
   directorSessionId?: string;
   /** What that session had used at its last result: see session-count.ts. */
   directorTotal?: SessionTotal;
+  /** The program that session belongs to, when it is not Claude Code: only that one can continue it. */
+  directorEngine?: 'codex';
+  /** What the human told the director while the mission ran, in order. A resume repeats them: they change the mission. */
+  notes?: string[];
   workers: WorkerMeta[];
 }
 

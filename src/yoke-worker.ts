@@ -2,8 +2,8 @@
  * A worker that is Codex itself, run through yoke, in place of Claude Code
  * talking to OpenAI through Foreman's gateway. A trial (Slate FRM-1), on only
  * with FOREMAN_YOKE=1, for the workers, reviewers and retries whose connection
- * is Codex. The planners and the mission titles run the same way: see
- * `codexDesk`.
+ * is Codex. The director runs the same way, but takes messages while it works:
+ * see `codexDirector`. So do the planners and the mission titles: `codexDesk`.
  *
  * What comes out has the shape of the Agent SDK's messages: runWorker, the
  * activity window, the loop watcher, the event log and the dashboard all read
@@ -19,6 +19,7 @@ import { z } from 'zod';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import { signInCodex } from './codex-key.js';
 import type { CodexCall, CodexDecision } from './codex-gate.js';
+import type { MessageStream } from './message-stream.js';
 
 /** Whether this Foreman runs its Codex workers through yoke. */
 export const yokeEnabled = (env: NodeJS.ProcessEnv = process.env): boolean => env.FOREMAN_YOKE === '1';
@@ -35,9 +36,13 @@ export type YokeEvent =
   | { type: 'tool_open'; id: string; seconds: number }
   /** What the run has used so far: totals, after each answer of the model. */
   | { type: 'usage'; usage: YokeUsage }
+  /** The model has this message of `send`, and has said or done something since. */
+  | { type: 'message_seen'; id: string }
   | {
     type: 'done'; status: 'success' | 'waiting_approval' | 'stopped' | 'limit' | 'error';
     error?: string; limitedBy?: 'maxToolCalls' | 'agent'; failure?: { kind: string }; usage?: YokeUsage;
+    /** Messages of `send` that were taken and not answered; `inSession`: the agent has it written down all the same. */
+    unseen?: { id: string; inSession: boolean }[];
   };
 type YokeToolResult = string | { text: string; isError?: boolean };
 export interface YokeTool {
@@ -57,14 +62,16 @@ export interface YokeRunOptions {
   mcpServers?: Record<string, BrowserServer>;
 }
 export interface BrowserServer { command: string; args: string[] }
-export interface YokeRunner { run(options: YokeRunOptions): AsyncIterable<YokeEvent> }
+/** `send` says something to the agent while it works: the message's id, or undefined when the run takes none any more. */
+export interface YokeRun extends AsyncIterable<YokeEvent> { send?(text: string): string | undefined }
+export interface YokeRunner { run(options: YokeRunOptions): YokeRun }
 export type YokeRunnerFactory = (
   id: 'codex', options: { app: { name: string; title: string }; env: Record<string, string | undefined> },
 ) => YokeRunner;
 
 export interface Yoke {
   runner: YokeRunnerFactory;
-  detect(options: { env: Record<string, string | undefined> }): Promise<{ id: string; path: string; version: string; testedVersion: string; versionIs: string; can: { gate: string; readOnly?: boolean; mcpServers?: boolean } }[]>;
+  detect(options: { env: Record<string, string | undefined> }): Promise<{ id: string; path: string; version: string; testedVersion: string; versionIs: string; can: { gate: string; readOnly?: boolean; mcpServers?: boolean; send?: boolean } }[]>;
 }
 
 async function loadYoke(): Promise<Yoke> {
@@ -87,7 +94,7 @@ export async function yokeProblem(codexHome: string, key?: string, load = loadYo
     const codex = (await (await load()).detect({ env: { CODEX_HOME: codexHome } })).find((a) => a.id === 'codex');
     if (!codex) return 'Codex is not installed';
     // Not `versionIs`: an early build of the tested version is older, and good enough.
-    if (!codex.can.readOnly || !codex.can.mcpServers) return 'this yoke is too old: it needs read-only runs and MCP servers';
+    if (!codex.can.readOnly || !codex.can.mcpServers || !codex.can.send) return 'this yoke is too old: it needs read-only runs, MCP servers and messages during a run';
     if (codex.can.gate !== 'every-call') return `Codex ${codex.version} does not ask about every call; yoke needs ${codex.testedVersion}`;
     return key ? await signInCodex(codex.path, codexHome, key) : null;
   } catch (err) {
@@ -117,6 +124,8 @@ export interface CodexWorkerOptions {
   browser?: BrowserServer;
   /** Not a worker of a mission but a planner or a title: what it is told instead, and the server its tools are shown under. */
   desk?: { server: string; note: string; instructions: boolean };
+  /** The mission's director, for `codexDirector`: what it is told instead of a worker, and the run once it is there. */
+  director?: { onRun(run: YokeRun): void };
   /** For tests. */
   load?: () => Promise<Pick<Yoke, 'runner'>>;
 }
@@ -130,6 +139,23 @@ them) and writing outside the working directory, /tmp included. $TMPDIR is a
 folder inside it that you can use.
 The tool this charter calls mcp__foreman__report_progress is listed for you as
 report_progress.
+`;
+
+/** The same for the director. */
+const DIRECTOR_NOTE = `
+YOUR SANDBOX. Your commands can write inside the working directory and use the
+network. Two things fail, and asking to run outside the sandbox is refused:
+writing in .git (do not commit, whatever is said above; leave the changes
+uncommitted, Foreman commits them) and writing outside the working directory,
+/tmp included. $TMPDIR is a folder inside it that you can use. Nobody can open
+the sandbox while you run: if the mission needs something done outside it, ask
+the human to do that themselves.
+YOUR TOOLS. The tools this charter calls mcp__foreman__<name> are listed for you
+as <name>: spawn_worker, wait_for_worker and so on. Workers are started with
+spawn_worker only.
+MESSAGES can reach you while you work, from the human overseer or from Foreman
+itself, each marked as such. Act on one as soon as you have it, then go on with
+the mission: a message is not a new task, and answering it does not end your turn.
 `;
 
 /** The same for one that only reads. */
@@ -194,15 +220,19 @@ export const CALL_OPEN = 'call_open';
 /** Not one of the SDK's either: the `usage` of the run so far. The result has the last of them. */
 export const USED = 'used';
 
+/** Nor this: the message of `send` with this `id` has been read. */
+const SEEN = 'seen';
+
 /** A running worker: its messages, and the way to stop it — the two things runWorker uses of the SDK's Query. */
 export interface WorkerQuery extends AsyncIterable<Record<string, unknown>> { interrupt(): Promise<void> }
 
 export function codexWorker(o: CodexWorkerOptions): WorkerQuery {
   const stop = new AbortController();
   const own = new Set(o.tools.map((t) => t.name));
-  const note = o.desk?.note ?? (o.readOnly ? READ_ONLY_NOTE : CODEX_NOTE);
+  const note = o.desk?.note ?? (o.director ? DIRECTOR_NOTE : o.readOnly ? READ_ONLY_NOTE : CODEX_NOTE);
   // Advice for the director, who reads a worker's report.
-  const advice = (text: string) => o.desk ? '' : `\n${text}`;
+  const alone = Boolean(o.desk || o.director);
+  const advice = (text: string) => alone ? '' : `\n${text}`;
 
   async function* messages(): AsyncGenerator<Record<string, unknown>> {
     const { runner } = await (o.load ?? loadYoke)();
@@ -226,6 +256,8 @@ export function codexWorker(o: CodexWorkerOptions): WorkerQuery {
       tools: o.tools, gate: o.gate, signal: stop.signal, maxToolCalls: o.maxToolCalls,
       ...(o.readOnly ? { readOnly: true } : { sandbox: { network: true, write, temp: false }, ...(o.browser && { mcpServers: { playwright: { command: o.browser.command, args: o.browser.args } } }) }),
     });
+
+    o.director?.onRun(events);
 
     let session: string | undefined;
     let said = '';
@@ -259,6 +291,9 @@ export function codexWorker(o: CodexWorkerOptions): WorkerQuery {
         case 'usage':
           yield { type: USED, session_id: session, usage: sdkUsage(e.usage) };
           break;
+        case 'message_seen':
+          yield { type: SEEN, session_id: session, id: e.id };
+          break;
         case 'log':
           yield { type: 'system', subtype: 'agent_log', session_id: session, text: e.text };
           break;
@@ -275,8 +310,10 @@ export function codexWorker(o: CodexWorkerOptions): WorkerQuery {
             type: 'result', session_id: session, is_error: !ok,
             subtype: ok ? 'success' : capped ? 'error_max_turns' : 'error_during_execution',
             // A director is handed the result alone; a chat has shown what was said.
-            result: ok ? said : [why ?? `${o.desk ? 'Codex' : 'The worker'} ended early (${e.status}).`, o.desk ? '' : said].filter(Boolean).join('\n\n'),
+            result: ok ? said : [why ?? `${alone ? 'Codex' : 'The worker'} ended early (${e.status}).`, alone ? '' : said].filter(Boolean).join('\n\n'),
             usage: sdkUsage(e.usage),
+            ...(e.unseen && { unseen: e.unseen }),
+            ...(e.status === 'limit' && !capped && { account_limit: true }),
           };
           break;
         }
@@ -285,6 +322,74 @@ export function codexWorker(o: CodexWorkerOptions): WorkerQuery {
   }
 
   return { [Symbol.asyncIterator]: messages, interrupt: async () => { stop.abort(); } };
+}
+
+/** Before a message that is given again: it is in the conversation, or it never got there. */
+const AGAIN = '[Given again: you had not answered this when your last turn ended.]\n';
+
+/**
+ * The director as Codex. One conversation over as many runs as it takes: a run
+ * starts on what is in `input`, what is pushed there while it works is sent
+ * into it, and each ends in a `result`, as each turn of Claude Code's does.
+ *
+ * A message is not lost: one the run did not take waits for the next, and one
+ * it took without the model answering is given again, once. After that the
+ * human's own are still on the run's record, for a resume.
+ */
+export function codexDirector(o: Omit<CodexWorkerOptions, 'prompt' | 'director' | 'desk'>, input: MessageStream): WorkerQuery {
+  let running: WorkerQuery | undefined;
+  let stopped = false;
+
+  async function* messages(): AsyncGenerator<Record<string, unknown>> {
+    let session = o.session;
+    // yoke counts each run from zero; whoever reads this counts the director.
+    let before: Record<string, number> = {};
+    const sofar = (usage: unknown) => Object.fromEntries(
+      Object.entries(usage as Record<string, number>).map(([k, n]) => [k, n + (before[k] ?? 0)]));
+    const repeated = new Set<string>();
+    for (;;) {
+      const prompt = await input.take();
+      if (prompt === undefined || stopped) return;
+      const sent = new Map<string, string>();
+      let run: YokeRun | undefined;
+      const pass = () => input.offer((text) => {
+        const id = run?.send?.(text);
+        if (id !== undefined) sent.set(id, text);
+        return id !== undefined;
+      });
+      const deaf = input.onPush(pass);
+      running = codexWorker({ ...o, prompt, session, director: { onRun: (r) => { run = r; pass(); } } });
+      try {
+        for await (const m of running) {
+          if (typeof m.session_id === 'string') session = m.session_id;
+          if (m.type === SEEN) {
+            input.settle(sent.get(m.id as string) ?? '');
+            continue;
+          }
+          if (m.type === USED) { yield { ...m, usage: sofar(m.usage) }; continue; }
+          if (m.type !== 'result') { yield m; continue; }
+          run = undefined;
+          const { unseen, ...result } = m as { unseen?: { id: string }[]; usage?: unknown };
+          const usage = sofar(result.usage);
+          before = usage;
+          // Before the result is given: whoever reads it looks at what is pending.
+          const left = (unseen ?? []).map(({ id }) => sent.get(id)).filter((t) => t !== undefined) as string[];
+          const back = left.filter((t) => !repeated.has(t));
+          for (const t of left) input.settle(t);
+          for (const t of back) repeated.add(AGAIN + t);
+          input.putBack(back.map((t) => AGAIN + t));
+          yield { ...result, usage };
+        }
+      } finally {
+        deaf();
+      }
+    }
+  }
+
+  return {
+    [Symbol.asyncIterator]: messages,
+    interrupt: async () => { stopped = true; await running?.interrupt(); },
+  };
 }
 
 /** Foreman's own tools, as written for Claude Code, given to Codex as plain functions. */

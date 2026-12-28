@@ -1002,7 +1002,7 @@ function codexRoutes(emit: (event: string, data: unknown) => void) {
         emit('run_note', {
           text: problem
             ? `Codex agents run through the gateway, not through yoke: ${problem}.`
-            : 'On Codex, agents run as Codex itself, through yoke, except the director for now.',
+            : 'On Codex, agents run as Codex itself, through yoke.',
         });
         return problem;
       }));

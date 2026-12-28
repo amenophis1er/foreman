@@ -31,70 +31,14 @@ import {
   type Query,
   type PermissionResult,
   type SDKMessage,
-  type SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 
-/**
- * A pushable async iterable of user messages — the director's streaming
- * prompt. Steering pushes additional messages; `close()` ends the
- * conversation once the mission's final turn has completed.
- */
-class MessageStream implements AsyncIterable<SDKUserMessage> {
-  private queue: SDKUserMessage[] = [];
-  private waiter: ((r: IteratorResult<SDKUserMessage>) => void) | null = null;
-  private closed = false;
-
-  push(text: string): boolean {
-    if (this.closed) return false;
-    const msg: SDKUserMessage = {
-      type: 'user',
-      message: { role: 'user', content: [{ type: 'text', text }] },
-      parent_tool_use_id: null,
-      session_id: '',
-    };
-    if (this.waiter) {
-      const w = this.waiter;
-      this.waiter = null;
-      w({ value: msg, done: false });
-    } else {
-      this.queue.push(msg);
-    }
-    return true;
-  }
-
-  close(): void {
-    this.closed = true;
-    if (this.waiter) {
-      const w = this.waiter;
-      this.waiter = null;
-      w({ value: undefined, done: true });
-    }
-  }
-
-  get isClosed(): boolean {
-    return this.closed;
-  }
-
-  /** Messages pushed but not yet consumed by the SDK's input pump. */
-  get pending(): number {
-    return this.queue.length;
-  }
-
-  [Symbol.asyncIterator](): AsyncIterator<SDKUserMessage> {
-    return {
-      next: (): Promise<IteratorResult<SDKUserMessage>> => {
-        if (this.queue.length) return Promise.resolve({ value: this.queue.shift()!, done: false });
-        if (this.closed) return Promise.resolve({ value: undefined, done: true });
-        return new Promise((resolve) => { this.waiter = resolve; });
-      },
-    };
-  }
-}
 import { BROWSER_OUTPUT, WORK_DIR, makePolicy, policyQueryOptions, type PendingPermission } from './policy.js';
 import { PLAYWRIGHT_MCP_CLI } from './browser.js';
 import { AMBIENT_CREDENTIAL_VARS, SERVER_ONLY_VARS, codexModel, queryEnv, type AgentEnv, type CodexRoute } from './provider.js';
 import { codexGate } from './codex-gate.js';
-import { CALL_OPEN, USED, codexWorker, yokeTools, type BrowserServer, type WorkerQuery } from './yoke-worker.js';
+import { MessageStream } from './message-stream.js';
+import { CALL_OPEN, USED, codexDirector, codexWorker, yokeTools, type BrowserServer, type WorkerQuery } from './yoke-worker.js';
 import { generateRunTitle } from './title.js';
 import { combineBasis, costBasisOf, isPriced, type CostBasis } from './types.js';
 import { SessionCount } from './session-count.js';
@@ -775,6 +719,9 @@ export type MetaSink = (meta: RunMeta) => void;
  */
 const WORKER_MAX_TURNS = 100;
 
+/** Tool calls a Codex director gets in one run of it. Codex counts no turns; Claude's 150 can each hold several calls. */
+const DIRECTOR_MAX_CALLS = 500;
+
 export const DIRECTOR_CHARTER = `
 You are the FOREMAN DIRECTOR. You run a mission autonomously inside one folder by
 directing worker agents. Non-negotiable rules, in priority order:
@@ -943,6 +890,9 @@ interface WorkerOutcome {
   fallbackId?: string;
 }
 
+/** Why a wait of the director's ended before what it waited for. */
+const TOLD = 'The wait ended early because a message for you has arrived: read it and act on it first.';
+
 /** What a worker stopped by the cap is told when its session is picked back up. */
 const WORKER_CONTINUE_PROMPT =
   'You were stopped by the turn cap, not by a failure. Your session and your files are as you left them; ' +
@@ -975,7 +925,7 @@ const RUNTIME_ONLY: ReadonlyArray<keyof WorkerRuntime> = ['q', 'promise', 'done'
 
 export class MissionRun {
   readonly meta: RunMeta;
-  private directorQ?: Query;
+  private directorQ?: WorkerQuery | Query;
   private readonly workers = new Map<string, WorkerRuntime>();
   private workerSeq = 0;
   private readonly runAllowed = new Set<string>();
@@ -1005,6 +955,8 @@ export class MissionRun {
   private readonly askTimers = new Map<string, { cancel(): void }>();
   /** The director's streaming prompt; steering pushes into it. */
   private directorInput?: MessageStream;
+  /** Whether this start's director is Codex itself. */
+  private directorOnCodex = false;
   /** The project's notes as a worker-prompt section, read once per start; empty when there are none. */
   private memoryForWorkers = '';
   /** Director cost is cumulative per query; track the last figure for deltas. */
@@ -1259,6 +1211,8 @@ export class MissionRun {
   steer(text: string): boolean {
     if (!this.directorInput || this.directorInput.isClosed) return false;
     this.emit('steer', { to: 'director', text, timing: 'next' });
+    this.meta.notes = [...(this.meta.notes ?? []), text];
+    this.saveMeta(this.meta);
     return this.directorInput.push(
       '[OPERATOR STEER — mid-mission note from the human overseer]\n' +
       `${text}\n\n` +
@@ -1338,6 +1292,20 @@ export class MissionRun {
     await this.directorQ?.interrupt().catch(() => {});
   }
 
+  /**
+   * Waits for `work`, or until something is said to the director: it gets a
+   * message only once its open calls have ended, so a wait that went on would
+   * hold back the human's note for as long as the worker takes.
+   */
+  private async unlessTold<T>(work: Promise<T>): Promise<T | 'told'> {
+    const input = this.directorInput;
+    if (!input) return work;
+    if (input.hasUnread) return 'told';
+    let deaf = () => {};
+    const told = new Promise<'told'>((resolve) => { deaf = input.onPush(() => resolve('told')); });
+    return Promise.race([work, told]).finally(() => deaf());
+  }
+
   // -- lifecycle ------------------------------------------------------------
 
   /**
@@ -1351,8 +1319,18 @@ export class MissionRun {
    * and the working directory carry the state across.
    */
   async start(resume?: { sessionId?: string }): Promise<void> {
-    const resumeSessionId = resume?.sessionId;
+    let resumeSessionId = resume?.sessionId;
     const isResume = resume !== undefined;
+    const codex = this.directorCodex();
+    this.directorOnCodex = codex !== undefined;
+    const engine = codex ? 'codex' : undefined;
+    // Neither program can continue the other's conversation. The mission doc
+    // carries the state across, as when the director's model changes.
+    const foreign = resumeSessionId !== undefined && this.meta.directorEngine !== engine;
+    if (foreign) {
+      resumeSessionId = undefined;
+      delete this.meta.directorTotal;
+    }
     // Only a run with a gatewayed role has anything to poll for. Three
     // seconds is chosen against what it is for — a person watching a turn
     // that has been silent for minutes — not against how fast tokens move.
@@ -1379,13 +1357,21 @@ export class MissionRun {
       usage: this.meta.usage,
     });
 
+    if (foreign) {
+      this.emit('run_note', {
+        text: `The director now runs on ${codex ? 'Codex itself' : 'Claude Code'} and cannot continue its earlier conversation: ` +
+          'it starts a new one from .foreman/MISSION.md.',
+      });
+    }
+
     // Name the mission in parallel with running it: the title is display-only,
     // so nothing waits on it, and a resumed run that predates titling picks
     // one up here.
     if (!this.meta.title) void this.titleMission();
 
     const prompt = isResume
-      ? `MISSION (unchanged): ${this.meta.mission}\n\n` +
+      ? `MISSION${this.meta.notes?.length ? '' : ' (unchanged)'}: ${this.meta.mission}\n\n` +
+        this.notesLine() +
         'This mission was interrupted (process restart, crash, usage limit, or an ' +
         'operator stop) and is now being resumed. DO NOT START OVER. ' +
         (resumeSessionId
@@ -1442,7 +1428,7 @@ export class MissionRun {
       this.directorInput = input;
       input.push(prompt);
 
-      const q = query({
+      const q: WorkerQuery | Query = codex ? this.codexDirectorQuery(codex, input, resumeSessionId) : query({
         prompt: input,
         options: {
           cwd: this.meta.folder,
@@ -1492,23 +1478,29 @@ export class MissionRun {
 
       let lastTurnFailed = false;
       const count = this.directorCount = new SessionCount(resumeSessionId, this.meta.directorTotal);
-      if (this.agentEnv.director.direct) this.keepTotal.set('director', () => {
+      const metered = codex !== undefined || this.agentEnv.director.direct === true;
+      if (metered && !codex) this.keepTotal.set('director', () => {
         this.meta.directorTotal = count.record(this.meta.directorSessionId, this.countedOf('director')) ?? this.meta.directorTotal;
       });
       for await (const msg of this.directorQ as AsyncIterable<SDKMessage>) {
         const m = msg as Record<string, unknown>;
+        if (m.type === CALL_OPEN) continue;
+        if (m.type === USED) { this.meterResult('director', m.usage, this.prices.director); continue; }
         if (m.type === 'stream_event') { this.meterStream('director', m, this.prices.director); continue; }
-        if (this.agentEnv.director.direct) this.meterHelper('director', m, this.prices.director);
-        if (typeof m.session_id === 'string') this.meta.directorSessionId = m.session_id;
+        if (metered) this.meterHelper('director', m, this.prices.director);
+        if (typeof m.session_id === 'string') {
+          this.meta.directorSessionId = m.session_id;
+          this.meta.directorEngine = engine;
+        }
         for (const t of toolUsesOf(m)) observeToolUse(repeats, t.name, t.input);
         if (m.type === 'result') {
           // Cumulative per query() call — record only the delta per turn.
-          const own = count.own(m);
-          this.meta.directorTotal = count.record(this.meta.directorSessionId);
-          const total = typeof m.total_cost_usd === 'number' ? own.usd : undefined;
-          if (this.agentEnv.director.direct) {
+          const own = codex ? undefined : count.own(m);
+          if (own) this.meta.directorTotal = count.record(this.meta.directorSessionId);
+          const total = typeof m.total_cost_usd === 'number' ? own?.usd : undefined;
+          if (metered) {
             this.turns++;
-            this.meterResult('director', own.usage, this.prices.director);
+            this.meterResult('director', own ? own.usage : m.usage, this.prices.director);
           } else if (typeof total === 'number') {
             // Usage first: addCost emits the `cost` event carrying it, so
             // folding it in afterwards ships a snapshot one turn stale — the
@@ -1522,7 +1514,8 @@ export class MissionRun {
             this.addUsage(m.usage);
           }
           lastTurnFailed = Boolean(m.is_error);
-          this.noteUsageLimit(String(m.result ?? ''));
+          if (m.account_limit) this.pauseForLimit(String(m.result ?? ''), true);
+          else this.noteUsageLimit(String(m.result ?? ''));
 
           // Enforce the cap against the director's own spend, at the only
           // point its cost is known. One wind-down turn, then stop — checked
@@ -1551,7 +1544,8 @@ export class MissionRun {
         this.emit('message', { agent: 'director', msg });
       }
       input.close();
-      await (q as AsyncGenerator<SDKMessage>).return?.(undefined as never).catch(() => {});
+      // Codex's was ended with the loop above.
+      if (!codex) await (q as Query).return(undefined).catch(() => {});
       // A run cut short by the cap is resumable, not complete — labelling it
       // 'done' would claim a mission finished that the budget ended.
       this.meta.status = this.wasInterrupted || this.usageLimited || this.budgetStopped ? 'interrupted'
@@ -1567,7 +1561,7 @@ export class MissionRun {
       if (this.capTimer) clearInterval(this.capTimer);
       this.cancelAllAsks();
       const open = this.meterUnfinished('director', this.prices.director);
-      this.meta.directorTotal = this.directorCount?.record(this.meta.directorSessionId, this.agentEnv.director.direct ? this.countedOf('director') : undefined, open)
+      if (!codex) this.meta.directorTotal = this.directorCount?.record(this.meta.directorSessionId, this.agentEnv.director.direct ? this.countedOf('director') : undefined, open)
         ?? this.meta.directorTotal;
       this.keepTotal.delete('director');
       this.metered.delete('director');
@@ -1793,14 +1787,22 @@ export class MissionRun {
    * is marked interrupted (resumable) and the human is told plainly.
    */
   private noteUsageLimit(text: string): void {
-    if (this.usageLimited || !USAGE_LIMIT_RE.test(text)) return;
+    if (USAGE_LIMIT_RE.test(text)) this.pauseForLimit(text, false);
+  }
+
+  /** The account behind an agent has no more to give: the run stops here and can be resumed. */
+  private pauseForLimit(said: string, codex: boolean): void {
+    if (this.usageLimited) return;
     this.usageLimited = true;
     this.directorInput?.close(); // further turns would only burn retries
     this.emit('usage_limit', {
-      text: 'Paused: your Claude usage credits are exhausted, so no agent can ' +
-        'make progress right now. This is not a mission failure — the work so ' +
-        'far is saved. Resume once credits refresh (or switch to a cheaper ' +
-        'model in Settings, which resume will pick up).',
+      text: codex
+        ? `Paused: the director's Codex account has reached its limit (${said}). This is not a mission failure — ` +
+          'the work so far is saved. Resume once the limit has reset, or resume on another connection.'
+        : 'Paused: your Claude usage credits are exhausted, so no agent can ' +
+          'make progress right now. This is not a mission failure — the work so ' +
+          'far is saved. Resume once credits refresh (or switch to a cheaper ' +
+          'model in Settings, which resume will pick up).',
     });
   }
 
@@ -2162,8 +2164,10 @@ export class MissionRun {
     const g = this.meta.git;
     if (!g) return '';
     return `This mission runs on git branch ${g.branch}, created for it from ${g.base}. Stay on it: do not switch branches, ` +
-      'do not merge, do not push, do not rebase or reset. You may commit as you go; Foreman commits whatever ' +
-      'is left uncommitted when the mission ends. ' +
+      'do not merge, do not push, do not rebase or reset. ' +
+      (this.directorOnCodex ? 'You cannot commit: leave the changes uncommitted, Foreman commits them '
+        : 'You may commit as you go; Foreman commits whatever is left uncommitted ') +
+      'when the mission ends. ' +
       (this.agentEnv.worker.codex ? 'Your workers cannot commit: never ask one to. ' : '');
   }
 
@@ -2260,6 +2264,15 @@ export class MissionRun {
     }
   }
 
+  /** The mission's text is as it was first given: without this a resumed director undoes what the human changed since. */
+  private notesLine(): string {
+    const notes = this.meta.notes;
+    if (!notes?.length) return '';
+    return 'WHAT THE HUMAN OVERSEER ADDED WHILE IT RAN, oldest first. Where one differs from the mission above, or from a ' +
+      'note before it, the later one holds. You may have acted on some already, and may not have received the last:\n' +
+      `${notes.map((n) => `- ${n.replace(/\n/g, '\n  ')}`).join('\n')}\n\n`;
+  }
+
   private budgetNote(): string {
     if (!isPriced(this.meta)) {
       return 'Budget note: this run has no dollar cap — any earlier message ' +
@@ -2296,6 +2309,13 @@ export class MissionRun {
    */
   private enforceCapsFromOutside(): void {
     if (this.hardStopped || this.wasInterrupted) return;
+    // One run of Codex can be the whole mission, so its last turn is announced
+    // in the middle of it. Not for money: that has its notice at the cap, and
+    // room to ask for more until 125%.
+    if (this.directorOnCodex && !(isPriced(this.meta) && this.capReached()?.startsWith('BUDGET'))) {
+      const windDown = this.budgetWindDown();
+      if (windDown) this.directorInput?.push(windDown);
+    }
     const elapsed = (Date.now() - this.startedAt) / 1000;
     const maxSeconds = this.meta.maxSeconds ?? DEFAULT_MAX_SECONDS;
     if (elapsed < maxSeconds + CAP_WATCHDOG_GRACE_MS / 1000) return;
@@ -2579,15 +2599,7 @@ export class MissionRun {
     }
     if (!resumeSessionId) w.engine = codex ? 'codex' : undefined;
     const readOnly = codex !== undefined && readsOnly(overrides?.toolPolicy);
-    // Fixed for this start: the sandbox is opened once, so a folder granted
-    // while the worker runs is not inside for it until its next one.
-    const granted = [...this.allowedRoots];
-    // Codex names directories with links resolved, a brief may not: each folder
-    // counts under both names. Read without waiting: until `w.q` is set below, a
-    // stop would not find this worker.
-    const real = (p: string) => { try { return realpathSync(p); } catch { return p; } };
-    const folder = codex ? real(this.meta.folder) : this.meta.folder;
-    const roots = new Set(codex ? [...granted, ...granted.map(real), this.meta.folder] : []);
+    const { folder, granted, roots } = this.codexFolders();
     const env = overrides?.env ?? this.agentEnv.worker;
     // Codex, and an agent on a server of its own, are metered as they work.
     const metered = codex !== undefined || env.direct === true;
@@ -2793,6 +2805,49 @@ export class MissionRun {
     if (overrides?.toolPolicy?.Bash === 'deny' && !readsOnly(overrides.toolPolicy)) return undefined;
     if (readsOnly(overrides?.toolPolicy) && (this.meta.toolPolicy?.Bash ?? 'allow') !== 'allow') return undefined;
     return (overrides?.env ?? this.agentEnv.worker).codex;
+  }
+
+  /**
+   * The same for the director. In a project that denies Bash it stays with
+   * Claude Code, for the reason a worker does.
+   */
+  private directorCodex(): CodexRoute | undefined {
+    return this.meta.toolPolicy?.Bash === 'deny' ? undefined : this.agentEnv.director.codex;
+  }
+
+  private codexDirectorQuery(codex: CodexRoute, input: MessageStream, session?: string): WorkerQuery {
+    input.follow();
+    const { folder, granted, roots } = this.codexFolders();
+    return codexDirector({
+      codexHome: codex.home, load: codex.load, folder, session,
+      model: codexModel(this.meta.directorModel, codex),
+      browser: this.browserServers().playwright,
+      charter: DIRECTOR_CHARTER,
+      withhold: [...SERVER_ONLY_VARS, ...AMBIENT_CREDENTIAL_VARS],
+      tools: yokeTools(this.directorTools()),
+      gate: codexGate({
+        folder, allowedRoots: roots, director: true,
+        policy: (shellCwd) => this.policyFor('director', undefined, { folder, roots, shellCwd }),
+        onDeny: (toolName, reason) => this.emit('auto_denied', { agent: 'director', toolName, reason }),
+      }),
+      maxToolCalls: DIRECTOR_MAX_CALLS,
+      allowedRoots: granted,
+    }, input);
+  }
+
+  /**
+   * What a Codex agent's sandbox and rules are opened for. Fixed for its
+   * start: the sandbox is opened once, so a folder granted while it runs is
+   * not inside for it until its next one.
+   *
+   * Codex names directories with links resolved, a brief may not: each folder
+   * counts under both names. Read without waiting: a worker has no `q` until
+   * this is done, and a stop would not find it.
+   */
+  private codexFolders(): { folder: string; granted: string[]; roots: Set<string> } {
+    const real = (p: string) => { try { return realpathSync(p); } catch { return p; } };
+    const granted = [...this.allowedRoots];
+    return { folder: real(this.meta.folder), granted, roots: new Set([...granted, ...granted.map(real), this.meta.folder]) };
   }
 
   /**
@@ -3207,7 +3262,9 @@ export class MissionRun {
     // workers use — the restriction would quietly expire at the first
     // follow-up question.
     const run = this.launchWorker(worker_id, message, w.sessionId, w.overrides ?? this.rebuiltOverrides(w));
-    await run.promise;
+    if (await this.unlessTold<unknown>(run.promise ?? Promise.resolve()) === 'told') {
+      return `${worker_id} has your message and is working on it. ${TOLD} Then use wait_for_worker for its report.${this.costFooter()}`;
+    }
     return `${this.reportLine(run)}${this.costFooter()}`;
   }
 
@@ -3250,11 +3307,15 @@ export class MissionRun {
     // process, alive for up to ten minutes after the last mission ended.
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), secs * 1000); });
-    const first = await Promise.race<WorkerRuntime | null>([
+    const first = await this.unlessTold(Promise.race<WorkerRuntime | null>([
       ...targets.map((w) => (w.done ?? Promise.resolve()).then(() => w)),
       timeout,
-    ]).finally(() => clearTimeout(timer));
+    ])).finally(() => clearTimeout(timer));
 
+    if (first === 'told') {
+      return `${targets.map((w) => workerStatusBlock(w, Date.now())).join('\n\n')}\n\n` +
+        `Still running. ${TOLD} Then call wait_for_worker again.${this.costFooter()}`;
+    }
     if (!first) {
       const now = Date.now();
       return `${targets.map((w) => workerStatusBlock(w, now)).join('\n\n')}\n\n` +
@@ -3265,6 +3326,10 @@ export class MissionRun {
   }
 
   private makeTools() {
+    return createSdkMcpServer({ name: 'foreman', tools: this.directorTools() });
+  }
+
+  private directorTools() {
     const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
 
     const spawnWorker = tool(
@@ -3399,9 +3464,6 @@ export class MissionRun {
           `Memory written (${r.bytes} bytes).${r.redacted ? ` ${r.redacted} value(s) that looked like secrets were replaced with [redacted]; do not put credentials in memory.` : ''}${r.trimmed ? ' It was longer than the cap and has been cut at the end — prune it to a page.' : ''}` }] };
       },
     );
-    return createSdkMcpServer({
-      name: 'foreman',
-      tools: [spawnWorker, requestReview, checkWorkers, waitForWorker, messageWorker, askHuman, exposeService, remember],
-    });
+    return [spawnWorker, requestReview, checkWorkers, waitForWorker, messageWorker, askHuman, exposeService, remember];
   }
 }

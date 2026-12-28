@@ -113,10 +113,10 @@ test('interrupt aborts the run', async () => {
 
 test('a machine that cannot run it says why before a worker is started', async () => {
   assert.match(await yokeProblem('/codex', undefined, async () => { throw new Error('no yoke'); }) ?? '', /no yoke/);
-  const having = (...found: { id: string; path: string; version: string; testedVersion: string; versionIs: string; can: { gate: string; readOnly?: boolean; mcpServers?: boolean } }[]) =>
+  const having = (...found: { id: string; path: string; version: string; testedVersion: string; versionIs: string; can: { gate: string; readOnly?: boolean; mcpServers?: boolean; send?: boolean } }[]) =>
     yokeProblem('/codex', undefined, async () => ({ runner: () => { throw new Error('not run'); }, detect: async () => found }));
   assert.match(await having() ?? '', /not installed/);
-  const old = { id: 'codex', path: '/none', version: '0.1', testedVersion: '0.2', versionIs: 'older', can: { gate: 'partial', readOnly: true, mcpServers: true } };
+  const old = { id: 'codex', path: '/none', version: '0.1', testedVersion: '0.2', versionIs: 'older', can: { gate: 'partial', readOnly: true, mcpServers: true, send: true } };
   assert.match(await having(old) ?? '', /every call/);
   assert.equal(await having({ ...old, version: '0.2-alpha.1', can: { ...old.can, gate: 'every-call' } }), null);
   assert.match(await having({ ...old, can: { gate: 'every-call' } }) ?? '', /too old/);

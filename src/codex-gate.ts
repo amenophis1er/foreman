@@ -92,15 +92,20 @@ function readsLike(tool: string, input: Record<string, unknown>): string[] {
   return [...(search || !fetch ? ['WebSearch'] : []), ...(fetch || !search ? ['WebFetch'] : [])];
 }
 
-const SANDBOX_DENIAL =
-  'Denied: this worker may not run anything outside its sandbox. Inside it you can write in the working directory ' +
-  'and use the network. You cannot write in .git: leave your changes uncommitted, Foreman commits them. If the task ' +
-  'cannot be done inside the sandbox, end your turn with "BLOCKED: <what you need>".';
+/** How each asks for what it cannot do: a worker has only its report, the director can ask the human. */
+const stuck = (director: boolean, what: string): string => director
+  ? `ask the human with ask_human to do it themselves, naming ${what}, or finish without it and say so.`
+  : `end your turn with "BLOCKED: <${what}>".`;
 
-function outsideDenial(p: string, folder: string): string {
+const sandboxDenial = (director: boolean): string =>
+  'Denied: you may not run anything outside your sandbox. Inside it you can write in the working directory ' +
+  'and use the network. You cannot write in .git: leave your changes uncommitted, Foreman commits them. If the task ' +
+  `cannot be done inside the sandbox, ${stuck(director, 'what you need')}`;
+
+function outsideDenial(p: string, folder: string, director: boolean): string {
   if (isTempPath(p)) return tempDirDenial(p, folder);
-  return `Denied: ${p} is outside the mission folder, and this worker cannot be let out of it. Work inside ${folder} ` +
-    `(scratch files under ${WORK_DIR}/). If the task needs that path, end your turn with "BLOCKED: <the path and why>".`;
+  return `Denied: ${p} is outside the mission folder, and you cannot be let out of it. Work inside ${folder} ` +
+    `(scratch files under ${WORK_DIR}/). If the task needs that path, ${stuck(director, 'the path and why')}`;
 }
 
 export interface CodexGateOptions {
@@ -111,11 +116,13 @@ export interface CodexGateOptions {
   policy(shellCwd: string): CanUseTool;
   /** A call refused here, before policy.ts was asked. */
   onDeny(toolName: string, reason: string): void;
+  /** The mission's director rather than a worker of it. */
+  director?: boolean;
 }
 
-/** The gate yoke asks before every call of a Codex worker. */
+/** The gate yoke asks before every call of a Codex worker or director. */
 export function codexGate(
-  { folder, allowedRoots, policy, onDeny }: CodexGateOptions,
+  { folder, allowedRoots, policy, onDeny, director = false }: CodexGateOptions,
 ): (call: CodexCall, context: { signal: AbortSignal }) => Promise<CodexDecision> {
   const deny = (tool: string, reason: string): CodexDecision => {
     onDeny(tool, reason);
@@ -130,7 +137,7 @@ export function codexGate(
     const roots = [folder, ...allowedRoots];
 
     if (source === 'app') return ask(`mcp__foreman__${tool}`, input);
-    if (input.outsideSandbox === true) return deny(tool, SANDBOX_DENIAL);
+    if (input.outsideSandbox === true) return deny(tool, sandboxDenial(director));
 
     if (tool === 'Bash' || tool === 'apply_patch') {
       const { command, cwd: given } = input;
@@ -143,13 +150,13 @@ export function codexGate(
         // Where it runs is where its relative writes land, so an outside cwd
         // is the same thing as starting with `cd` there.
         const out = underAnyRoot(cwd, roots) ? bashEscape(command, folder, allowedRoots, { cwd })?.path : cwd;
-        return out === undefined ? ask('Bash', input, cwd) : deny(tool, outsideDenial(out, folder));
+        return out === undefined ? ask('Bash', input, cwd) : deny(tool, outsideDenial(out, folder, director));
       }
 
       const targets = patchTargets(command, cwd);
       if (!targets) return deny(tool, 'Denied: the files this patch changes could not be read from it, so it could not be checked.');
       const out = targets.find((t) => !underAnyRoot(t.path, roots));
-      if (out) return deny(tool, outsideDenial(out.path, folder));
+      if (out) return deny(tool, outsideDenial(out.path, folder, director));
       // One question per kind of change rather than per file. It is put about
       // a file of the project when there is one: `.foreman/` is waved through,
       // and must not carry the rest of the patch with it.
@@ -174,6 +181,6 @@ export function codexGate(
       const answer = await ask(name, input, folder, `${id}:${name}`);
       if (answer.decision !== 'allow') return answer;
     }
-    return known.length ? { decision: 'allow' } : deny(tool, `Denied: ${tool} is not a tool this worker may use. Do it with the shell or apply_patch.`);
+    return known.length ? { decision: 'allow' } : deny(tool, `Denied: ${tool} is not a tool you may use here. ${director && /agent/i.test(tool) ? 'Start workers with spawn_worker.' : 'Do it with the shell or apply_patch.'}`);
   };
 }

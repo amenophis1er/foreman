@@ -107,7 +107,7 @@ test('leaving the sandbox is refused, for any tool and whatever the policy, with
   for (const [tool, input] of [
     ['Bash', { command: 'git commit -m x', cwd: FOLDER, runs: '/bin/zsh -lc x' }],
     ['apply_patch', {}], ['apply_patch', { command: patch('*** Add File: a', '+x'), cwd: FOLDER }],
-  ] as const) assert.match(reason(await g.call(tool, { ...input, outsideSandbox: true })), /outside its sandbox/);
+  ] as const) assert.match(reason(await g.call(tool, { ...input, outsideSandbox: true })), /outside your sandbox/);
   assert.equal(g.cards.length, 0);
 });
 
@@ -138,7 +138,7 @@ test('Foreman\'s own tool passes, reads pass, and an unknown tool is refused', a
   assert.equal((await g.call('webrun', { search_query: [{ q: 'x' }], response_length: 'short' })).decision, 'allow');
   assert.match(reason(await g.call('webrun', { open: [{ ref_id: 'https://x' }] })), /WebFetch is denied/);
   for (const t of ['report_progress', 'mcp__foreman__finish', 'spawn_agent', 'request_permissions', 'constructor']) {
-    assert.match(reason(await g.call(t, {})), /not a tool this worker may use/);
+    assert.match(reason(await g.call(t, {})), /not a tool you may use/);
   }
 });
 
