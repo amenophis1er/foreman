@@ -19,6 +19,10 @@
  *    still block the write after a human approved it, and a card whose
  *    "Allow" cannot work is worse than a clear no. Folders already granted
  *    when the worker starts are opened in the sandbox, and count as inside.
+ *
+ * The browser's tools are Claude's too, under the same names, so policy.ts
+ * decides them as they are. That matters more here: the browser server runs
+ * outside the sandbox, and those rules are all that holds it.
  */
 import path from 'node:path';
 import type { CanUseTool } from '@anthropic-ai/claude-agent-sdk';
@@ -159,6 +163,8 @@ export function codexGate(
       }
       return { decision: 'allow' };
     }
+
+    if (tool.startsWith('mcp__playwright__')) return ask(tool, input);
 
     // Codex's notes to itself: they touch nothing, so no card is worth raising.
     if (tool === 'update_plan') return { decision: 'allow' };

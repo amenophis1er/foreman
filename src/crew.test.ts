@@ -374,7 +374,7 @@ test('reviewBriefFor: carries the brief, the mission, the criteria, the diff and
 test('reviewBriefFor: a cut diff says so and points at the files', () => {
   const brief = reviewBriefFor(preset(), { mission: 'm', doneWhen: 'd', diff: 'x', truncated: true });
   assert.match(brief, /cut short/);
-  assert.match(brief, /Read, Glob and Grep/);
+  assert.match(brief, /Read the files you need directly/);
   // An empty mission or criteria section is labelled rather than left blank,
   // so the reviewer is not left guessing whether it was dropped.
   const bare = reviewBriefFor(preset(), { mission: '', doneWhen: '  ', diff: '', truncated: false });

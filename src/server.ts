@@ -954,21 +954,28 @@ async function agentEnvFor(
 }
 
 /**
- * How ordinary workers run as Codex itself, through yoke, when this Foreman
- * was started for that trial and the machine allows it. When it does not, the
- * run says so and its workers go through the gateway as they always did.
+ * Gives each env of a run whose connection is Codex its way to run as Codex
+ * itself, through yoke, when this Foreman was started for that trial and the
+ * machine allows it. Where it does not, the run says so once per Codex home
+ * and those agents go through the gateway as they always did.
  */
-async function workerCodexFor(
-  worker: ResolvedProvider, emit: (event: string, data: unknown) => void,
-): Promise<{ home: string; model?: string } | undefined> {
-  if (!yokeEnabled() || !worker.codexHome) return undefined;
-  const problem = await yokeProblem(worker.codexHome);
-  emit('run_note', {
-    text: problem
-      ? `Workers run through the gateway, not through yoke: ${problem}.`
-      : 'Workers on Codex run as Codex itself, through yoke.',
-  });
-  return problem ? undefined : { home: worker.codexHome, model: worker.model };
+function codexRoutes(emit: (event: string, data: unknown) => void) {
+  const problems = new Map<string, Promise<string | null>>();
+  return async (env: ReturnType<typeof providerEnv>, p: ResolvedProvider): Promise<ReturnType<typeof providerEnv>> => {
+    const home = p.codexHome;
+    if (!yokeEnabled() || !home) return env;
+    if (!problems.has(home)) {
+      problems.set(home, yokeProblem(home).then((problem) => {
+        emit('run_note', {
+          text: problem
+            ? `Codex agents run through the gateway, not through yoke: ${problem}.`
+            : 'On Codex, workers and reviewers run as Codex itself, through yoke; the director does not yet.',
+        });
+        return problem;
+      }));
+    }
+    return await problems.get(home) ? env : { ...env, codex: { home, model: p.model } };
+  };
 }
 
 /**
@@ -1052,7 +1059,7 @@ async function crewBasesFor(
 }
 
 async function crewEnvsFor(
-  meta: RunMeta, ledgerKey: string, pinned?: Map<string, ProviderRef>,
+  meta: RunMeta, ledgerKey: string, withCodex: ReturnType<typeof codexRoutes>, pinned?: Map<string, ProviderRef>,
 ): Promise<Record<string, ReturnType<typeof providerEnv>> | undefined> {
   const wanted = pinned ? (meta.crew ?? []).filter((p) => pinned.has(p.id)) : (meta.crew ?? []).filter((p) => p.providerId);
   if (!wanted.length) return undefined;
@@ -1075,7 +1082,7 @@ async function crewEnvsFor(
         { crew: preset.name }, preset.model ?? meta.workerModel, withModel.wire, withModel.label,
       );
       if (foreign) throw new ConnectionRefusedError(foreign);
-      out[preset.id] = await agentEnvFor(withModel, meta.id, ledgerKey);
+      out[preset.id] = await withCodex(await agentEnvFor(withModel, meta.id, ledgerKey), withModel);
       continue;
     }
     const id = preset.providerId as string;
@@ -1097,7 +1104,7 @@ async function crewEnvsFor(
     // A gateway that will not start is the same kind of nothing: the reviewer
     // falls back rather than the run failing.
     const env = await agentEnvFor(withModel, meta.id, ledgerKey).catch(() => null);
-    if (env) out[preset.id] = env;
+    if (env) out[preset.id] = await withCodex(env, withModel);
   }
   return Object.keys(out).length ? out : undefined;
 }
@@ -2211,13 +2218,11 @@ async function driveRun(
       if (foreign) throw new ConnectionRefusedError(foreign);
     }
     const key = ledgerKeyFor(meta);
+    const withCodex = codexRoutes(emit);
     agentEnv = {
-      director: await agentEnvFor(directorProvider, meta.id, key),
-      worker: directorProvider === workerProvider
-        ? await agentEnvFor(directorProvider, meta.id, key)
-        : await agentEnvFor(workerProvider, meta.id, key),
-      crew: await crewEnvsFor(meta, key, settled?.crew),
-      workerCodex: await workerCodexFor(workerProvider, emit),
+      director: await withCodex(await agentEnvFor(directorProvider, meta.id, key), directorProvider),
+      worker: await withCodex(await agentEnvFor(workerProvider, meta.id, key), workerProvider),
+      crew: await crewEnvsFor(meta, key, withCodex, settled?.crew),
     };
     // Only roles that actually go through a gateway are counted there; a
     // native role's tokens arrive on the SDK's own result message, and adding

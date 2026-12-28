@@ -1,7 +1,8 @@
 /**
  * A worker that is Codex itself, run through yoke, in place of Claude Code
  * talking to OpenAI through Foreman's gateway. A trial (Slate FRM-1), on only
- * with FOREMAN_YOKE=1, and only for ordinary workers on a Codex connection.
+ * with FOREMAN_YOKE=1, for the workers, reviewers and retries whose connection
+ * is Codex.
  *
  * What comes out has the shape of the Agent SDK's messages: runWorker, the
  * activity window, the loop watcher, the event log and the dashboard all read
@@ -26,9 +27,11 @@ export type YokeEvent =
   | { type: 'text' | 'reasoning' | 'log'; text: string }
   | { type: 'tool_call'; id: string; name: string; input: Record<string, unknown> }
   | { type: 'tool_result'; id: string; text: string; isError: boolean }
+  /** Every 30 seconds for a call without a result: it is open, not that it advances. */
+  | { type: 'tool_open'; id: string; seconds: number }
   | {
     type: 'done'; status: 'success' | 'waiting_approval' | 'stopped' | 'limit' | 'error';
-    error?: string; failure?: { kind: string }; usage?: YokeUsage;
+    error?: string; limitedBy?: 'maxToolCalls' | 'agent'; failure?: { kind: string }; usage?: YokeUsage;
   };
 export interface YokeTool {
   name: string;
@@ -41,8 +44,12 @@ export interface YokeRunOptions {
   tools: YokeTool[];
   gate(call: CodexCall, context: { signal: AbortSignal }): Promise<CodexDecision>;
   signal: AbortSignal; maxToolCalls: number;
-  sandbox: { network: boolean; write: string[]; temp: boolean };
+  /** One of the two: what the sandbox opens, or a run that changes nothing. */
+  sandbox?: { network: boolean; write: string[]; temp: boolean };
+  readOnly?: boolean;
+  mcpServers?: Record<string, BrowserServer>;
 }
+export interface BrowserServer { command: string; args: string[] }
 export interface YokeRunner { run(options: YokeRunOptions): AsyncIterable<YokeEvent> }
 export type YokeRunnerFactory = (
   id: 'codex', options: { app: { name: string; title: string }; env: Record<string, string | undefined> },
@@ -50,7 +57,7 @@ export type YokeRunnerFactory = (
 
 export interface Yoke {
   runner: YokeRunnerFactory;
-  detect(options: { env: Record<string, string | undefined> }): Promise<{ id: string; version: string; testedVersion: string; versionIs: string; can: { gate: string } }[]>;
+  detect(options: { env: Record<string, string | undefined> }): Promise<{ id: string; version: string; testedVersion: string; versionIs: string; can: { gate: string; readOnly?: boolean; mcpServers?: boolean } }[]>;
 }
 
 async function loadYoke(): Promise<Yoke> {
@@ -68,6 +75,7 @@ export async function yokeProblem(codexHome: string, load = loadYoke): Promise<s
     const codex = (await (await load()).detect({ env: { CODEX_HOME: codexHome } })).find((a) => a.id === 'codex');
     if (!codex) return 'Codex is not installed';
     // Not `versionIs`: an early build of the tested version is older, and good enough.
+    if (!codex.can.readOnly || !codex.can.mcpServers) return 'this yoke is too old: it needs read-only runs and MCP servers';
     return codex.can.gate === 'every-call' ? null
       : `Codex ${codex.version} does not ask about every call; yoke needs ${codex.testedVersion}`;
   } catch (err) {
@@ -91,6 +99,10 @@ export interface CodexWorkerOptions {
   maxToolCalls: number;
   /** Folders outside the mission's that the human has granted. */
   allowedRoots: Iterable<string>;
+  /** A reviewer: it reads and runs commands, and the sandbox lets nothing be written. */
+  readOnly?: boolean;
+  /** The browser. It runs outside the sandbox: the gate is all that holds it. Not for a reader. */
+  browser?: BrowserServer;
   /** For tests. */
   load?: () => Promise<Pick<Yoke, 'runner'>>;
 }
@@ -102,6 +114,17 @@ network. Two things fail, and asking to run outside the sandbox is refused:
 writing in .git (do not commit; leave your changes uncommitted, Foreman commits
 them) and writing outside the working directory, /tmp included. $TMPDIR is a
 folder inside it that you can use.
+The tool this charter calls mcp__foreman__report_progress is listed for you as
+report_progress.
+`;
+
+/** The same for one that only reads. */
+const READ_ONLY_NOTE = `
+YOU ONLY READ. Look at the project with shell commands: rg, cat, git log, git
+show, git diff. No file can be written anywhere, temp folders included, and
+there is no network, so most test suites, builds and shell heredocs fail. That
+is how you were started, not a fault in the work, and asking to run outside the
+sandbox is refused. Do not try to fix anything: report it.
 The tool this charter calls mcp__foreman__report_progress is listed for you as
 report_progress.
 `;
@@ -148,6 +171,12 @@ export function sdkUsage(u: YokeUsage = {}): Record<string, number> {
   };
 }
 
+/**
+ * Not one of the SDK's messages: a call is still open, for so many `seconds`.
+ * runWorker counts it as a sign of life and keeps it out of the event log.
+ */
+export const CALL_OPEN = 'call_open';
+
 /** A running worker: its messages, and the way to stop it — the two things runWorker uses of the SDK's Query. */
 export interface WorkerQuery extends AsyncIterable<Record<string, unknown>> { interrupt(): Promise<void> }
 
@@ -161,25 +190,25 @@ export function codexWorker(o: CodexWorkerOptions): WorkerQuery {
     for (const root of o.allowedRoots) {
       if (await stat(root).then((s) => s.isDirectory(), () => false)) write.push(root);
     }
-    // The machine's temp folders are closed to it, so it gets one in the mission's.
-    const temp = await folderInside(o.folder, path.join(WORK_DIR, 'tmp'));
     const env: Record<string, string | undefined> = {
       ...Object.fromEntries(o.withhold.map((name) => [name, undefined])),
       CODEX_HOME: o.codexHome,
-      TMPDIR: temp,
-      // ~/.npm is outside the sandbox, and without a cache npm does not install.
-      npm_config_cache: path.join(o.folder, WORK_DIR, 'npm-cache'),
+      ...(!o.readOnly && {
+        // The machine's temp folders are closed to it, so it gets one in the mission's.
+        TMPDIR: await folderInside(o.folder, path.join(WORK_DIR, 'tmp')),
+        // ~/.npm is outside the sandbox, and without a cache npm does not install.
+        npm_config_cache: path.join(o.folder, WORK_DIR, 'npm-cache'),
+      }),
     };
     const events = runner('codex', { app: { name: 'foreman', title: 'Foreman' }, env }).run({
       prompt: o.prompt, cwd: o.folder, model: o.model, session: o.session,
-      systemPrompt: `${o.charter}${CODEX_NOTE}${await projectInstructions(o.folder)}`,
+      systemPrompt: `${o.charter}${o.readOnly ? READ_ONLY_NOTE : CODEX_NOTE}${await projectInstructions(o.folder)}`,
       tools: o.tools, gate: o.gate, signal: stop.signal, maxToolCalls: o.maxToolCalls,
-      sandbox: { network: true, write, temp: false },
+      ...(o.readOnly ? { readOnly: true } : { sandbox: { network: true, write, temp: false }, ...(o.browser && { mcpServers: { playwright: { command: o.browser.command, args: o.browser.args } } }) }),
     });
 
     let session: string | undefined;
     let said = '';
-    const calls = new Set<string>();
     const assistant = (block: Record<string, unknown>) =>
       ({ type: 'assistant', session_id: session, message: { role: 'assistant', content: [block] } });
     for await (const e of events) {
@@ -196,7 +225,6 @@ export function codexWorker(o: CodexWorkerOptions): WorkerQuery {
           yield assistant({ type: 'thinking', thinking: e.text });
           break;
         case 'tool_call':
-          calls.add(e.id);
           yield assistant({ type: 'tool_use', id: e.id, name: own.has(e.name) ? `mcp__foreman__${e.name}` : e.name, input: e.input });
           break;
         case 'tool_result':
@@ -205,15 +233,16 @@ export function codexWorker(o: CodexWorkerOptions): WorkerQuery {
             message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: e.id, content: e.text, is_error: e.isError }] },
           };
           break;
+        case 'tool_open':
+          yield { type: CALL_OPEN, session_id: session, seconds: e.seconds };
+          break;
         case 'log':
           yield { type: 'system', subtype: 'agent_log', session_id: session, text: e.text };
           break;
         case 'done': {
           const ok = e.status === 'success';
-          // `limit` is yoke's cap on calls, which a continuation gets past, or
-          // the account's own limit, which it does not. The cap is met by the
-          // call after the last one allowed, which is announced and refused.
-          const capped = e.status === 'limit' && calls.size > o.maxToolCalls;
+          // Our cap on calls is one a continuation gets past; the account's own limit is not.
+          const capped = e.status === 'limit' && e.limitedBy === 'maxToolCalls';
           const why = e.failure?.kind === 'sign_in' ? `CODEX NEEDS A SIGN-IN: ${e.error}`
             : e.failure?.kind === 'setup' ? `CODEX COULD NOT BE STARTED AS THIS MISSION NEEDS: ${e.error}\nAnother Codex worker would meet the same: do not spawn one, tell the human.`
             : e.status === 'limit' && !capped

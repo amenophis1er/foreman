@@ -323,6 +323,8 @@ export interface WorkerMeta {
    * of one cannot be continued by the other.
    */
   engine?: 'codex';
+  /** A retry on the director's connection, which its follow-ups must stay on, also after a restart. */
+  onDirector?: true;
   /**
    * The crew preset this worker IS, when it is a reviewer rather than an
    * ordinary worker. Persisted — unlike the launch overrides, which hold a

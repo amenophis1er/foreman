@@ -89,16 +89,13 @@ test('the ways it can end badly are told apart', async () => {
   const end = async (e: YokeEvent) => (await all((await start(events({ type: 'text', text: 'half' }, e))).q)).at(-1);
   const signIn = await end({ type: 'done', status: 'error', error: 'run `codex login`', failure: { kind: 'sign_in' } });
   assert.match(signIn.result, /CODEX NEEDS A SIGN-IN: run `codex login`/);
-  const account = await end({ type: 'done', status: 'limit', error: 'You\'ve hit your usage limit.' });
+  const account = await end({ type: 'done', status: 'limit', limitedBy: 'agent', error: 'You\'ve hit your usage limit.' });
   assert.equal(account.subtype, 'error_during_execution', 'the account\'s limit is not one to continue past');
   assert.match(account.result, /CODEX ACCOUNT LIMIT: You've hit/);
   const setup = await end({ type: 'done', status: 'error', error: 'more open', failure: { kind: 'setup' } });
   assert.match(setup.result, /COULD NOT BE STARTED[^\n]*more open\n.*do not spawn one/);
-  const after = async (...ids: string[]) => (await all((await start(events(
-    ...ids.map((id): YokeEvent => ({ type: 'tool_call', id, name: 'Bash', input: {} })), { type: 'done', status: 'limit', error: 'cap' },
-  ), { maxToolCalls: 2 })).q)).at(-1).subtype;
-  assert.equal(await after('a', 'b', 'c'), 'error_max_turns');
-  assert.equal(await after('a', 'b'), 'error_during_execution', 'the account ran out exactly at the allowance');
+  const cap = await end({ type: 'done', status: 'limit', limitedBy: 'maxToolCalls', error: 'cap' });
+  assert.equal(cap.subtype, 'error_max_turns');
   const stopped = await end({ type: 'done', status: 'stopped' });
   assert.equal(stopped.is_error, true);
   assert.match(stopped.result, /stopped[\s\S]*half/);
@@ -116,12 +113,13 @@ test('interrupt aborts the run', async () => {
 
 test('a machine that cannot run it says why before a worker is started', async () => {
   assert.match(await yokeProblem('/codex', async () => { throw new Error('no yoke'); }) ?? '', /no yoke/);
-  const having = (...found: { id: string; version: string; testedVersion: string; versionIs: string; can: { gate: string } }[]) =>
+  const having = (...found: { id: string; version: string; testedVersion: string; versionIs: string; can: { gate: string; readOnly?: boolean; mcpServers?: boolean } }[]) =>
     yokeProblem('/codex', async () => ({ runner: () => { throw new Error('not run'); }, detect: async () => found }));
   assert.match(await having() ?? '', /not installed/);
-  const old = { id: 'codex', version: '0.1', testedVersion: '0.2', versionIs: 'older', can: { gate: 'partial' } };
+  const old = { id: 'codex', version: '0.1', testedVersion: '0.2', versionIs: 'older', can: { gate: 'partial', readOnly: true, mcpServers: true } };
   assert.match(await having(old) ?? '', /every call/);
-  assert.equal(await having({ ...old, version: '0.2-alpha.1', can: { gate: 'every-call' } }), null);
+  assert.equal(await having({ ...old, version: '0.2-alpha.1', can: { ...old.can, gate: 'every-call' } }), null);
+  assert.match(await having({ ...old, can: { gate: 'every-call' } }) ?? '', /too old/);
 });
 
 type Scripted = {
@@ -135,9 +133,9 @@ test('a stop right after the launch is not missed', async () => {
   const run = new MissionRun({
     id: 'r', projectId: 'p', projectName: 'p', folder: await folder(), mission: 'm', budgetUsd: 1, costUsd: 0, status: 'running', startedAt: 0, workers: [],
   } as unknown as RunMeta, () => {}, () => {}, {
-    director: {}, worker: {}, workerCodex: { home: '/codex', load: async () => ({ runner: () => ({
+    director: {}, worker: { codex: { home: '/codex', load: async () => ({ runner: () => ({
       run: async function* (o: YokeRunOptions): AsyncGenerator<YokeEvent> { yield { type: 'done', status: o.signal.aborted ? 'stopped' : 'success' }; },
-    }) }) },
+    }) }) } },
   }) as unknown as Scripted & { interrupt(): Promise<void> };
   const w = run.launchWorker('worker-1', 'do it');
   await run.interrupt();
@@ -163,7 +161,7 @@ test('runWorker drives it: model, gate, progress, continuation, follow-up and us
       assert.match(String(o.tools[0].run({ status: 'halfway' })), /Noted/);
       assert.equal((o.tools[0].run({ status: 3 }) as { isError?: boolean }).isError, true);
       for (let i = 0; i <= 100; i++) yield { type: 'tool_call', id: `c${i}`, name: 'Bash', input: { command: `echo ${i}` } };
-      yield { type: 'done', status: 'limit', error: 'cap', usage: { inputTokens: 10 } };
+      yield { type: 'done', status: 'limit', limitedBy: 'maxToolCalls', error: 'cap', usage: { inputTokens: 10 } };
     } else {
       yield { type: 'text', text: `report ${n}` };
       yield { type: 'done', status: 'success', usage: { inputTokens: 10 } };
@@ -173,7 +171,7 @@ test('runWorker drives it: model, gate, progress, continuation, follow-up and us
     id: 'r', projectId: 'p', projectName: 'p', folder: link, mission: 'm', budgetUsd: 1, costUsd: 0, status: 'running', startedAt: 0, workers: [],
     git: { branch: 'b', base: 'main' },
   } as unknown as RunMeta, (event, data) => seen.push({ event, data }), () => {}, {
-    director: {}, worker: {}, workerCodex: { home: '/codex', model: 'from-connection', load: async () => ({ runner: () => ({ run: script }) }) },
+    director: {}, worker: { codex: { home: '/codex', model: 'from-connection', load: async () => ({ runner: () => ({ run: script }) }) } },
   }) as unknown as Scripted;
   const w = run.launchWorker('worker-1', 'do it');
   assert.deepEqual(await w.promise, { report: 'report 2', isError: false });
@@ -189,22 +187,131 @@ test('runWorker drives it: model, gate, progress, continuation, follow-up and us
   assert.match(run.gitLine(), /workers cannot commit/);
 });
 
-test('only ordinary workers of a Codex connection are run this way', () => {
-  const make = (home?: string, toolPolicy?: RunMeta['toolPolicy']) => new MissionRun({
+test('each agent runs the way of the connection it is on', () => {
+  const make = (worker?: string, toolPolicy?: RunMeta['toolPolicy']) => new MissionRun({
     id: 'r', projectId: 'p', projectName: 'p', folder: '/p', mission: 'm', budgetUsd: 1, costUsd: 0, status: 'running',
     startedAt: 0, workers: [], toolPolicy,
-  } as unknown as RunMeta, () => {}, () => {}, { director: {}, worker: {}, workerCodex: home ? { home } : undefined }) as unknown as {
+  } as unknown as RunMeta, () => {}, () => {}, { director: {}, worker: worker ? { codex: { home: worker } } : {} }) as unknown as {
     codexFor(w: { engine?: 'codex' }, resume?: string, overrides?: Record<string, unknown>): { home: string } | undefined;
   };
   const run = make('/codex');
+  const other = { codex: { home: '/other' } };
   assert.equal(run.codexFor({})?.home, '/codex');
   assert.equal(run.codexFor({ engine: 'codex' }, 's')?.home, '/codex', 'its own session goes on');
   assert.equal(run.codexFor({}, 's'), undefined, 'a Claude Code session stays with Claude Code');
-  assert.equal(run.codexFor({}, undefined, { env: {} }), undefined, 'a worker on another provider');
-  assert.equal(run.codexFor({}, undefined, { crewPresetId: 'c', model: 'opus' }), undefined, 'any crew preset');
-  assert.equal(run.codexFor({}, undefined, { toolPolicy: REVIEWER_TOOL_POLICY }), undefined, 'a read-only reviewer');
-  assert.equal(make('/codex', { Bash: 'deny' }).codexFor({}), undefined, 'a project without Bash');
+  assert.equal(run.codexFor({}, undefined, { crewPresetId: 'c', toolPolicy: REVIEWER_TOOL_POLICY })?.home, '/codex', 'a reviewer on the workers\' connection');
+  assert.equal(run.codexFor({}, undefined, { env: {} }), undefined, 'a retry or a reviewer that is on Claude');
+  assert.equal(run.codexFor({}, undefined, { env: other })?.home, '/other', 'one on another Codex');
+  assert.equal(make().codexFor({}, undefined, { env: other })?.home, '/other', 'also when the workers are on Claude');
+  assert.equal(run.codexFor({}, undefined, { toolPolicy: { Bash: 'deny' } }), undefined, 'a role without a shell that may edit');
+  assert.equal(make('/codex', { Bash: 'deny' }).codexFor({}, undefined, { toolPolicy: REVIEWER_TOOL_POLICY }), undefined, 'a project without Bash');
+  assert.equal(make('/codex', { Bash: 'ask' }).codexFor({}, undefined, { toolPolicy: REVIEWER_TOOL_POLICY }), undefined, 'a reviewer where Bash is asked about');
+  assert.equal(make('/codex', { Bash: 'ask' }).codexFor({})?.home, '/codex', 'a worker there is asked about');
   assert.equal(make().codexFor({}), undefined, 'no Codex connection, or the trial is off');
+});
+
+/** A run whose Codex is `script`, with what it was asked to run. */
+async function scripted(script: (o: YokeRunOptions) => AsyncIterable<YokeEvent>, meta: Partial<RunMeta> = {}) {
+  const runs: YokeRunOptions[] = [];
+  const seen: { event: string; data: any }[] = [];
+  const codex = { home: '/codex', model: 'gpt', load: async () => ({ runner: () => ({ run: (o: YokeRunOptions) => { runs.push(o); return script(o); } }) }) };
+  const run = new MissionRun({
+    id: 'r', projectId: 'p', projectName: 'p', folder: await folder(), mission: 'm', budgetUsd: 1, costUsd: 0, status: 'running', startedAt: 0, workers: [], ...meta,
+  } as unknown as RunMeta, (event, data) => seen.push({ event, data }), () => {}, { director: {}, worker: { codex } }) as unknown as {
+    launchWorker(id: string, prompt: string, resume?: string, overrides?: Record<string, unknown>): { promise: Promise<{ report: string; isError: boolean }>; engine?: string };
+    meta: RunMeta;
+  };
+  return { run, runs, seen };
+}
+
+test('a reviewer on Codex reads with its shell and is given no way to write', async () => {
+  const answers: Record<string, string> = {};
+  const { run, runs } = await scripted(async function* (o) {
+    const ask = async (tool: string, input: Record<string, unknown>) =>
+      (await o.gate({ id: tool, source: 'agent', tool, input }, { signal: o.signal })).decision;
+    answers.read = await ask('Bash', { command: 'git log', cwd: o.cwd });
+    answers.patch = await ask('apply_patch', { command: '*** Begin Patch\n*** Add File: a\n+x\n*** End Patch', cwd: o.cwd });
+    yield { type: 'text', text: 'VERDICT: PASS' };
+    yield { type: 'done', status: 'success' };
+  }, { browserTools: true, workerModel: 'gpt-x' });
+  const w = run.launchWorker('worker-1', 'review', undefined, { toolPolicy: REVIEWER_TOOL_POLICY, noBrowser: true, crewPresetId: 'c', model: 'opus' });
+  assert.deepEqual(await w.promise, { report: 'VERDICT: PASS', isError: false });
+  assert.equal(w.engine, 'codex');
+  assert.deepEqual(answers, { read: 'allow', patch: 'deny' });
+  assert.equal(runs[0].readOnly, true);
+  assert.equal(runs[0].sandbox, undefined);
+  assert.equal(runs[0].mcpServers, undefined);
+  assert.equal(runs[0].model, 'gpt', 'a Claude alias means the connection\'s own model');
+  assert.match(runs[0].systemPrompt ?? '', /YOU ONLY READ/);
+  assert.doesNotMatch(runs[0].systemPrompt ?? '', /YOUR SANDBOX/);
+  assert.deepEqual(await readdir(run.meta.folder), [], 'nothing is made in the project for it');
+});
+
+test('a reviewer that is continued past the cap still only reads', async () => {
+  let n = 0;
+  const { run, runs } = await scripted(async function* () {
+    yield { type: 'session', id: 's' };
+    if (n++ === 0) yield { type: 'done', status: 'limit', limitedBy: 'maxToolCalls', error: 'cap' };
+    else yield { type: 'done', status: 'success' };
+  });
+  await run.launchWorker('worker-1', 'review', undefined, { toolPolicy: REVIEWER_TOOL_POLICY, noBrowser: true }).promise;
+  assert.deepEqual(runs.map((r) => [r.session, r.readOnly]), [[undefined, true], ['s', true]]);
+});
+
+test('a retry on the director\'s connection stays there after a restart', async () => {
+  const homes: string[] = [];
+  const codex = (home: string, model: string) => ({ codex: { home, model, load: async () => ({ runner: (_: 'codex', { env }: { env: Record<string, string | undefined> }) => ({
+    run: async function* (o: YokeRunOptions): AsyncGenerator<YokeEvent> { homes.push(`${env.CODEX_HOME} ${o.model} ${o.readOnly ?? false}`); yield { type: 'session', id: 's' }; yield { type: 'done', status: 'success' }; },
+  }) }) } });
+  const start = async (workers: unknown[]) => new MissionRun({
+    id: 'r', projectId: 'p', projectName: 'p', folder: await folder(), mission: 'm', budgetUsd: 1, costUsd: 0, status: 'running', startedAt: 0, workers,
+    crew: [{ id: 'c', name: 'C', kind: 'reviewer', brief: '', requiredForDone: true, toolPolicy: 'read-only' }],
+  } as unknown as RunMeta, () => {}, () => {}, { director: codex('/director', 'd'), worker: codex('/worker', 'w') }) as unknown as {
+    launchWorker(id: string, prompt: string, resume?: string, overrides?: Record<string, unknown>): { promise: Promise<unknown> };
+    messageWorkerTool(a: { worker_id: string; message: string }): Promise<string>;
+    agentEnv: { director: object }; meta: RunMeta;
+  };
+  const first = await start([]);
+  await first.launchWorker('worker-1', 'x', undefined, { env: first.agentEnv.director, priceRole: 'director', crewPresetId: 'c', toolPolicy: REVIEWER_TOOL_POLICY }).promise;
+  const saved = JSON.parse(JSON.stringify(first.meta.workers));
+  assert.ok(!JSON.stringify(saved).includes('/director'), 'no route is saved');
+  await (await start(saved)).messageWorkerTool({ worker_id: 'worker-1', message: 'and?' });
+  assert.deepEqual(homes, ['/director d true', '/director d true']);
+});
+
+test('a worker has the browser when the mission does, under the mission\'s rules', async () => {
+  const answers: string[] = [];
+  const script = async function* (o: YokeRunOptions): AsyncGenerator<YokeEvent> {
+    for (const tool of ['browser_click', 'browser_run_code_unsafe']) {
+      answers.push((await o.gate({ id: tool, source: 'agent', tool: `mcp__playwright__${tool}`, input: {} }, { signal: o.signal })).decision);
+    }
+    yield { type: 'done', status: 'success' };
+  };
+  const on = await scripted(script, { browserTools: true });
+  await on.run.launchWorker('worker-1', 'look').promise;
+  assert.equal(on.runs[0].mcpServers?.playwright.command, process.execPath);
+  assert.deepEqual(answers, ['allow', 'deny']);
+  const off = await scripted(events({ type: 'done', status: 'success' }));
+  await off.run.launchWorker('worker-1', 'look').promise;
+  assert.equal(off.runs[0].mcpServers, undefined);
+});
+
+test('an open call keeps a worker alive, but not for ever, and is not logged', async () => {
+  const silent = (seconds: number) => async function* (o: YokeRunOptions): AsyncGenerator<YokeEvent> {
+    yield { type: 'tool_call', id: 'a', name: 'Bash', input: { command: 'npm test' } };
+    for (let i = 0; i < 15 && !o.signal.aborted; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      yield { type: 'tool_open', id: 'a', seconds };
+    }
+    yield { type: 'done', status: o.signal.aborted ? 'stopped' : 'success' };
+  };
+  const alive = await scripted(silent(30), { workerSilenceMs: 100 });
+  assert.equal((await alive.run.launchWorker('worker-1', 'x').promise).isError, false);
+  assert.ok(!JSON.stringify(alive.seen).includes('call_open'));
+  const stuck = await scripted(silent(30 * 60), { workerSilenceMs: 60_000 });
+  // An agent on an env of its own is not offered a retry, so nobody is asked here.
+  const w = stuck.run.launchWorker('worker-1', 'x', undefined, { env: (stuck.run as unknown as { agentEnv: { worker: object } }).agentEnv.worker });
+  assert.match((await w.promise).report, /STALLED[\s\S]*30 minute/);
 });
 
 test('a Codex session is not handed to Claude Code when the trial is off again', async () => {

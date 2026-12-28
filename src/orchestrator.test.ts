@@ -1425,6 +1425,13 @@ test('a review retried on the director\'s provider is the verdict that counts', 
   assert.deepEqual(reviewBlockers(t.meta.crew, t.meta.reviews, v.diffHash), []);
 });
 
+test('a PASS from a review that then broke off does not count', async () => {
+  const { t } = crewRun([reviewerPreset()], async () => ({ report: 'account limit\n\nVERDICT: PASS\n- fine', isError: true }), { folder: await reviewableFolder() });
+  assert.match(await t.requestReviewTool({ presetId: 'reviewer' }), /VERDICT: FAIL/);
+  assert.equal(t.meta.reviews?.[0].pass, false);
+  assert.match(t.meta.reviews?.[0].findings ?? '', /ended with an error/);
+});
+
 test('a PASS is recorded against the current diff, emitted, and pinned to it', async () => {
   const folder = await reviewableFolder();
   const { run, t, events, seen } = crewRun(

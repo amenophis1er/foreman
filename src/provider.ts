@@ -29,6 +29,7 @@ import { codexHome, isStale, readCodexAuth, refreshCodexAuth } from './codex.js'
 import { getSecret } from './secrets.js';
 import { discoverModels } from './models.js';
 import type { ModelPrice } from './prices.js';
+import type { YokeRunnerFactory } from './yoke-worker.js';
 import { isOpenAiHost, openaiPrice } from './openai-prices.js';
 import type { CostBasis, ProviderRef, ClaudeInstanceRef } from './types.js';
 
@@ -422,6 +423,20 @@ function isPrivateHost(hostPort: string): boolean {
 export interface AgentEnv {
   env?: Record<string, string | undefined>;
   pathToClaudeCodeExecutable?: string;
+  /**
+   * Set when this connection is Codex and this machine can run Codex itself,
+   * through yoke (see yoke-worker.ts). Not an option of `query()`: take it off
+   * with {@link queryEnv} there.
+   */
+  codex?: CodexRoute;
+}
+
+/** How to run an agent as Codex itself. `load` is for tests. */
+export interface CodexRoute { home: string; model?: string; load?: () => Promise<{ runner: YokeRunnerFactory }> }
+
+/** The part of an agent's env that `query()` takes. */
+export function queryEnv({ codex: _, ...options }: AgentEnv): Omit<AgentEnv, 'codex'> {
+  return options;
 }
 
 /**

@@ -92,9 +92,10 @@ class MessageStream implements AsyncIterable<SDKUserMessage> {
 }
 import { WORK_DIR, makePolicy, type PendingPermission } from './policy.js';
 import { PLAYWRIGHT_MCP_CLI } from './browser.js';
-import { AMBIENT_CREDENTIAL_VARS, SERVER_ONLY_VARS, type AgentEnv } from './provider.js';
+import { AMBIENT_CREDENTIAL_VARS, SERVER_ONLY_VARS, queryEnv, type AgentEnv, type CodexRoute } from './provider.js';
+import { ANTHROPIC_MODELS } from './anthropic-models.js';
 import { codexGate } from './codex-gate.js';
-import { codexWorker, type CodexWorkerOptions, type WorkerQuery, type YokeTool } from './yoke-worker.js';
+import { CALL_OPEN, codexWorker, type BrowserServer, type WorkerQuery, type YokeTool } from './yoke-worker.js';
 import { generateRunTitle } from './title.js';
 import { combineBasis, costBasisOf, isPriced, type CostBasis } from './types.js';
 import { priceUsage, type ModelPrice } from './prices.js';
@@ -392,6 +393,8 @@ export function tokenCapLabel(n: number): string {
  * going to answer.
  */
 const DEFAULT_WORKER_SILENCE_MS = 8 * 60_000;
+/** How long one call of a Codex worker may stay open; until then it counts as a sign of life. */
+const MAX_OPEN_CALL_MS = 30 * 60_000;
 
 /**
  * Grace between the wall-clock cap and the watchdog that enforces it anyway.
@@ -894,6 +897,22 @@ When finished, end with a concise report of what you did and how you checked it.
 /** Claude subscription/quota exhaustion — an external pause, not a failure. */
 const USAGE_LIMIT_RE = /out of usage credits|usage limit reached|upgrade to increase your usage/i;
 
+/** Whether a role's own rules leave it nothing that changes a file. */
+const readsOnly = (p?: ToolPolicy): boolean => ['Bash', 'Write', 'Edit'].every((t) => p?.[t] === 'deny');
+
+/** Said to a reviewer on Claude Code. One on Codex has a shell that only reads, and is told that instead. */
+const REVIEWER_TOOLS_NOTE = `
+YOU ONLY READ. Read, Glob and Grep are available to you. Write, Edit and Bash
+are denied, and attempting them wastes the run.
+`;
+
+/**
+ * The model a Codex agent is started with. A crew preset may name a Claude
+ * alias; on a Codex connection that has always meant the connection's own.
+ */
+const codexModel = (wanted: string | undefined, codex: CodexRoute): string | undefined =>
+  (wanted && !ANTHROPIC_MODELS.some((m) => m.id === wanted || m.model === wanted) ? wanted : codex.model) || undefined;
+
 /** One worker's outcome, as runWorker hands it back. */
 interface WorkerOutcome {
   report: string;
@@ -1019,8 +1038,6 @@ export class MissionRun {
      */
     private readonly agentEnv: {
       director: AgentEnv; worker: AgentEnv; crew?: Record<string, AgentEnv>;
-      /** Set when ordinary workers run as Codex itself, through yoke: the Codex home and the connection's model. */
-      workerCodex?: { home: string; model?: string; load?: CodexWorkerOptions['load'] };
     },
     /**
      * Per-token rates per role, where the endpoint that will send the bill
@@ -1410,7 +1427,7 @@ export class MissionRun {
           model: this.meta.directorModel,
           maxTurns: 150,
           systemPrompt: { type: 'preset', preset: 'claude_code', append: DIRECTOR_CHARTER },
-          ...this.agentEnv.director,
+          ...queryEnv(this.agentEnv.director),
           mcpServers: { foreman: this.makeTools(), ...this.browserServers() },
           canUseTool: this.policyFor('director'),
         },
@@ -1611,7 +1628,7 @@ export class MissionRun {
    */
   private async titleMission(): Promise<void> {
     // Titling rides with the director: same provider, same bill.
-    const named = await generateRunTitle(this.meta.mission, this.agentEnv.director);
+    const named = await generateRunTitle(this.meta.mission, queryEnv(this.agentEnv.director));
     if (!named || this.meta.title) return;
     this.meta.title = named.title;
     this.emit('run_titled', { title: named.title });
@@ -1658,7 +1675,7 @@ export class MissionRun {
    * A headless Playwright browser (its own profile — never the user's
    * Chrome), granted when the mission enabled browser tools.
    */
-  private browserServers(): Record<string, McpServerConfig> {
+  private browserServers(): Record<string, BrowserServer & { type: 'stdio' }> {
     if (!this.meta.browserTools) return {};
     return {
       playwright: {
@@ -2010,7 +2027,7 @@ export class MissionRun {
     return `This mission runs on git branch ${g.branch}, created for it from ${g.base}. Stay on it: do not switch branches, ` +
       'do not merge, do not push, do not rebase or reset. You may commit as you go; Foreman commits whatever ' +
       'is left uncommitted when the mission ends. ' +
-      (this.agentEnv.workerCodex ? 'Your workers cannot commit: never ask one to. ' : '');
+      (this.agentEnv.worker.codex ? 'Your workers cannot commit: never ask one to. ' : '');
   }
 
   /**
@@ -2260,7 +2277,11 @@ export class MissionRun {
     const rb = this.roleBasis;
     const sameTarget = !rb
       || (this.agentEnv.director === this.agentEnv.worker
-        && (this.meta.directorModel || '') === (this.meta.workerModel || ''));
+        && (this.meta.directorModel || '') === (this.meta.workerModel || ''))
+      // The same Codex and model would only be the same attempt again.
+      || (this.agentEnv.director.codex !== undefined
+        && this.agentEnv.director.codex.home === this.agentEnv.worker.codex?.home
+        && codexModel(this.meta.directorModel, this.agentEnv.director.codex) === codexModel(this.meta.workerModel, this.agentEnv.worker.codex));
     if (sameTarget) return outcome;
 
     const directorLabel = this.meta.directorModel || 'the director\'s model';
@@ -2361,6 +2382,7 @@ export class MissionRun {
     // these back in, so `overrides ?? w.overrides` is what a follow-up uses.
     if (overrides) w.overrides = overrides;
     if (overrides?.crewPresetId) w.crewPresetId = overrides.crewPresetId;
+    if (overrides?.priceRole === 'director') w.onDirector = true;
     w.recent ??= [];
     w.done = new Promise<void>((resolve) => { w.settle = resolve; });
     this.workers.set(workerId, w);
@@ -2419,6 +2441,7 @@ export class MissionRun {
       };
     }
     if (!resumeSessionId) w.engine = codex ? 'codex' : undefined;
+    const readOnly = codex !== undefined && readsOnly(overrides?.toolPolicy);
     // Fixed for this start: the sandbox is opened once, so a folder granted
     // while the worker runs is not inside for it until its next one.
     const granted = [...this.allowedRoots];
@@ -2432,13 +2455,20 @@ export class MissionRun {
       prompt, codexHome: codex.home, load: codex.load,
       folder,
       session: resumeSessionId,
-      model: overrides?.model || this.meta.workerModel || codex.model || undefined,
+      model: codexModel(overrides?.env ? overrides.model : overrides?.model || this.meta.workerModel, codex),
+      readOnly,
+      browser: readOnly || overrides?.noBrowser ? undefined : this.browserServers().playwright,
       charter: WORKER_CHARTER,
       withhold: [...SERVER_ONLY_VARS, ...AMBIENT_CREDENTIAL_VARS],
       tools: [this.reportProgressForCodex(workerId)],
       gate: codexGate({
         folder, allowedRoots: roots,
-        policy: (shellCwd) => this.policyFor(workerId, overrides?.toolPolicy, { folder, roots, shellCwd }),
+        // A reader is denied Bash because Claude Code cannot be held to reading
+        // with it. Codex can, so its commands are as good as Read and Grep.
+        policy: (shellCwd) => this.policyFor(
+          workerId, readOnly ? { ...overrides?.toolPolicy, Bash: 'allow' } : overrides?.toolPolicy,
+          { folder, roots, shellCwd },
+        ),
         onDeny: (toolName, reason) => this.emit('auto_denied', { agent: workerId, toolName, reason }),
       }),
       maxToolCalls: WORKER_MAX_TURNS,
@@ -2451,8 +2481,11 @@ export class MissionRun {
         resume: resumeSessionId,
         model: overrides?.model || this.meta.workerModel,
         maxTurns: WORKER_MAX_TURNS,
-        systemPrompt: { type: 'preset', preset: 'claude_code', append: WORKER_CHARTER },
-        ...(overrides?.env ?? this.agentEnv.worker),
+        systemPrompt: {
+          type: 'preset', preset: 'claude_code',
+          append: WORKER_CHARTER + (readsOnly(overrides?.toolPolicy) ? REVIEWER_TOOLS_NOTE : ''),
+        },
+        ...queryEnv(overrides?.env ?? this.agentEnv.worker),
         // Built per worker: the report_progress handler closes over this id,
         // which is how a report lands on the right record without the worker
         // having to know its own name.
@@ -2473,8 +2506,11 @@ export class MissionRun {
     // run's time cap hours later. Every message resets it; only silence trips it.
     const silenceMs = this.meta.workerSilenceMs ?? DEFAULT_WORKER_SILENCE_MS;
     let stalled = false;
-    const watchdog = watchSilence(silenceMs, (quietFor) => {
+    let quietMs = silenceMs;
+    const stall = (quietFor: number) => {
+      if (stalled) return;
       stalled = true;
+      quietMs = quietFor;
       this.emit('worker_stalled', {
         id: workerId, quietForMs: quietFor,
         text: `${workerId} has produced nothing for ${Math.round(quietFor / 60_000)} minute(s) — stopping it.`,
@@ -2482,7 +2518,8 @@ export class MissionRun {
       // Interrupting ends the for-await below, which is what lets the
       // director be told rather than left waiting.
       void w.q?.interrupt().catch(() => {});
-    });
+    };
+    const watchdog = watchSilence(silenceMs, stall);
     // The other stall: busy but looping. Each identical call touches the
     // silence watchdog above, so without this one a worker re-running the
     // same failing command is indistinguishable from one making progress —
@@ -2501,8 +2538,18 @@ export class MissionRun {
 
     try {
       for await (const msg of q as AsyncIterable<SDKMessage>) {
-        watchdog.touch();
         const m = msg as Record<string, unknown>;
+        // A long command says nothing until it ends. That it is open keeps the
+        // worker alive, up to a limit of its own: open is not advancing.
+        if (m.type === CALL_OPEN) {
+          const openMs = (m.seconds as number) * 1000;
+          if (openMs < MAX_OPEN_CALL_MS) {
+            watchdog.touch();
+            w.lastActivityAt = Date.now();
+          } else stall(openMs);
+          continue;
+        }
+        watchdog.touch();
         if (typeof m.session_id === 'string') w.sessionId = m.session_id;
         this.noteActivity(w, m);
         for (const t of toolUsesOf(m)) observeToolUse(repeats, t.name, t.input);
@@ -2547,7 +2594,7 @@ export class MissionRun {
     // A retry that itself stalls is not offered another retry: the fallback
     // is one tap, once, not a ladder.
     if (stalled) {
-      const out: WorkerOutcome = { isError: true, report: stalledWorkerReport(workerId, silenceMs, report) };
+      const out: WorkerOutcome = { isError: true, report: stalledWorkerReport(workerId, quietMs, report) };
       return overrides?.env ? out : this.askFallback(workerId, prompt, out, 'stalled');
     }
     if (looping) {
@@ -2559,21 +2606,25 @@ export class MissionRun {
   }
 
   /**
-   * The Codex home to run this worker in, through yoke, or undefined for
-   * Claude Code as always. The gateway keeps:
+   * How to run this worker as Codex itself, or undefined for Claude Code as
+   * always. It follows the connection the worker is on: its own when it has
+   * one (a reviewer's, or the director's for a retry), else the workers'.
    *
-   *  - a crew preset, whose model may be a Claude alias that only the gateway
-   *    turns into the connection's own;
-   *  - a worker on an env of its own (a retry on the director's provider),
-   *    which is not the workers' connection;
-   *  - a worker without Bash, such as a read-only reviewer: Codex reads files
-   *    through its shell, so it could not open one;
+   * Three stay with Claude Code even on a Codex connection:
+   *
+   *  - in a project that denies Bash: Codex reads files through its shell, so
+   *    it could not open one, and the human's rule is not ours to relax;
+   *  - a reviewer in a project that asks about Bash: every look at a file would
+   *    raise a card, and an "always" there would free the workers' Bash too;
    *  - a session Claude Code started, which only Claude Code can continue.
    */
-  private codexFor(w: WorkerRuntime, resumeSessionId?: string, overrides?: WorkerOverrides) {
-    if (overrides?.env || overrides?.crewPresetId || (resumeSessionId && w.engine !== 'codex')) return undefined;
-    if ({ ...this.meta.toolPolicy, ...overrides?.toolPolicy }.Bash === 'deny') return undefined;
-    return this.agentEnv.workerCodex;
+  private codexFor(w: WorkerRuntime, resumeSessionId?: string, overrides?: WorkerOverrides): CodexRoute | undefined {
+    if (resumeSessionId && w.engine !== 'codex') return undefined;
+    if (this.meta.toolPolicy?.Bash === 'deny') return undefined;
+    // A role that is denied the shell but may edit is neither a reader nor a worker Codex can be.
+    if (overrides?.toolPolicy?.Bash === 'deny' && !readsOnly(overrides.toolPolicy)) return undefined;
+    if (readsOnly(overrides?.toolPolicy) && (this.meta.toolPolicy?.Bash ?? 'allow') !== 'allow') return undefined;
+    return (overrides?.env ?? this.agentEnv.worker).codex;
   }
 
   /**
@@ -2749,6 +2800,18 @@ export class MissionRun {
     };
   }
 
+  /** What a worker was launched with, for one whose record outlived the process that launched it. */
+  private rebuiltOverrides(w: WorkerRuntime): WorkerOverrides | undefined {
+    const preset = this.overridesForPreset(w.crewPresetId);
+    if (!w.onDirector) return preset;
+    // As askFallback launched it: the job's own limits, on the director's connection.
+    return {
+      env: this.agentEnv.director, model: this.meta.directorModel || undefined, priceRole: 'director',
+      toolPolicy: preset?.toolPolicy, noBrowser: preset?.noBrowser, crewPresetId: w.crewPresetId,
+      reason: 'follow-up on the director\'s provider',
+    };
+  }
+
   /**
    * The commit a review is measured from: the mission's base, which is also
    * what the deck diffs against, so the hash covers exactly the change the
@@ -2900,8 +2963,11 @@ export class MissionRun {
       // No verdict line is not a pass. The reviewer may have run out of turns
       // or answered in prose; either way nobody has said this diff is good,
       // and the gate must not treat silence as consent.
-      pass: parsed?.pass ?? false,
-      findings: parsed?.findings
+      // Nor is one from a review that then broke off: it had not finished looking.
+      pass: parsed?.pass === true && !outcome?.isError,
+      findings: parsed?.pass && outcome?.isError
+        ? `${preset.name} wrote PASS, but its review then ended with an error, so this counts as a FAIL.\n\n${outcome.report}`
+        : parsed?.findings
         ?? `${preset.name} never stated a verdict. Its report ended without the required ` +
            `\`VERDICT: PASS\`/\`VERDICT: FAIL\` line, so this counts as a FAIL.` +
            (outcome?.report ? `\n\nWhat it did report:\n${outcome.report}` : ''),
@@ -2978,7 +3044,7 @@ export class MissionRun {
     // director a worker that may now write, on whatever model the run's
     // workers use — the restriction would quietly expire at the first
     // follow-up question.
-    const run = this.launchWorker(worker_id, message, w.sessionId, w.overrides ?? this.overridesForPreset(w.crewPresetId));
+    const run = this.launchWorker(worker_id, message, w.sessionId, w.overrides ?? this.rebuiltOverrides(w));
     await run.promise;
     return `${this.reportLine(run)}${this.costFooter()}`;
   }
