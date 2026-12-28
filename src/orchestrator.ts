@@ -160,6 +160,22 @@ function sumUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
   };
 }
 
+/**
+ * What a session has used in all, from an SDK result: every model's share,
+ * with the calls that are never streamed, such as the summary of a web page.
+ * Like the SDK's dollars it counts from the start of the `query()` call, also
+ * for a resumed session (measured), where `usage` is the last turn's alone.
+ */
+export function sessionUsage(result: Record<string, unknown>): Record<string, number> {
+  const all = Object.values((result.modelUsage ?? {}) as Record<string, Record<string, unknown>>);
+  if (!all.length) return (result.usage ?? {}) as Record<string, number>;
+  const sum = (k: string) => all.reduce((n, u) => n + (typeof u[k] === 'number' ? u[k] as number : 0), 0);
+  return {
+    input_tokens: sum('inputTokens'), output_tokens: sum('outputTokens'),
+    cache_read_input_tokens: sum('cacheReadInputTokens'), cache_creation_input_tokens: sum('cacheCreationInputTokens'),
+  };
+}
+
 /** One answer of a model as it streams in, and what of it is counted already. */
 interface StreamedAnswer { start: Record<string, unknown>; counted: TokenUsage; usd: number; closed?: true }
 
@@ -1011,7 +1027,7 @@ export class MissionRun {
   private ledgerBaseline: TokenUsage | null = null;
   /** The piles `meta.costUsd` is the sum of — see RunMeta.costParts. */
   private costParts: { native: number; rated: number };
-  /** What each metered agent has used since its last result, all of it in the run's totals already. */
+  /** What each metered agent has used since it was started, all of it in the run's totals already. */
   private metered = new Map<string, { usage: TokenUsage; usd: number }>();
   /** The answer each metered agent is giving, by agent and the subagent it comes from. */
   private streaming = new Map<string, StreamedAnswer>();
@@ -1488,8 +1504,7 @@ export class MissionRun {
           const total = m.total_cost_usd as number | undefined;
           if (this.agentEnv.director.direct) {
             this.turns++;
-            this.meterResult('director', m.usage, this.prices.director);
-            this.metered.delete('director');
+            this.meterResult('director', sessionUsage(m), this.prices.director);
           } else if (typeof total === 'number') {
             // Usage first: addCost emits the `cost` event carrying it, so
             // folding it in afterwards ships a snapshot one turn stale — the
@@ -1548,6 +1563,7 @@ export class MissionRun {
       if (this.capTimer) clearInterval(this.capTimer);
       this.cancelAllAsks();
       this.meterUnfinished('director', this.prices.director);
+      this.metered.delete('director');
       this.interimUsage = emptyUsage();
       // "Always allow" makes the SDK write .claude/settings.local.json into the
       // mission folder, which appears only once a grant happens — so this runs
@@ -1843,7 +1859,7 @@ export class MissionRun {
     return usd;
   }
 
-  /** An agent's own total since its last result: only what is not counted yet is added. */
+  /** An agent's own total since it was started: only what is not counted yet is added. */
   private meterResult(agent: string, raw: unknown, price?: ModelPrice): void {
     this.meta.turns = this.turns;
     this.meter(agent, usageSince(this.metered.get(agent)?.usage ?? emptyUsage(), normalizeUsage(raw)), price);
@@ -2641,7 +2657,7 @@ export class MissionRun {
           // usage, so usage has to be current before it is emitted.
           // A worker retried on the director's provider is priced with the
           // director's rates: the tokens went through that gateway.
-          if (metered) this.meterResult(workerId, m.usage, price);
+          if (metered) this.meterResult(workerId, codex ? m.usage : sessionUsage(m), price);
           else {
             this.addUsage(m.usage, overrides?.priceRole ?? 'worker',
               overrides?.nativeCost === true || overrides?.ownProvider === true, overrides?.nativeCost ? undefined : price);

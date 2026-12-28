@@ -136,7 +136,7 @@ export async function generateRunTitle(
         if (typeof cost === 'number') billed = cost;
       } else if (m.type === 'result') {
         if (typeof m.total_cost_usd === 'number') costUsd = m.total_cost_usd;
-        if (codex || agentEnv.direct) usage = m.usage;
+        if (codex || agentEnv.direct) usage = m.usage; // one call, so its own usage is all of it
         if (codex && !m.is_error) text = String(m.result ?? ''); // its last words, without what came before them
         if (m.is_error) { console.warn(`[title] model returned an error: ${String(m.result ?? m.subtype ?? '').slice(0, 200)}`); return null; }
       }

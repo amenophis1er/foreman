@@ -5,6 +5,7 @@ import path from 'node:path';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import {
+  sessionUsage,
   DEFAULT_REPEAT_LIMIT, DIRECTOR_CHARTER, MissionRun, RECENT_LINES, WORKER_CHARTER, WORK_DIR, accumulateUsage,
   activityHint, ensureIgnoreLines, loopingWorkerReport,
   stalledWorkerReport, workerStatusBlock,
@@ -1032,6 +1033,18 @@ test('a direct agent is counted answer by answer, and its result adds only what 
   run.meterResult('worker-1', { input_tokens: 300, output_tokens: 35 }, RATES);
   assert.deepEqual([run.meta.usage?.inputTokens, run.meta.usage?.outputTokens], [301, 36]);
   assert.ok(Math.abs(run.meta.costUsd - before - 5 * RATES.output) < 1e-12);
+});
+
+test('a result counts the calls that were never streamed, over more than one turn', () => {
+  const { run } = meteredRun({ costBasis: 'priced' });
+  const model = (inputTokens: number) => ({ inputTokens, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 });
+  answer(run, 'director', {}, { input_tokens: 100 }, RATES);
+  run.meterResult('director', sessionUsage({ usage: { input_tokens: 100 }, modelUsage: { main: model(100), small: model(7) } }), RATES);
+  assert.equal(run.meta.usage?.inputTokens, 107);
+  answer(run, 'director', {}, { input_tokens: 50 }, RATES);
+  run.meterResult('director', sessionUsage({ usage: { input_tokens: 50 }, modelUsage: { main: model(150), small: model(7) } }), RATES);
+  assert.equal(run.meta.usage?.inputTokens, 157);
+  assert.deepEqual(sessionUsage({ usage: { input_tokens: 3 } }), { input_tokens: 3 }, 'without a breakdown, what there is');
 });
 
 test('an answer that breaks off is counted by what it was asked with', () => {

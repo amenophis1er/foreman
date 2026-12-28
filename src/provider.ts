@@ -537,6 +537,9 @@ export function providerEnv(p: ResolvedProvider, gatewayUrl?: string): AgentEnv 
     env.ANTHROPIC_AUTH_TOKEN = p.apiKey;
     env.ANTHROPIC_API_KEY = '';
     env.ANTHROPIC_BASE_URL = p.upstreamUrl;
+    // Claude Code names every session with a call of its own. Nobody sees the
+    // name in Foreman, and the server bills the call.
+    env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE = '1';
     pinAliases(env, p.model);
   } else {
     // Gateway wires. Every ambient credential is displaced by an explicit one
