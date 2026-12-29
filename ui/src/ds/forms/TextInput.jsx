@@ -1,13 +1,14 @@
 import React from 'react';
 
 /** Single-line input: card surface, strong hairline, 6px radius. Mono for paths and ids. `prefix` renders a fixed glyph inside the box (`$`). */
-export function TextInput({ value, onChange, placeholder, type = 'text', min, max, step, width, mono, prefix, autoFocus, onKeyDown, style }) {
+export function TextInput({ value, onChange, placeholder, type = 'text', min, max, step, width, mono, prefix, autoFocus, autoComplete, onKeyDown, style }) {
   const input = (
     <input
       type={type}
       min={min} max={max} step={step}
       value={value}
       autoFocus={autoFocus}
+      autoComplete={autoComplete}
       placeholder={placeholder}
       onKeyDown={onKeyDown}
       onChange={(e) => onChange?.(type === 'number' ? Number(e.target.value) : e.target.value)}

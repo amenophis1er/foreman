@@ -7,7 +7,7 @@
  * key was rebuilt per project, a role pointed at a magic id that existed only
  * while detected, and nothing could notice that a run's provider had changed
  * underneath it. A connection is that missing identity, and nothing more:
- * everything below `resolveProvider()` — wires, gateways, owned config dirs,
+ * everything below `resolveProvider()` — wires, owned config dirs,
  * `providerEnv` — is untouched by this module, on purpose. It decides which
  * ref to resolve, never how.
  *
@@ -22,10 +22,10 @@
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { defaultInstance, discoverInstances } from './instance.js';
 import { ANTHROPIC_MODELS } from './anthropic-models.js';
-import { codexHome } from './codex.js';
+import { codexHome, codexHomeUsed } from './codex.js';
 import { discoverOllama, ollamaHost, ollamaProvider } from './ollama.js';
 import { dirHasCredentials } from './preflight.js';
 import { normalizeOpenAiBaseUrl, providerOf } from './provider.js';
@@ -70,14 +70,15 @@ export function parseProvider(v: unknown): ProviderRef | null | string {
       return { kind: 'anthropic-api', id: str('id') ?? newProviderId(), apiKeyEnv, model: str('model') };
     }
     case 'codex':
+      if (str('upstreamUrl')) return 'a Codex connection cannot name a server of its own';
       return {
         kind: 'codex', id: str('id') ?? newProviderId(),
-        codexHome: str('codexHome'), upstreamUrl: str('upstreamUrl'), model: str('model'),
+        codexHome: str('codexHome'), model: str('model'),
       };
     case 'openai-compatible': {
       const baseUrl = str('baseUrl');
       if (!baseUrl) return 'openai-compatible needs baseUrl';
-      // Reject a URL the gateway would choke on before it reaches a run,
+      // Reject a URL an agent would choke on before it reaches a run,
       // rather than after the agent's first call fails.
       try {
         new URL(normalizeOpenAiBaseUrl(baseUrl));
@@ -284,7 +285,7 @@ export interface DeviceFacts {
    * `~/.claude` explicitly — see {@link claudeIdentity}.
    */
   claudeDefault: { dir: string; configured: boolean };
-  /** Codex home, when it holds an `auth.json` — stale or not. */
+  /** Codex home, when Codex has been set up in it — signed in or not. */
   codexHome: string | null;
   /** Host of a local Ollama that answered, or null. */
   ollamaHost: string | null;
@@ -319,16 +320,16 @@ let factsMemo: { facts: Promise<DeviceFacts>; at: number } | null = null;
 
 async function gatherFacts(): Promise<DeviceFacts> {
   const home = codexHome();
-  const [instances, codexAuth, ollama] = await Promise.all([
+  const [instances, codexUsed, ollama] = await Promise.all([
     discoverInstances(dirHasCredentials).catch(() => []),
-    stat(path.join(home, 'auth.json')).then(() => true, () => false),
+    codexHomeUsed(home),
     // Its own timeout bounds this; Ollama down is the slowest answer here.
     discoverOllama().catch(() => null),
   ]);
   return {
     claudeDirs: instances.map((i) => i.configDir),
     claudeDefault: claudeDefault(),
-    codexHome: codexAuth ? home : null,
+    codexHome: codexUsed ? home : null,
     ollamaHost: ollama ? ollamaHost() : null,
   };
 }
@@ -472,7 +473,7 @@ export function findConnection(id: string, connections: Connection[]): Connectio
  *    and the executable. An unconfigured default and an explicit `~/.claude`
  *    are different — resolution leaves the first unset, and on macOS that
  *    selects a different Keychain login.
- *  - `codex`: the home (its `auth.json` is the credential) and upstream.
+ *  - `codex`: the home (its login is the credential) and upstream.
  *  - `openai-compatible`: the normalized base URL, plus the credential when
  *    the endpoint takes one — two OpenRouter connections with different keys
  *    are two accounts, and merging them would bill the wrong one.
@@ -855,7 +856,7 @@ export function runsHolding(
 /**
  * Why this model cannot run on this wire: an id from Foreman's own Anthropic
  * catalogue — an alias like `fable`, or the claude-* id behind it — chosen
- * for a role that runs through a gateway. The SDK resolves the alias to a
+ * for a role on another server. The SDK resolves the alias to a
  * claude-* id and the upstream has never heard of it, so the mission dies on
  * the endpoint's own 400 two turns in ("The 'claude-fable-5-1' model is not
  * supported when using Codex with a ChatGPT account"). Asked at dispatch

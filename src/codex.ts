@@ -1,54 +1,16 @@
 /**
- * Codex credentials — read what `codex login` already wrote, refresh it when
- * stale, never mint one ourselves.
+ * What Foreman knows of the installed Codex, all of it asked of Codex itself
+ * through yoke: whether it is there, signed in, and which models it offers.
  *
- * The standing rule (provider-model.md §5): Foreman is on the machine where
- * `codex login` already ran, so it reads `~/.codex/auth.json` the way
- * `provider.ts` reads a Claude Code install's own store. It does not
- * reimplement OpenAI's OAuth flow, does not open a browser, and does not walk
- * a device-code dance — the only network call this module makes is a
- * refresh-token grant against a token that is already on disk.
- *
- * `auth.json` is Codex's file, not ours. A refresh rotates `refresh_token`
- * (single-use — the old one stops working the instant a new one is issued),
- * so the write-back must replace only the `tokens` field and leave everything
- * else — `auth_mode`, `OPENAI_API_KEY`, whatever future field Codex adds —
- * exactly as Codex left it. Losing an unrecognised field here would silently
- * corrupt the CLI's own login the next time it runs.
+ * Foreman never opens the file Codex keeps its login in, nor renews that
+ * login. A renewal token works once, so two programs renewing the same one
+ * sign each other out, which is what used to happen.
  */
 import os from 'node:os';
 import path from 'node:path';
-import crypto from 'node:crypto';
-import { readFile, writeFile, rename } from 'node:fs/promises';
-
-/** Matches the shape `codex login` writes to `auth.json`. */
-export interface CodexAuth {
-  auth_mode: string;
-  OPENAI_API_KEY: string | null;
-  tokens?: {
-    id_token?: string;
-    access_token?: string;
-    refresh_token?: string;
-    account_id?: string;
-  };
-  last_refresh?: string;
-  /** Anything else Codex ever adds. Preserved verbatim on write-back. */
-  [key: string]: unknown;
-}
-
-/** One entry from `models_cache.json` — Codex's own catalogue, not ours. */
-interface CodexModelsCache {
-  fetched_at?: string;
-  etag?: string;
-  client_version?: string;
-  models?: Array<{ slug?: string; [key: string]: unknown }>;
-}
-
-const TOKEN_URL = 'https://auth.openai.com/oauth/token';
-const CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
-
-/** Default staleness window: refresh proactively rather than on first 401. */
-const DEFAULT_MAX_AGE_MS = 25 * 60 * 1000;
+import { mkdir, stat } from 'node:fs/promises';
+import { CODEX_REROUTING, signInCodex } from './codex-key.js';
+import { loadYoke, type Yoke } from './yoke-worker.js';
 
 /** The Codex CLI's home: `CODEX_HOME`, then `~/.codex`. */
 export function codexHome(override?: string): string {
@@ -56,176 +18,111 @@ export function codexHome(override?: string): string {
   return raw ? raw : path.join(os.homedir(), '.codex');
 }
 
-/**
- * Reads and parses `auth.json`. Null covers every ordinary "not usable" case
- * — no install, no login, a file mid-write, a shape we don't recognise — on
- * purpose: a missing Codex install is a fact about the machine, not an error
- * to surface with a stack trace. Never includes file contents in what it
- * throws or logs, since that file holds live tokens.
- */
-export async function readCodexAuth(home: string): Promise<CodexAuth | null> {
-  const file = path.join(home, 'auth.json');
-  let raw: string;
-  try {
-    raw = await readFile(file, 'utf8');
-  } catch {
-    return null;
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  if (!parsed || typeof parsed !== 'object') return null;
-  const auth = parsed as CodexAuth;
-  // Usable means: something we can actually authenticate a request with.
-  if (!auth.OPENAI_API_KEY && !auth.tokens?.access_token) return null;
-  return auth;
+/** Whether Codex has been set up in this home. Only that its files are there; none is opened. */
+export async function codexHomeUsed(home: string): Promise<boolean> {
+  const found = await Promise.all(['auth.json', 'config.toml'].map((name) => stat(path.join(home, name)).then(() => true, () => false)));
+  return found.includes(true);
 }
 
-/** Whether `auth.json`'s `last_refresh` is old enough to refresh proactively. */
-export function isStale(auth: CodexAuth, maxAgeMs = DEFAULT_MAX_AGE_MS): boolean {
-  const last = auth.last_refresh ? Date.parse(auth.last_refresh) : NaN;
-  if (Number.isNaN(last)) return true; // no timestamp we trust — treat as stale
-  return Date.now() - last >= maxAgeMs;
+export interface CodexStatus {
+  /** `no-codex`: missing, or one that cannot be used. `stale-login`: there, and not signed in. */
+  state: 'ok' | 'no-codex' | 'stale-login';
+  /** Why not, with what to do. Never a secret. */
+  detail?: string;
+  /** What the sign-in offers, in Codex's own order. */
+  models: string[];
 }
 
-type FetchLike = typeof fetch;
+export interface CodexStatusOptions {
+  /** An OpenAI key: the home is Foreman's own, and is signed in with it. */
+  key?: string;
+  /** The oldest answer that will do. Asking takes about two seconds. */
+  maxAgeMs?: number;
+  load?: () => Promise<Yoke>;
+}
 
-/**
- * Refreshes an OAuth-mode login and persists the rotated refresh token.
- *
- * Returns null on any failure — no network, no refresh token to send, a
- * non-2xx response, an unparsable body — rather than throwing, matching every
- * other function here: a refresh failure means "fall back to what's on disk
- * (or fail preflight)", not a crash.
- *
- * The write-back is tmp-file + rename (atomic on the same filesystem, which a
- * sibling temp file always is) and starts from the file's *current* on-disk
- * content re-read fresh, not the `auth` passed in — so a field Codex itself
- * changed between our read and our refresh isn't clobbered by a stale copy.
- * Only `tokens` and `last_refresh` are touched.
- */
-export function refreshCodexAuth(
-  home: string,
-  auth: CodexAuth,
-  fetchImpl: FetchLike = fetch,
-): Promise<CodexAuth | null> {
-  const key = path.resolve(home);
-  const task = (refreshChains.get(key) ?? Promise.resolve()).then(async () => {
-    // Whoever was ahead of us in the chain may already have spent the refresh
-    // token we were handed. Sending it again would fail at best — and a grant
-    // server that treats reuse as theft revokes the whole login. What they
-    // wrote is newer than our copy, so it is the answer.
-    const sent = auth.tokens?.refresh_token;
-    const onDisk = sent ? await readCodexAuth(home) : null;
-    const now = onDisk?.tokens?.refresh_token;
-    if (onDisk && now && now !== sent) return onDisk;
-    return refreshOnce(home, auth, fetchImpl);
+type Found = CodexStatus & { path?: string };
+
+/** An answer that is good stays so for a while; a bad one is soon asked again, as someone may be fixing it. */
+const GOOD_MS = 10 * 60_000;
+const BAD_MS = 30_000;
+const TIMEOUT_MS = 20_000;
+const MODELS_MS = 8_000;
+
+interface Asked { at: number; found: Promise<Found>; good?: boolean; last?: Found }
+const asked = new Map<string, Asked>();
+
+/** The answer of at most this age, asked for when there is none. */
+function entryFor(home: string, { key, maxAgeMs, load = loadYoke }: CodexStatusOptions): Asked {
+  const id = `${key ? 'key' : 'login'} ${home}`;
+  const had = asked.get(id);
+  // One still being asked is shared, unless the caller wants an answer from now.
+  if (had && maxAgeMs !== 0 && Date.now() - had.at <= (maxAgeMs ?? (had.good === false ? BAD_MS : GOOD_MS))) return had;
+  const fresh: Asked = { at: Date.now(), found: ask(home, Boolean(key), load), last: had?.last };
+  void fresh.found.then((f) => {
+    fresh.last = f;
+    fresh.good = f.state === 'ok' && (Boolean(key) || f.models.length > 0);
   });
-  refreshChains.set(key, task.catch(() => {}));
-  return task;
+  asked.set(id, fresh);
+  return fresh;
+}
+
+/** Whether the Codex of this home can be used. Never throws. */
+export async function codexStatus(home: string, options: CodexStatusOptions = {}): Promise<CodexStatus> {
+  const { path: executable, ...status } = await entryFor(home, options).found;
+  if (!options.key || status.state !== 'ok' || !executable) return status;
+  // Each time: it costs nothing when done already, and removing the key undoes it.
+  const refused = await signInCodex(executable, home, options.key);
+  return refused ? { state: 'stale-login', detail: refused, models: [] } : status;
 }
 
 /**
- * Refreshes, one at a time per Codex home. The rotated refresh token is
- * single-use, and two resolutions racing (a director and its workers resolving
- * the same Codex connection at dispatch, or a Test click beside a resume) would
- * otherwise both send the same token: one wins, the other is refused, and with
- * reuse detection the winner's new token can be revoked too — a dead login
- * nobody touched. In-process only; Codex's own CLI is a separate writer, which
- * the re-read in {@link refreshOnce} already tolerates.
+ * The same for a page or a start-up that must not wait: the last answer, while
+ * a new one is asked for behind it. Without one it waits, but not for long.
  */
-const refreshChains = new Map<string, Promise<unknown>>();
-
-async function refreshOnce(
-  home: string,
-  auth: CodexAuth,
-  fetchImpl: FetchLike,
-): Promise<CodexAuth | null> {
-  const refreshToken = auth.tokens?.refresh_token;
-  if (!refreshToken) return null;
-
-  let body: { access_token?: string; id_token?: string; refresh_token?: string };
-  try {
-    const res = await fetchImpl(TOKEN_URL, {
-      method: 'POST',
-      // Bounded: a resolution or a health check waits on this, and so does
-      // every other refresh of this home queued behind it.
-      signal: AbortSignal.timeout(10_000),
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        client_id: CLIENT_ID,
-        grant_type: 'refresh_token',
-        refresh_token: refreshToken,
-      }),
-    });
-    if (!res.ok) return null;
-    body = (await res.json()) as typeof body;
-  } catch {
-    return null;
-  }
-  if (!body.access_token) return null;
-
-  const file = path.join(home, 'auth.json');
-  // Re-read the file on disk rather than trusting the caller's copy: this is
-  // the only place we write, so it's the only place that can silently drop a
-  // field Codex wrote in the meantime.
-  const current = (await readCodexAuth(home)) ?? auth;
-  const updated: CodexAuth = {
-    ...current,
-    tokens: {
-      ...current.tokens,
-      access_token: body.access_token,
-      id_token: body.id_token ?? current.tokens?.id_token,
-      // The refresh token Codex returns is single-use; if the response omits
-      // one (shouldn't happen, but the API is someone else's), keep the old
-      // one rather than nulling out the only credential we could refresh with
-      // next time.
-      refresh_token: body.refresh_token ?? current.tokens?.refresh_token,
-    },
-    last_refresh: new Date().toISOString(),
-  };
-
-  const tmp = path.join(home, `.auth.${crypto.randomBytes(4).toString('hex')}.tmp`);
-  try {
-    await writeFile(tmp, JSON.stringify(updated, null, 2));
-    await rename(tmp, file);
-  } catch {
-    return null;
-  }
-  return updated;
+export async function codexStatusSoon(home: string, options: Omit<CodexStatusOptions, 'key'> & { waitMs?: number } = {}): Promise<CodexStatus> {
+  const { found, last } = entryFor(home, options);
+  if (last && options.waitMs === undefined) return last;
+  return within(options.waitMs ?? 3000, found, last ?? { state: 'no-codex', detail: 'Codex has not answered yet', models: [] });
 }
 
-/**
- * Model ids from `models_cache.json` — Codex's own list, so the picker never
- * drifts from what the install actually has. Empty array (never a throw) if
- * the file is absent, unparsable, or shaped differently than expected: an
- * empty picker is an ordinary state, a crashed preflight is not.
- */
-export async function codexModels(home: string): Promise<string[]> {
-  const file = path.join(home, 'models_cache.json');
-  let raw: string;
+async function ask(home: string, keyed: boolean, load: () => Promise<Yoke>): Promise<Found> {
   try {
-    raw = await readFile(file, 'utf8');
-  } catch {
-    return [];
+    return await within(TIMEOUT_MS + MODELS_MS, look(home, keyed, load), { state: 'no-codex', detail: 'Codex did not answer', models: [] });
+  } catch (err) {
+    return { state: 'no-codex', detail: err instanceof Error ? err.message : String(err), models: [] };
   }
-  try {
-    const parsed = JSON.parse(raw) as CodexModelsCache;
-    const models = parsed.models;
-    if (!Array.isArray(models)) return [];
-    return models
-      // Codex marks internal entries `visibility: "hide"` — `gpt-reserve` and
-      // `codex-auto-review` on a current install. They are real ids the API
-      // would accept, which is exactly why they must not reach a picker: an
-      // operator choosing one has picked something the product never meant to
-      // offer. Anything without an explicit visibility is shown.
-      .filter((m) => m.visibility !== 'hide')
-      .map((m) => m.slug)
-      .filter((slug): slug is string => typeof slug === 'string' && slug.length > 0);
-  } catch {
-    return [];
+}
+
+/** What `asked` gives, or `otherwise` when it takes longer than `ms`. */
+async function within<T>(ms: number, asked: Promise<T>, otherwise: T): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<T>((resolve) => { timer = setTimeout(() => resolve(otherwise), ms); });
+  return Promise.race([asked, late]).finally(() => clearTimeout(timer));
+}
+
+async function look(home: string, keyed: boolean, load: () => Promise<Yoke>): Promise<Found> {
+  const no = (detail: string): Found => ({ state: 'no-codex', detail, models: [] });
+  const yoke = await load();
+  if (keyed) await mkdir(home, { recursive: true });
+  const env = { ...CODEX_REROUTING, CODEX_HOME: home };
+  const codex = (await yoke.detect({ env })).find((a) => a.id === 'codex');
+  if (!codex) return no('Codex is not installed — install it, then run `codex login`');
+  // Not `versionIs`: an early build of the tested version is older, and good enough.
+  if (!codex.can.readOnly || !codex.can.mcpServers || !codex.can.send) return no('this yoke is too old: it needs read-only runs, MCP servers and messages during a run');
+  if (codex.can.gate !== 'every-call') return no(`Codex ${codex.version} does not ask about every call — update it to ${codex.testedVersion} or later`);
+  if (keyed) return { state: 'ok', models: [], path: codex.path };
+  if (!codex.signedIn) {
+    const which = home === path.join(os.homedir(), '.codex') ? '' : `CODEX_HOME=${home} `;
+    return { state: 'stale-login', detail: `Codex is not signed in — run \`${which}codex login\``, models: [] };
   }
+  // A list that is slow or fails is no reason not to run on it: it is left empty, and asked for again soon.
+  const listed = yoke.runner('codex', { app: { name: 'foreman', title: 'Foreman' }, env }).models().catch(() => []);
+  const models = await within(MODELS_MS, listed, []);
+  return { state: 'ok', models: models.map((m) => m.id), path: codex.path };
+}
+
+/** Test seam: forget what was asked. */
+export function resetCodexStatus(): void {
+  asked.clear();
 }

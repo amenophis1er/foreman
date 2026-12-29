@@ -6,8 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  OPENAI_PRICES_VERIFIED, isOpenAiHost, openaiPrice, openaiPriceNote,
-} from './openai-prices.js';
+  OPENAI_PRICES_VERIFIED, isOpenAiHost, openaiPrice, openaiPriceNote, openaiWritesText } from './openai-prices.js';
 import { priceUsage } from './prices.js';
 
 test('list prices are stored per token, straight from the per-million figures', () => {
@@ -55,4 +54,11 @@ test('the picker note names the source and the day it was checked', () => {
   assert.match(note, /^\$2\.50 in \/ \$15\.00 out per million tokens/);
   assert.match(note, new RegExp(`verified ${OPENAI_PRICES_VERIFIED}$`));
   assert.equal(openaiPriceNote('gpt-7'), null);
+});
+
+test('models that cannot do an agent\'s work are told apart by name', () => {
+  for (const id of ['gpt-audio-mini', 'gpt-realtime-2.1', 'gpt-live-1', 'gpt-4o-mini-transcribe', 'gpt-4o-mini-tts', 'tts-1-hd', 'whisper-1', 'gpt-image-2', 'text-embedding-3-large', 'omni-moderation-latest']) {
+    assert.equal(openaiWritesText(id), false, id);
+  }
+  for (const id of ['gpt-5.6-luna', 'gpt-5.3-codex', 'gpt-6.3-astra', 'gpt-4.1-mini', 'chat-latest']) assert.equal(openaiWritesText(id), true, id);
 });

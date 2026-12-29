@@ -12,12 +12,14 @@ import {
   DEFAULT_ASK_TIMEOUT_MS, armAskTimeout, unattendedAnswer, unattendedDenyMessage,
   tokenCapLabel, stopReasonOf, budgetWarnDue, doneAtCap, renderDeckDiff,
 } from './orchestrator.js';
+import { sessionUsage } from './session-count.js';
 import { makePolicy, type PendingPermission } from './policy.js';
 import { REVIEWER_TOOL_POLICY, reviewBlockers, type CrewPreset } from './crew.js';
 import { captureBaseline } from './deck.js';
 import { changeFingerprint } from './gitwork.js';
 import type { CanUseTool } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentEnv } from './provider.js';
+import type { ModelPrice } from './prices.js';
 import type { RunMeta, ToolPolicy } from './types.js';
 
 function meta(over: Partial<RunMeta> = {}): RunMeta {
@@ -218,7 +220,7 @@ test('each turn is billed for its own tokens, never for the running total', () =
 
 test('the SDK figure is ignored for a role Foreman prices itself', () => {
   // The double-count trap. The SDK prices every response with Anthropic's
-  // table, so on a gateway role its number is fiction; adding it to a total
+  // table, so on another server its number is fiction; adding it to a total
   // computed from the endpoint's own rates would corrupt the honest figure.
   const run = new MissionRun(meta({ costBasis: 'priced' }), () => {}, () => {}, noopAgentEnv,
     { director: RATES }) as unknown as {
@@ -234,8 +236,8 @@ test('the SDK figure is ignored for a role Foreman prices itself', () => {
 
 test('a role with no published rates still uses the SDK figure', () => {
   // An Anthropic-native role: the SDK's number is the real one, and Foreman
-  // must not stop trusting it just because the other half of the run is on a
-  // gateway.
+  // must not stop trusting it just because the other half of the run is on
+  // another server.
   const run = new MissionRun(meta({ costBasis: 'priced' }), () => {}, () => {}, noopAgentEnv,
     { worker: RATES }) as unknown as {
       addCost(usd: number | undefined, role?: string): void; meta: RunMeta;
@@ -256,7 +258,7 @@ test('a mixed run bills each role with its own rates', () => {
   assert.ok(Math.abs(run.meta.costUsd - 0.011) < 1e-9, `got ${run.meta.costUsd}`);
 });
 
-test('a priced gateway run still arms the budget cap', () => {
+test('a priced run on another server still arms the budget cap', () => {
   // The point of pricing it: a real figure is a figure the cap may act on.
   const events: Array<{ event: string; data: any }> = [];
   const run = new MissionRun(
@@ -1003,53 +1005,121 @@ test('a real repeat still fires through the same path', () => {
 // An upstream that states its own cost outranks the rated figure
 // ---------------------------------------------------------------------------
 
-test('a ledger-reported cost replaces the rated cost for gateway tokens and arms the cap', async () => {
+type Metered = {
+  meterStream(agent: string, m: Record<string, unknown>, price?: ModelPrice): void;
+  meterHelper(agent: string, m: Record<string, unknown>, price?: ModelPrice): void;
+  meterResult(agent: string, raw: unknown, price?: ModelPrice): void;
+  addCost(usd: number, role?: string): void; interrupt(): Promise<void>; meta: RunMeta;
+};
+const answer = (run: Metered, agent: string, start: object, delta: object, price?: ModelPrice, parent: string | null = null) => {
+  run.meterStream(agent, { parent_tool_use_id: parent, event: { type: 'message_start', message: { usage: start } } }, price);
+  run.meterStream(agent, { parent_tool_use_id: parent, event: { type: 'message_delta', usage: delta } }, price);
+};
+const meteredRun = (m: Partial<RunMeta> = {}) => {
   const events: Array<{ event: string; data: any }> = [];
-  let ledgerCost: number | undefined;
-  const run = new MissionRun(
-    meta({ costBasis: 'unpriced', budgetUsd: 5 }), (event, data) => events.push({ event, data }), () => {},
-    noopAgentEnv, { worker: { input: 0.000002, output: 0.00001 } },
-    { key: 'r.0', roles: { director: false, worker: true }, read: async () => ({
-      inputTokens: 1000, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, calls: 1, costUsd: ledgerCost,
-    }) },
-  ) as unknown as {
-    addUsage(raw: unknown, role?: string): void; addCost(usd: number, role?: string): void;
-    pollLedger(): Promise<void>; meta: RunMeta;
-  };
+  const run = new MissionRun(meta(m), (event, data) => events.push({ event, data }), () => {}, noopAgentEnv) as unknown as Metered;
+  return { run, events };
+};
 
-  // Rated path first: worker tokens priced from the table.
-  run.addUsage({ input_tokens: 1000 }, 'worker');
-  assert.ok(Math.abs(run.meta.costUsd - 0.002) < 1e-9);
-  assert.equal(run.meta.costBasis, 'unpriced', 'a rated figure alone does not change the recorded basis here');
-
-  // Then the upstream states what it actually charged for the same tokens.
-  ledgerCost = 0.0031;
-  await run.pollLedger();
-  assert.ok(Math.abs(run.meta.costUsd - 0.0031) < 1e-9, `the bill-sender's figure replaces the rated one, got ${run.meta.costUsd}`);
-  assert.equal(run.meta.costBasis, 'priced');
-  assert.ok(events.some((e) => e.event === 'settings_changed' && /now priced/.test(e.data.changes?.[0] ?? '')),
-    'the flip to priced is announced, because the dollar cap arms with it');
-  assert.deepEqual(run.meta.costParts, { native: 0, rated: 0.002, ledger: 0.0031 });
-
-  // Native (Anthropic) cost still adds on top; it prices different tokens.
-  run.addCost(0.5, 'director');
-  assert.ok(Math.abs(run.meta.costUsd - 0.5031) < 1e-9);
+test('a direct agent is counted answer by answer, and its result adds only what is missing', () => {
+  const { run } = meteredRun({ costBasis: 'priced' });
+  answer(run, 'worker-1', { input_tokens: 90, output_tokens: 0 }, { input_tokens: 100, output_tokens: 10 }, RATES);
+  assert.equal(run.meta.usage?.inputTokens, 100, 'the closing figure, not the opening one');
+  // Input tokens in the opening only; two agents and a subagent at once.
+  answer(run, 'worker-1', { input_tokens: 200 }, { input_tokens: null, output_tokens: 20 }, RATES, 'task-1');
+  answer(run, 'worker-2', { input_tokens: 1 }, { output_tokens: 1 }, RATES);
+  assert.equal(run.meta.usage?.inputTokens, 301);
+  const before = run.meta.costUsd;
+  assert.ok(before > 0);
+  run.meterResult('worker-1', { input_tokens: 300, output_tokens: 35 }, RATES);
+  assert.deepEqual([run.meta.usage?.inputTokens, run.meta.usage?.outputTokens], [301, 36]);
+  assert.ok(Math.abs(run.meta.costUsd - before - 5 * RATES.output) < 1e-12);
 });
 
-test('a resumed run adds this attempt’s ledger cost to what earlier attempts persisted', async () => {
-  const run = new MissionRun(
-    meta({ costBasis: 'priced', costUsd: 1.25, costParts: { native: 0.25, rated: 0, ledger: 1.0 } }),
-    () => {}, () => {}, noopAgentEnv, {},
-    { key: 'r.1', roles: { director: false, worker: true }, read: async () => ({
-      inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, calls: 1, costUsd: 0.4,
-    }) },
-  ) as unknown as { pollLedger(): Promise<void>; meta: RunMeta };
-  await run.pollLedger();
-  assert.ok(Math.abs(run.meta.costUsd - 1.65) < 1e-9, `0.25 native + (1.0 earlier + 0.4 now), got ${run.meta.costUsd}`);
+test('a result counts the calls that were never streamed, over more than one turn', () => {
+  const { run } = meteredRun({ costBasis: 'priced' });
+  const model = (inputTokens: number) => ({ inputTokens, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 });
+  answer(run, 'director', {}, { input_tokens: 100 }, RATES);
+  run.meterResult('director', sessionUsage({ usage: { input_tokens: 100 }, modelUsage: { main: model(100), small: model(7) } }), RATES);
+  assert.equal(run.meta.usage?.inputTokens, 107);
+  answer(run, 'director', {}, { input_tokens: 50 }, RATES);
+  run.meterResult('director', sessionUsage({ usage: { input_tokens: 50 }, modelUsage: { main: model(150), small: model(7) } }), RATES);
+  assert.equal(run.meta.usage?.inputTokens, 157);
+  assert.equal(sessionUsage({ usage: { input_tokens: 3 } }).input_tokens, 3, 'without a breakdown, what there is');
+});
+
+test('a subagent counts while it works, and exactly once its agent is done', () => {
+  const { run } = meteredRun({ costBasis: 'priced' });
+  const part = { type: 'assistant', parent_tool_use_id: 't', message: { id: 'a1', usage: { input_tokens: 1000 } } };
+  run.meterHelper('worker-1', part, RATES);
+  run.meterHelper('worker-1', part, RATES);
+  run.meterHelper('worker-1', { ...part, parent_tool_use_id: null, message: { ...part.message, id: 'a2' } }, RATES);
+  assert.equal(run.meta.usage?.inputTokens, 1000, 'once for an answer in two parts, and not for the agent itself');
+  assert.ok(run.meta.costUsd > 0, 'a budget sees it');
+  const cached = meteredRun({ costBasis: 'priced' }).run;
+  cached.meterHelper('worker-1', part, { ...RATES, cacheRead: RATES.input / 10 });
+  assert.ok(Math.abs(cached.meta.costUsd - run.meta.costUsd / 10) < 1e-9, 'never more than it can turn out to be');
+  // Most of it turns out to have come from the cache.
+  run.meterResult('worker-1', { input_tokens: 200, cache_read_input_tokens: 800, output_tokens: 10 }, RATES);
+  assert.deepEqual(run.meta.usage, { inputTokens: 200, outputTokens: 10, cacheReadTokens: 800, cacheWriteTokens: 0 });
+  const exact = meteredRun({ costBasis: 'priced' }).run;
+  exact.meterResult('worker-1', { input_tokens: 200, cache_read_input_tokens: 800, output_tokens: 10 }, RATES);
+  assert.ok(Math.abs(run.meta.costUsd - exact.meta.costUsd) < 1e-9);
+});
+
+test('an answer that breaks off is counted by what it was asked with', () => {
+  const { run } = meteredRun({ costBasis: 'priced' });
+  run.meterStream('worker-1', { event: { type: 'message_start', message: { usage: { input_tokens: 500 } } } }, RATES);
+  answer(run, 'worker-1', { input_tokens: 1 }, { input_tokens: 600, output_tokens: 5 }, RATES);
+  assert.equal(run.meta.usage?.inputTokens, 1100, 'the retry does not wipe it');
+  run.meterResult('worker-1', { input_tokens: 1100, output_tokens: 5 }, RATES);
+  assert.equal(run.meta.usage?.inputTokens, 1100, 'and one that ended is counted once');
+  run.meterResult('worker-1', { input_tokens: 1200, output_tokens: 5 }, RATES);
+  assert.equal(run.meta.usage?.inputTokens, 1200, 'nor does it hide what the total has beyond the stream');
+  // A subagent still answering is left alone when its agent starts another answer.
+  run.meterStream('worker-1', { parent_tool_use_id: 't', event: { type: 'message_start', message: { usage: { input_tokens: 50 } } } }, RATES);
+  answer(run, 'worker-1', {}, { input_tokens: 1 }, RATES);
+  run.meterStream('worker-1', { parent_tool_use_id: 't', event: { type: 'message_delta', usage: { input_tokens: 50 } } }, RATES);
+  assert.equal(run.meta.usage?.inputTokens, 1251);
+});
+
+test('what the server says an answer cost outranks its price list, and arms the cap', () => {
+  const { run, events } = meteredRun({ costBasis: 'unpriced', budgetUsd: 5 });
+  answer(run, 'director', {}, { input_tokens: 1000, output_tokens: 1, cost: 0.0031 }, RATES);
+  assert.ok(Math.abs(run.meta.costUsd - 0.0031) < 1e-12);
+  assert.equal(run.meta.costBasis, 'priced');
+  assert.ok(events.some((e) => e.event === 'settings_changed' && /now priced/.test(e.data.changes[0])));
+  // A later figure for the same answer replaces the first.
+  run.meterStream('director', { event: { type: 'message_delta', usage: { input_tokens: 1000, output_tokens: 1, cost: 0.004 } } }, RATES);
+  run.meterResult('director', { input_tokens: 1000, output_tokens: 1 }, RATES);
+  // Priced from the list first, billed less after: the bill replaces it.
+  answer(run, 'worker-1', {}, { input_tokens: 1000 }, RATES);
+  run.meterStream('worker-1', { event: { type: 'message_delta', usage: { input_tokens: 1000, cost: 0 } } }, RATES);
+  assert.ok(Math.abs(run.meta.costUsd - 0.004) < 1e-12);
+  // Claude's own dollars are for other tokens and add up.
+  run.addCost(0.5, 'worker');
+  assert.ok(Math.abs(run.meta.costUsd - 0.504) < 1e-12);
+});
+
+test('a budget stops an agent in the middle of its work, before any result', () => {
+  const { run, events } = meteredRun({ costBasis: 'priced', budgetUsd: 1 });
+  let stopped = false;
+  run.interrupt = async () => { stopped = true; };
+  answer(run, 'worker-1', {}, { input_tokens: 1, cost: 1.1 });
+  assert.equal(stopped, false);
+  answer(run, 'worker-1', {}, { input_tokens: 1, cost: 0.2 });
+  assert.equal(stopped, true);
+  assert.ok(events.some((e) => e.event === 'budget_alert' && e.data.level === 'exceeded'));
+});
+
+test('a run of an older version keeps the cost its server stated', () => {
+  const { run } = meteredRun({ costBasis: 'priced', costUsd: 1.25, costParts: { native: 0.25, rated: 0.7, ledger: 1.0 } });
+  answer(run, 'worker-1', {}, { input_tokens: 1, cost: 0.4 });
+  assert.ok(Math.abs(run.meta.costUsd - 1.65) < 1e-9, `got ${run.meta.costUsd}`);
 });
 
 // ---------------------------------------------------------------------------
-// Item 6: a stalled gateway worker asks the human, with the retry one tap away
+// Item 6: a stalled worker asks the human, with the retry one tap away
 // ---------------------------------------------------------------------------
 
 function fallbackRun(over: Partial<RunMeta>, roleBasis?: { director: 'priced' | 'free' | 'unpriced'; worker: 'priced' | 'free' | 'unpriced' }) {
@@ -1060,7 +1130,7 @@ function fallbackRun(over: Partial<RunMeta>, roleBasis?: { director: 'priced' | 
   const run = new MissionRun(
     meta({ directorModel: 'sonnet', workerModel: 'glm-5.3-flash:cloud', costBasis: 'free', askTimeoutMs: 20, ...over }),
     (event, data) => events.push({ event, data }), () => {},
-    { director: directorEnv, worker: workerEnv }, {}, undefined, roleBasis,
+    { director: directorEnv, worker: workerEnv }, {}, roleBasis,
   ) as unknown as {
     askFallback(id: string, prompt: string, out: { report: string; isError: boolean }, why: string): Promise<{ report: string; isError: boolean }>;
     launchWorker(...a: unknown[]): unknown;
@@ -1117,24 +1187,6 @@ test('a worker already on the director’s provider is not asked — there is no
   assert.equal(bare.events.filter((e) => e.event === 'question').length, 0);
 });
 
-test('the SDK’s dollar figure is discarded for a gateway role — it prices the wrong tokens', () => {
-  // "$30.14" on a fleet card for a run on free and unpriced models: Anthropic's
-  // table applied to 5.8M Ollama tokens. Stopped where it is recorded.
-  const run = new MissionRun(meta({ costBasis: 'unpriced' }), () => {}, () => {}, noopAgentEnv, {},
-    { key: 'r.0', roles: { director: true, worker: true }, read: async () => null },
-  ) as unknown as { addCost(usd: number, role?: string): void; meta: RunMeta };
-  run.addCost(30.14, 'director');
-  run.addCost(1.5, 'worker');
-  assert.equal(run.meta.costUsd, 0);
-  // A native role's figure is still real and still counted.
-  const mixed = new MissionRun(meta({ costBasis: 'priced' }), () => {}, () => {}, noopAgentEnv, {},
-    { key: 'r.0', roles: { director: false, worker: true }, read: async () => null },
-  ) as unknown as { addCost(usd: number, role?: string): void; meta: RunMeta };
-  mixed.addCost(0.4, 'director');
-  mixed.addCost(9, 'worker');
-  assert.equal(mixed.meta.costUsd, 0.4);
-});
-
 test('pendingAsks exposes an open question with its text and options, and forgets it once answered', async () => {
   // The fleet board and a phone answer asks away from the transcript; they
   // need what the ask *is*, not just that one exists.
@@ -1144,7 +1196,7 @@ test('pendingAsks exposes an open question with its text and options, and forget
   const run = new MissionRun(
     meta({ directorModel: 'sonnet', workerModel: 'glm', costBasis: 'free', askTimeoutMs: 60_000 }),
     (event, data) => events.push({ event, data }), () => {},
-    { director: directorEnv, worker: workerEnv }, {}, undefined, { director: 'priced', worker: 'free' },
+    { director: directorEnv, worker: workerEnv }, {}, { director: 'priced', worker: 'free' },
   ) as unknown as {
     askFallback(id: string, prompt: string, out: { report: string; isError: boolean }, why: string): Promise<unknown>;
     pendingAsks(): Array<{ id: string; kind: string; text: string; options?: string[]; since: number }>;
@@ -1211,7 +1263,7 @@ test('capReached counts cache tokens too, and fires at the default 20M', () => {
   assert.match(cap!, /20\.0M tokens/);
 });
 
-test('capReached: the ledger\'s largest finished missions stay under the default', () => {
+test('capReached: the largest finished missions stay under the default', () => {
   // 15.9M tokens, done, $8.55 — a real Fable run from this machine. A cap
   // that would have ended it is a cap set wrong.
   const run = cappedRun({}, { inputTokens: 300_000, outputTokens: 200_000, cacheReadTokens: 15_000_000, cacheWriteTokens: 400_000 });
@@ -1436,6 +1488,13 @@ test('a review retried on the director\'s provider is the verdict that counts', 
   assert.deepEqual(reviewBlockers(t.meta.crew, t.meta.reviews, v.diffHash), []);
 });
 
+test('a PASS from a review that then broke off does not count', async () => {
+  const { t } = crewRun([reviewerPreset()], async () => ({ report: 'account limit\n\nVERDICT: PASS\n- fine', isError: true }), { folder: await reviewableFolder() });
+  assert.match(await t.requestReviewTool({ presetId: 'reviewer' }), /VERDICT: FAIL/);
+  assert.equal(t.meta.reviews?.[0].pass, false);
+  assert.match(t.meta.reviews?.[0].findings ?? '', /ended with an error/);
+});
+
 test('a PASS is recorded against the current diff, emitted, and pinned to it', async () => {
   const folder = await reviewableFolder();
   const { run, t, events, seen } = crewRun(
@@ -1648,13 +1707,13 @@ test('a reviewer on its own priced provider has its dollars counted', async () =
   const folder = await reviewableFolder();
   const pass = async () => ({ report: 'VERDICT: PASS', isError: false });
 
-  // Workers behind a free gateway, reviewer on a paid provider of its own: its
+  // Workers on a free server, reviewer on a paid provider of its own: its
   // bill arrives whatever the workers cost, so the cap has to see it.
   const priced = new MissionRun(
     meta({ crew: [reviewerPreset({ providerId: 'openai' })], workerModel: 'sonnet', folder }),
     () => {}, () => {},
     { ...noopAgentEnv, crew: { reviewer: reviewerEnv } },
-    {}, undefined, { director: 'free', worker: 'free', crew: { reviewer: { basis: 'priced', native: true } } },
+    {}, { director: 'free', worker: 'free', crew: { reviewer: { basis: 'priced', native: true } } },
   );
   const seen: any[] = [];
   (priced as any).runWorker = (id: string, prompt: string, _r?: string, overrides?: any) => {
@@ -1668,7 +1727,7 @@ test('a reviewer on its own priced provider has its dollars counted', async () =
     meta({ crew: [reviewerPreset({ providerId: 'ollama' })], workerModel: 'sonnet', folder }),
     () => {}, () => {},
     { ...noopAgentEnv, crew: { reviewer: reviewerEnv } },
-    {}, undefined, { director: 'free', worker: 'free', crew: { reviewer: { basis: 'free', native: true } } },
+    {}, { director: 'free', worker: 'free', crew: { reviewer: { basis: 'free', native: true } } },
   );
   const seenFree: any[] = [];
   (free as any).runWorker = (id: string, prompt: string, _r?: string, overrides?: any) => {
@@ -1734,7 +1793,7 @@ test('a paid reviewer makes the run priced before it runs, so the cap is live', 
     meta({ crew: [reviewerPreset({ providerId: 'openai' })], workerModel: 'sonnet', folder, costBasis: 'free' }),
     (event, data) => events.push({ event, data }), () => {},
     { ...noopAgentEnv, crew: { reviewer: {} as AgentEnv } },
-    {}, undefined, { director: 'free', worker: 'free', crew: { reviewer: { basis: 'priced', native: true } } },
+    {}, { director: 'free', worker: 'free', crew: { reviewer: { basis: 'priced', native: true } } },
   );
   (run as any).runWorker = async () => ({ report: 'VERDICT: PASS', isError: false });
   await (run as unknown as ReviewSurface).requestReviewTool({ presetId: 'reviewer' });
@@ -1755,7 +1814,6 @@ test('a reviewer on its own paid provider is charged once, not twice', async () 
     () => {}, () => {},
     { ...noopAgentEnv, crew: { reviewer: {} as AgentEnv } },
     { worker: { inputPerMTok: 1000, outputPerMTok: 1000 } as any },
-    undefined,
     { director: 'priced', worker: 'priced', crew: { reviewer: { basis: 'priced', native: true } } },
   );
   (run as any).runWorker = async (_id: string, _p: string, _r: string | undefined, overrides: any) => {
@@ -1767,23 +1825,23 @@ test('a reviewer on its own paid provider is charged once, not twice', async () 
   assert.equal(run.meta.costUsd, 0.25, 'the provider\'s own figure, and only that');
 });
 
-test('a priced gateway reviewer is not treated as a native bill, and never drives the browser', async () => {
+test('a priced reviewer on another server is not treated as a native bill, and never drives the browser', async () => {
   const folder = await reviewableFolder();
-  // Priced, but through a gateway: the SDK's dollar figure is not the bill,
-  // the ledger's is. Counting both is how a review gets charged twice.
-  const gateway = new MissionRun(
+  // Priced, but not Anthropic's: the SDK's dollar figure is not the bill,
+  // its tokens at that server's rates are. Counting both is how a review gets charged twice.
+  const elsewhere = new MissionRun(
     meta({ crew: [reviewerPreset({ providerId: 'kimi' })], workerModel: 'sonnet', folder, browserTools: true, costBasis: 'free' }),
     () => {}, () => {},
     { ...noopAgentEnv, crew: { reviewer: {} as AgentEnv } },
-    {}, undefined, { director: 'free', worker: 'free', crew: { reviewer: { basis: 'priced', native: false } } },
+    {}, { director: 'free', worker: 'free', crew: { reviewer: { basis: 'priced', native: false } } },
   );
   const seen: any[] = [];
-  (gateway as any).runWorker = (_i: string, _p: string, _r: string | undefined, o: any) => {
+  (elsewhere as any).runWorker = (_i: string, _p: string, _r: string | undefined, o: any) => {
     seen.push(o); return Promise.resolve({ report: 'VERDICT: PASS', isError: false });
   };
-  await (gateway as unknown as ReviewSurface).requestReviewTool({ presetId: 'reviewer' });
-  assert.equal(seen[0].nativeCost, false, 'a gateway bill is not the SDK\'s figure');
-  assert.equal(gateway.meta.costBasis, 'priced', 'but it is still real money, so the cap is live');
+  await (elsewhere as unknown as ReviewSurface).requestReviewTool({ presetId: 'reviewer' });
+  assert.equal(seen[0].nativeCost, false, 'that bill is not the SDK\'s figure');
+  assert.equal(elsewhere.meta.costBasis, 'priced', 'but it is still real money, so the cap is live');
   assert.equal(seen[0].noBrowser, true, 'and a read-only reviewer is given no browser to click with');
 
   // A specialist that is meant to run things keeps the browser.
@@ -1799,14 +1857,13 @@ test('a priced gateway reviewer is not treated as a native bill, and never drive
   assert.equal(seenTwo[0].noBrowser, false);
 });
 
-test('a gateway reviewer is not priced with the workers\' rate card, and keeps its limits on a retry', async () => {
+test('a reviewer on another server is not priced with the workers\' rate card, and keeps its limits on a retry', async () => {
   const folder = await reviewableFolder();
   const run = new MissionRun(
     meta({ crew: [reviewerPreset({ providerId: 'kimi' })], workerModel: 'sonnet', folder, browserTools: true }),
     () => {}, () => {},
     { ...noopAgentEnv, crew: { reviewer: {} as AgentEnv } },
     { worker: { inputPerMTok: 1000, outputPerMTok: 1000 } as any },
-    undefined,
     { director: 'priced', worker: 'priced', crew: { reviewer: { basis: 'priced', native: false } } },
   );
   const seen: any[] = [];

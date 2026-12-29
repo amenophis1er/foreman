@@ -329,8 +329,8 @@ export function unreviewedText(blockers: readonly ReviewBlocker[]): string {
 
 /**
  * The prompt the reviewer worker is started with. The diff is handed over in
- * the brief rather than left to be discovered, because a read-only worker with
- * no Bash cannot run `git diff` for itself — and because the thing being
+ * the brief rather than left to be discovered, because a reviewer on Claude
+ * Code has no Bash to run `git diff` with — and because the thing being
  * reviewed should be the thing Foreman will hash, not whatever the model
  * happened to look at.
  */
@@ -344,13 +344,11 @@ export function reviewBriefFor(
   parts.push(`## The diff\n\n\`\`\`diff\n${opts.diff}\n\`\`\``);
   if (opts.truncated) {
     parts.push(
-      'That diff was cut short because it is large. Read the files you need directly — ' +
-      'Read, Glob and Grep are available to you.',
+      'That diff was cut short because it is large. Read the files you need directly.',
     );
   }
   parts.push(
-    'You cannot modify files: Write, Edit and Bash are denied to you, and attempting them ' +
-    'wastes the run. Report, do not fix.',
+    'You cannot modify files, and attempting it wastes the run. Report, do not fix.',
   );
   parts.push(
     'End your report with a line that is exactly `VERDICT: PASS` or `VERDICT: FAIL`, and ' +

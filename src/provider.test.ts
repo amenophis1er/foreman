@@ -2,8 +2,8 @@
  * Provider model tests.
  *
  * The bulk of these guard one thing: that no provider configuration can leave
- * an ambient Anthropic credential reachable while requests are redirected at
- * the gateway. That combination does not fail loudly — it succeeds, and sends
+ * an ambient Anthropic credential reachable while requests go to another
+ * server. That combination does not fail loudly — it succeeds, and sends
  * a real subscription token to somebody else's API. So it gets tested from
  * every direction rather than reasoned about once.
  */
@@ -12,15 +12,13 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { deleteSecret, putSecret } from './secrets.js';
 import {
-  ANTHROPIC_NATIVE_BASE_URL, GATEWAY_INVARIANT, normalizeOpenAiBaseUrl,
-  ownedConfigDir, providerEnv, providerFromLegacy, providerOf, providerProblem, resolveProvider, roleCost, withRoleModel,
+  ANTHROPIC_NATIVE_BASE_URL, DIRECT_INVARIANT, normalizeOpenAiBaseUrl,
+  ownedConfigDir, directSettings, providerEnv, queryEnv, providerFromLegacy, providerOf, providerProblem, resolveProvider, roleCost, withRoleModel,
 } from './provider.js';
 import type { ProviderRef } from './types.js';
-
-/** Stands in for a running gateway; the supervisor's own port is dynamic. */
-const GW = 'http://127.0.0.1:54321';
 
 const ROOT = '/tmp/foreman-test-root';
 
@@ -52,52 +50,29 @@ const AMBIENT = {
 // The leak guard
 // ---------------------------------------------------------------------------
 
-test('gateway wires never forward an ambient credential', async () => {
-  const refs: ProviderRef[] = [
-    { kind: 'openai-compatible', id: 'ollama', baseUrl: 'http://127.0.0.1:11434', label: 'Ollama' },
-    { kind: 'openai-compatible', id: 'or', baseUrl: 'https://openrouter.ai/api', apiKeyEnv: 'TEST_OR_KEY' },
-    { kind: 'codex', id: 'codex' },
-  ];
-
-  await withEnv({ ...AMBIENT, TEST_OR_KEY: 'sk-or-test' }, async () => {
-    for (const ref of refs) {
-      const resolved = await resolveProvider(ref, ROOT);
-      // Codex has no login on a test machine; give it one so env-building runs.
-      const p = { ...resolved, apiKey: resolved.apiKey ?? 'codex-token', problem: undefined };
-      const { env } = providerEnv(p, GW);
-      assert.ok(env, `${ref.kind} must build an env`);
-
-      const leaked = Object.values(AMBIENT);
-      for (const [k, v] of Object.entries(env)) {
-        assert.ok(
-          !leaked.includes(v as string),
-          `${ref.kind} leaked an ambient credential through ${k}`,
-        );
-      }
-      assert.equal(env.ANTHROPIC_BASE_URL, GW, `${ref.kind}: ${GATEWAY_INVARIANT}`);
-      assert.ok(env.ANTHROPIC_API_KEY, `${ref.kind}: ${GATEWAY_INVARIANT}`);
-      assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, undefined, `${ref.kind} left the OAuth token set`);
-      assert.equal(env.ANTHROPIC_AUTH_TOKEN, undefined, `${ref.kind} left the auth token set`);
-    }
+test('an agent that is Codex is given no environment, so nothing ambient goes along', async () => {
+  await withEnv({ ...AMBIENT, TEST_OA_KEY: 'sk-oa' }, async () => {
+    const login = providerEnv(await resolveProvider({ kind: 'codex', id: 'codex', codexHome: '/codex', model: 'gpt' }, ROOT));
+    assert.deepEqual(login, { env: {}, codex: { home: '/codex', model: 'gpt' } });
+    const key = providerEnv(await resolveProvider({ kind: 'openai-compatible', id: 'oa', baseUrl: 'https://api.openai.com', apiKeyEnv: 'TEST_OA_KEY' }, ROOT));
+    assert.deepEqual(key.env, {});
+    assert.ok(!JSON.stringify(key).includes('sk-oa'), 'the key is not handed on with it');
   });
 });
 
-test('a gateway wire with no credential throws rather than falling back', async () => {
-  const p = await resolveProvider(
-    { kind: 'openai-compatible', id: 'x', baseUrl: 'https://example.test', apiKeyEnv: 'TEST_ABSENT_KEY' },
-    ROOT,
-  );
+test('a direct agent with no credential throws rather than falling back', async () => {
   await withEnv({ TEST_ABSENT_KEY: undefined, ...AMBIENT }, async () => {
-    assert.throws(() => providerEnv(p, GW), /gateway wire must set an explicit/);
+    const p = await resolveProvider({ kind: 'openai-compatible', id: 'x', baseUrl: 'https://openrouter.ai/api', apiKeyEnv: 'TEST_ABSENT_KEY' }, ROOT);
+    assert.throws(() => providerEnv(p), new RegExp(DIRECT_INVARIANT));
   });
 });
 
-test('gateway providers never read a user Claude Code install', async () => {
+test('direct providers never read a user Claude Code install', async () => {
   const p = await resolveProvider(
     { kind: 'openai-compatible', id: 'ollama', baseUrl: 'http://127.0.0.1:11434' }, ROOT);
   assert.equal(p.configDir, ownedConfigDir(ROOT, 'ollama'));
   assert.ok(p.configDir.startsWith(ROOT), 'must live under the Foreman data root');
-  const { env } = providerEnv(p, GW);
+  const { env } = providerEnv(p);
   assert.equal(env?.CLAUDE_CONFIG_DIR, p.configDir);
 });
 
@@ -107,28 +82,66 @@ test('an endpoint needing no key still satisfies the invariant', async () => {
   const p = await resolveProvider(
     { kind: 'openai-compatible', id: 'ollama', baseUrl: 'http://127.0.0.1:11434' }, ROOT);
   await withEnv(AMBIENT, async () => {
-    const { env } = providerEnv(p, GW);
-    assert.ok(env?.ANTHROPIC_API_KEY);
-    assert.ok(!Object.values(AMBIENT).includes(env!.ANTHROPIC_API_KEY as string));
+    const { env } = providerEnv(p);
+    assert.ok(env?.ANTHROPIC_AUTH_TOKEN);
+    assert.ok(!Object.values(AMBIENT).includes(env!.ANTHROPIC_AUTH_TOKEN as string));
   });
 });
 
-test('gateway wires pin every model alias, or workers 400', async () => {
-  const p = await resolveProvider(
-    { kind: 'openai-compatible', id: 'or', baseUrl: 'https://openrouter.ai/api', model: 'gpt-5' }, ROOT);
-  const { env } = providerEnv(p, GW);
-  assert.equal(env?.ANTHROPIC_DEFAULT_HAIKU_MODEL, 'gpt-5');
-  assert.equal(env?.ANTHROPIC_DEFAULT_SONNET_MODEL, 'gpt-5');
-  assert.equal(env?.ANTHROPIC_DEFAULT_OPUS_MODEL, 'gpt-5');
-  assert.equal(env?.LLM_GATEWAY_DEFAULT_MODEL, 'gpt-5');
+// ---------------------------------------------------------------------------
+// Straight to a server that accepts Claude's format
+// ---------------------------------------------------------------------------
+
+test('a direct agent carries its own key to its own server and nothing of the user\'s', async () => {
+  const theirs = {
+    ANTHROPIC_CUSTOM_HEADERS: 'x-secret: mine', CLAUDE_CODE_USE_BEDROCK: '1', ANTHROPIC_MODEL: 'opus',
+    ANTHROPIC_BASE_URL: 'https://elsewhere.test',
+  };
+  await withEnv({ ...AMBIENT, ...theirs, TEST_OR_KEY: 'sk-or-test' }, async () => {
+    const p = await resolveProvider({ kind: 'openai-compatible', id: 'or', baseUrl: 'openrouter.ai/api/v1', apiKeyEnv: 'TEST_OR_KEY', model: 'some/model' }, ROOT);
+    assert.equal(p.wire, 'anthropic-direct');
+    const built = providerEnv(p);
+    const env = built.env!;
+    assert.equal(built.direct, true);
+    assert.ok(!('direct' in queryEnv(built)), 'not an option of query()');
+    assert.equal(env.ANTHROPIC_BASE_URL, 'https://openrouter.ai/api');
+    assert.equal(env.ANTHROPIC_AUTH_TOKEN, 'sk-or-test');
+    assert.equal(env.ANTHROPIC_API_KEY, '', 'blank, so that nothing fills it in');
+    assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL, 'some/model');
+    assert.ok(env.CLAUDE_CONFIG_DIR?.startsWith(ROOT));
+    for (const v of Object.values(AMBIENT)) assert.ok(!Object.values(env).includes(v), `${v} went along`);
+    for (const k of Object.keys(theirs)) assert.ok(k === 'ANTHROPIC_BASE_URL' || env[k] === undefined, `${k} went along`);
+    await assert.rejects(async () => providerEnv({ ...p, apiKey: undefined }), /needs a key/);
+  });
 });
 
-test('a gateway wire with no gateway running refuses to build an env', async () => {
-  // The supervisor allocates the port, so an env built without one would point
-  // the agent at nothing — or, worse, at whatever else answers on a guess.
-  const p = await resolveProvider(
-    { kind: 'openai-compatible', id: 'ollama', baseUrl: 'http://127.0.0.1:11434' }, ROOT);
-  assert.throws(() => providerEnv(p), /gateway wire must set an explicit/);
+test('a direct agent\'s settings outrank the project\'s, from a file only the user can read', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'foreman-direct-'));
+  await putSecret(root, 'or', 'sk-or-test');
+  const p = await resolveProvider({ kind: 'openai-compatible', id: 'or', baseUrl: 'https://openrouter.ai/api', needsKey: true }, root);
+  const file = await directSettings(p);
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  const s = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(s.apiKeyHelper, '');
+  assert.equal(s.env.ANTHROPIC_BASE_URL, 'https://openrouter.ai/api');
+  assert.equal(s.env.ANTHROPIC_AUTH_TOKEN, 'sk-or-test');
+  for (const k of ['ANTHROPIC_API_KEY', 'ANTHROPIC_CUSTOM_HEADERS', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK']) assert.equal(s.env[k], '');
+  await deleteSecret(root, 'or');
+  await assert.rejects(stat(file), 'the key goes with the key');
+});
+
+test('an OpenAI key gets a Codex home of its own; no other endpoint does', async () => {
+  await withEnv({ TEST_OA_KEY: 'sk-oa' }, async () => {
+    const at = (baseUrl: string, apiKeyEnv = 'TEST_OA_KEY') => resolveProvider({ kind: 'openai-compatible', id: 'oa', baseUrl, apiKeyEnv }, ROOT);
+    const openai = await at('https://api.openai.com/v1');
+    assert.equal(openai.codexKey, 'sk-oa');
+    assert.ok(openai.codexHome?.startsWith(ownedConfigDir(ROOT, 'oa')));
+    assert.match((await at('https://eu.api.openai.com')).problem ?? '', /only api\.openai\.com/);
+    for (const p of [await at('https://eu.api.openai.com'), await at('https://openrouter.ai/api'), await at('https://api.openai.com', 'TEST_NONE')]) {
+      assert.equal(p.codexHome, undefined);
+      assert.equal(p.codexKey, undefined);
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -159,14 +172,13 @@ test('explicit Claude profiles survive resolution, including an explicit default
   }
 });
 
-test('claude-code inherits ambient credentials, and never sees a gateway', async () => {
+test('claude-code inherits ambient credentials, and is not redirected', async () => {
   const p = await resolveProvider({ kind: 'claude-code', configDir: '/tmp/cc' }, ROOT);
   await withEnv(AMBIENT, async () => {
     const { env } = providerEnv(p);
     assert.equal(env?.CLAUDE_CONFIG_DIR, '/tmp/cc');
     assert.equal(env?.ANTHROPIC_API_KEY, AMBIENT.ANTHROPIC_API_KEY, 'inheritance is the point');
     assert.equal(env?.ANTHROPIC_BASE_URL, undefined, 'must not be redirected');
-    assert.equal(env?.LLM_GATEWAY_MODE, undefined);
   });
 });
 
@@ -217,21 +229,13 @@ test('a missing credential is reported, not thrown', async () => {
   });
 });
 
-test('codex reads the login the CLI stored, and says so when there is none', async () => {
+test('codex resolves without looking at its login; one with a server of its own is refused', async () => {
   const home = await mkdtemp(path.join(os.tmpdir(), 'foreman-codex-'));
-  const missing = await resolveProvider({ kind: 'codex', id: 'c', codexHome: home }, ROOT);
-  assert.match(missing.problem ?? '', /codex login/);
-
-  await mkdir(home, { recursive: true });
-  await writeFile(path.join(home, 'auth.json'), JSON.stringify({
-    auth_mode: 'chatgpt', OPENAI_API_KEY: null,
-    tokens: { access_token: 'codex-access-token', account_id: 'acct-1' },
-  }));
-  const found = await resolveProvider({ kind: 'codex', id: 'c', codexHome: home }, ROOT);
-  assert.equal(found.problem, undefined);
-  assert.equal(found.apiKey, 'codex-access-token');
-  assert.equal(found.wire, 'gateway-codex');
-  assert.ok(!found.label.includes('codex-access-token'), 'a label must never carry a secret');
+  const p = await resolveProvider({ kind: 'codex', id: 'c', codexHome: home }, ROOT);
+  assert.deepEqual([p.wire, p.codexHome, p.apiKey, p.problem], ['codex', home, undefined, undefined]);
+  assert.equal(providerProblem(p), null);
+  const own = await resolveProvider({ kind: 'codex', id: 'c', codexHome: home, upstreamUrl: 'https://mine.test' }, ROOT);
+  assert.match(providerProblem(own) ?? '', /mine\.test.*no longer supported/);
 });
 
 test('base URLs are normalised the way people paste them', () => {
@@ -256,7 +260,7 @@ test('a scheme-less local host gets http, a public one gets https', () => {
   assert.equal(normalizeOpenAiBaseUrl('https://box:11434'), 'https://box:11434');
 });
 
-test('a resolvable gateway provider reports no problem', async () => {
+test('a resolvable direct provider reports no problem', async () => {
   const p = await resolveProvider(
     { kind: 'openai-compatible', id: 'ollama', baseUrl: 'http://127.0.0.1:11434' }, ROOT);
   assert.equal(providerProblem(p), null);
@@ -367,8 +371,8 @@ test('refining never downgrades a basis, and survives an endpoint that will not 
   assert.equal((await roleCost(dead, 'whatever')).basis, 'free');
 });
 
-test('a role provider carries the role’s model, so every alias resolves on its gateway', async (t) => {
-  // The run title asked for the haiku alias on a kimi worker's gateway and
+test('a role provider carries the role’s model, so every alias resolves on its server', async (t) => {
+  // The run title asked for the haiku alias on a kimi worker's server and
   // went upstream as claude-haiku-4-5 — four 404s, no title — because the
   // per-role Ollama provider had no model of its own to pin the aliases to.
   const root = await mkdtemp(path.join(os.tmpdir(), 'foreman-rolemodel-'));
@@ -378,7 +382,7 @@ test('a role provider carries the role’s model, so every alias resolves on its
   assert.equal(bare.model, undefined);
 
   const pinned = withRoleModel(bare, 'kimi-k3:cloud');
-  const { env } = providerEnv(pinned, 'http://127.0.0.1:9');
+  const { env } = providerEnv(pinned);
   assert.equal(env?.ANTHROPIC_DEFAULT_HAIKU_MODEL, 'kimi-k3:cloud');
   assert.equal(env?.ANTHROPIC_DEFAULT_SONNET_MODEL, 'kimi-k3:cloud');
   assert.equal(env?.ANTHROPIC_DEFAULT_OPUS_MODEL, 'kimi-k3:cloud');

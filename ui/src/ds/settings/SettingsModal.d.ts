@@ -130,7 +130,7 @@ export interface SettingsModalProps {
   connectionActions?: {
     create?: ConnectionsPanelProps['onCreate']; update?: ConnectionsPanelProps['onUpdate'];
     remove?: ConnectionsPanelProps['onRemove']; test?: ConnectionsPanelProps['onTest'];
-    storeKey?: ConnectionsPanelProps['onStoreKey']; clearKey?: ConnectionsPanelProps['onClearKey'];
+    clearKey?: ConnectionsPanelProps['onClearKey'];
   };
   /**
    * One connection's models (`GET /models?connectionId=…`), for a role row or

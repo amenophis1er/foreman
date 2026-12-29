@@ -21,12 +21,14 @@
  *    described, not resolved. The buttons on the card are the human's, and an
  *    agent that presses them is a hole through `canUseTool`.
  */
+import { SessionCount, StatedBill, type SessionTotal } from './session-count.js';
 import { z } from 'zod';
 import {
   query, tool, createSdkMcpServer,
   type CanUseTool, type PermissionResult, type SDKMessage,
 } from '@anthropic-ai/claude-agent-sdk';
-import type { AgentEnv } from './provider.js';
+import { AMBIENT_CREDENTIAL_VARS, SERVER_ONLY_VARS, codexModel, queryEnv, type AgentEnv } from './provider.js';
+import { codexDesk, FLEET_NOTE } from './yoke-worker.js';
 import { alwaysAsked } from './policy.js';
 import { modelsSection, needsBrowser, pickKnownModel, type PlannerModel } from './planner.js';
 import { describeCadence } from './schedule.js';
@@ -48,6 +50,8 @@ export const PHONE_CONTEXT_MS = 30 * 60_000;
 
 /** One tool call's worth of listing is plenty; a front desk that keeps digging has lost the thread. */
 const MAX_TURNS = 12;
+/** The same for Codex, where the calls are counted: several fit in a turn. */
+const MAX_CODEX_CALLS = 30;
 
 /**
  * Where a plain phone message goes. Pure, so the rule is testable: the
@@ -274,6 +278,8 @@ only when you have a reason; omit to inherit the project's defaults.
 export interface FleetTurn {
   /** Session to resume; absent starts a fresh conversation. */
   sessionId?: string;
+  /** That session's total, as the last turn returned it. */
+  sessionTotal?: SessionTotal;
   text: string;
   model?: string;
   /** Where the SDK runs: the projects root, so nothing project-specific leaks in. */
@@ -294,7 +300,14 @@ export interface FleetTurn {
 
 export interface FleetResult {
   sessionId?: string;
+  /** What the SDK makes of it: Claude's prices, so a fact on Claude only. */
   costUsd: number;
+  /** The turn's tokens, for pricing one that ran elsewhere. */
+  usage?: unknown;
+  /** What the server said it cost, where it says so. */
+  billed?: number;
+  /** What the session has used in all, to be handed to its next turn. */
+  sessionTotal?: SessionTotal;
   /** The reply's last words, for the phone. Empty when a handoff or a card spoke instead. */
   said: string;
   /** True when the turn ended by handing the conversation to a project planner. */
@@ -410,11 +423,21 @@ export async function runFleetTurn(turn: FleetTurn): Promise<FleetResult> {
 
   let sessionId = turn.sessionId;
   let costUsd = 0;
+  let usage: unknown;
+  const count = new SessionCount(turn.sessionId, turn.sessionTotal);
+  const bill = new StatedBill();
   let said = '';
   let q: ReturnType<typeof query> | undefined;
 
   try {
-    q = query({
+    const charter = CHARTER + modelsSection(turn.models) + situation(turn);
+    const { codex } = turn.agentEnv;
+    const messages = codex ? codexDesk({
+      prompt: turn.text, folder: turn.cwd, session: turn.sessionId, charter, tools: tools,
+      codexHome: codex.home, load: codex.load, model: codexModel(turn.model, codex),
+      withhold: [...SERVER_ONLY_VARS, ...AMBIENT_CREDENTIAL_VARS], maxToolCalls: MAX_CODEX_CALLS, signal: turn.abort?.signal,
+      reads: false, desk: { server: 'fleet', note: FLEET_NOTE, instructions: false },
+    }) : q = query({
       prompt: turn.text,
       options: {
         cwd: turn.cwd,
@@ -425,38 +448,44 @@ export async function runFleetTurn(turn: FleetTurn): Promise<FleetResult> {
         permissionMode: 'default',
         systemPrompt: {
           type: 'preset', preset: 'claude_code',
-          append: CHARTER + modelsSection(turn.models) + situation(turn),
+          append: charter,
         },
         mcpServers: { fleet: createSdkMcpServer({ name: 'fleet', tools }) },
         // Nor the MCP servers of the user's own Claude setup, even with a permission saved for them.
         ...alwaysAsked((tool) => tool.startsWith('mcp__')),
         canUseTool,
         abortController: turn.abort,
-        ...turn.agentEnv,
+        ...queryEnv(turn.agentEnv),
+        includePartialMessages: turn.agentEnv.direct,
       },
     });
 
-    let failed = false;
-    for await (const msg of q as AsyncIterable<SDKMessage>) {
+    let failed: string | undefined;
+    for await (const msg of messages as AsyncIterable<unknown>) {
       const m = msg as Record<string, unknown>;
+      if (bill.take(m)) continue;
       if (typeof m.session_id === 'string') sessionId = m.session_id;
       if (m.type === 'assistant') {
         const content = (m.message as { content?: Array<{ type?: string; text?: string }> } | undefined)?.content ?? [];
         for (const b of content) if (b.type === 'text' && b.text?.trim()) said = b.text.trim();
       }
       if (m.type === 'result') {
-        if (typeof m.total_cost_usd === 'number') costUsd = m.total_cost_usd;
-        failed = Boolean(m.is_error);
+        // So may its tokens, and those of a turn that was stopped before it could say what it used.
+        const own = codex ? undefined : count.own(m);
+        if (own) costUsd = own.usd;
+        usage = own ? own.usage : m.usage;
+        // Codex says why in the result, and nowhere else.
+        if (m.is_error) failed = codex && typeof m.result === 'string' ? m.result : 'the turn ended with an error';
       }
       turn.emit('message', { agent: 'fleet', msg });
     }
-    if (turn.abort?.signal.aborted) return { sessionId, costUsd, said: '', stopped: true };
+    if (turn.abort?.signal.aborted) return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: turn.agentEnv.codex ? undefined : count.record(sessionId), said: '', stopped: true };
     // A card already said it: a proposal's text on the phone plus the same
     // words again from the desk reads as a stutter.
-    return { sessionId, costUsd, said: carded && !said ? '' : said, handedOff, error: failed ? 'the turn ended with an error' : undefined };
+    return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: turn.agentEnv.codex ? undefined : count.record(sessionId), said: carded && !said ? '' : said, handedOff, error: failed };
   } catch (err) {
-    if (turn.abort?.signal.aborted) return { sessionId, costUsd, said: '', stopped: true };
-    return { sessionId, costUsd, said, handedOff, error: String(err) };
+    if (turn.abort?.signal.aborted) return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: turn.agentEnv.codex ? undefined : count.record(sessionId), said: '', stopped: true };
+    return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: turn.agentEnv.codex ? undefined : count.record(sessionId), said, handedOff, error: String(err) };
   } finally {
     await (q as AsyncGenerator<SDKMessage> | undefined)?.return?.(undefined as never).catch(() => {});
   }

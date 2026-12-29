@@ -19,6 +19,7 @@ import {
 } from './connection-health.js';
 import { putSecret } from './secrets.js';
 import { resolveProvider } from './provider.js';
+import type { Yoke } from './yoke-worker.js';
 import type { Connection, ProviderRef } from './types.js';
 
 async function withRoot(fn: (root: string) => Promise<void>): Promise<void> {
@@ -60,7 +61,7 @@ function conn(id: string, ref: ProviderRef, revision = 1): Connection {
  * A loopback OpenAI-compatible endpoint listing `ids`, counting list requests
  * and recording the bearer it was sent.
  */
-async function endpoint(ids: string[]): Promise<{
+async function endpoint(ids: string[], messages = 400): Promise<{
   url: string; hits: () => number; auth: () => string | undefined; close: () => Promise<void>;
 }> {
   let hits = 0;
@@ -72,8 +73,8 @@ async function endpoint(ids: string[]): Promise<{
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ data: ids.map((id) => ({ id })) }));
     } else {
-      res.writeHead(404);
-      res.end();
+      res.writeHead(req.url === '/v1/messages' ? messages : 404);
+      res.end('{}');
     }
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
@@ -126,6 +127,21 @@ test('endpoint: one that does not answer is unreachable, naming the host', async
     assert.equal(h.state, 'unreachable');
     assert.match(h.detail, new RegExp(new URL(url).host.replace(/\./g, '\\.')));
   });
+});
+
+test('endpoint: one that lists models but does not accept Claude\'s format cannot be used, and says so', async () => {
+  for (const [status, state, says] of [[404, 'unsupported', /Claude's API format/], [401, 'no-key', /refused the key/], [503, 'unreachable', /503/]] as const) {
+    const ep = await endpoint(['m'], status);
+    try {
+      await withRoot(async (root) => {
+        const h = await checkConnection(conn('cn-f', { kind: 'openai-compatible', id: 'cn-f', baseUrl: ep.url }), root);
+        assert.equal(h.state, state);
+        assert.match(h.detail, says);
+      });
+    } finally {
+      await ep.close();
+    }
+  }
 });
 
 test('endpoint: a keyed one with no key is no-key, and is not probed', async () => {
@@ -194,39 +210,27 @@ test('claude-code: an environment key pays for a row that does not strip it, and
   });
 });
 
-function codexAuth(lastRefresh: Date, tokens: Record<string, string> = { access_token: 'a', refresh_token: 'r' }) {
-  return JSON.stringify({ auth_mode: 'chatgpt', OPENAI_API_KEY: null, tokens, last_refresh: lastRefresh.toISOString() });
-}
+/** A yoke that finds this Codex, or none. */
+const yoke = (codex?: object, asked: string[] = []) => async () => ({
+  detect: async () => { asked.push('detect'); return codex ? [{ id: 'codex', path: '/c', version: '1', testedVersion: '1', versionIs: 'tested', signedIn: true, can: { gate: 'every-call', readOnly: true, mcpServers: true, send: true }, ...codex }] : []; },
+  runner: () => ({ models: async () => [{ id: 'gpt-a' }, { id: 'gpt-b' }] }),
+}) as unknown as Yoke;
 
-test('codex: no login is stale-login naming `codex login`', async () => {
+test('codex: what Codex says of itself is the verdict; a Test asks it anew', async () => {
   await withRoot(async (root) => {
-    const h = await checkConnection(conn('codex:x', { kind: 'codex', id: 'codex-local', codexHome: root }), root);
-    assert.equal(h.state, 'stale-login');
-    assert.match(h.detail, /codex login/);
-  });
-});
-
-test('codex: a fresh login is ok; a stale one with a refresh token is ok in the background, never refreshed there', async () => {
-  await withRoot(async (root) => {
-    const ref: ProviderRef = { kind: 'codex', id: 'codex-local', codexHome: root };
-    await writeFile(path.join(root, 'auth.json'), codexAuth(new Date()));
-    assert.equal((await checkConnection(conn('codex:x', ref), root)).state, 'ok');
-
-    const old = codexAuth(new Date(Date.now() - 2 * 60 * 60_000));
-    await writeFile(path.join(root, 'auth.json'), old);
-    const h = await checkConnection(conn('codex:x', ref), root);
-    assert.equal(h.state, 'ok');
-    assert.match(h.detail, /next use/);
-    const { readFile } = await import('node:fs/promises');
-    assert.equal(await readFile(path.join(root, 'auth.json'), 'utf8'), old, 'the loop must not rotate Codex’s token');
-  });
-});
-
-test('codex: a stale login with no refresh token is stale-login', async () => {
-  await withRoot(async (root) => {
-    await writeFile(path.join(root, 'auth.json'), codexAuth(new Date(0), { access_token: 'a' }));
-    const h = await checkConnection(conn('codex:x', { kind: 'codex', id: 'codex-local', codexHome: root }), root);
-    assert.equal(h.state, 'stale-login');
+    const at = (home: string, load: () => Promise<Yoke>, active = false) =>
+      checkConnection(conn('codex:x', { kind: 'codex', id: 'codex-local', codexHome: home }), root, { load, active });
+    assert.equal((await at('/h/none', yoke())).state, 'no-codex');
+    const out = await at('/h/out', yoke({ signedIn: false }));
+    assert.equal(out.state, 'stale-login');
+    assert.match(out.detail, /CODEX_HOME=\/h\/out codex login/);
+    const asked: string[] = [];
+    const good = await at('/h/ok', yoke({}, asked));
+    assert.deepEqual([good.state, good.models], ['ok', 2]);
+    await at('/h/ok', yoke({}, asked));
+    assert.equal(asked.length, 1, 'the loop reads the last answer');
+    await at('/h/ok', yoke({}, asked), true);
+    assert.equal(asked.length, 2);
   });
 });
 

@@ -104,3 +104,12 @@ export function openaiPriceNote(modelId: string): string | null {
   const m = (n: number) => `$${(n * 1_000_000).toFixed(2)}`;
   return `${m(p.input)} in / ${m(p.output)} out per million tokens · OpenAI list price, verified ${OPENAI_PRICES_VERIFIED}`;
 }
+
+/**
+ * Whether a model OpenAI lists can do an agent's work at all. Its listing
+ * mixes in speech, picture, embedding and moderation models, and says nothing
+ * that tells them apart but the name.
+ */
+export function openaiWritesText(modelId: string): boolean {
+  return !/(^|-)(audio|realtime|live|transcribe|tts|whisper|image|embedding|moderation|sora|dall)(-|$)/i.test(modelId);
+}

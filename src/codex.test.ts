@@ -1,378 +1,118 @@
-/**
- * Codex credential tests.
- *
- * Everything here uses a temp CODEX_HOME with fixture files — the real
- * `~/.codex` is never touched, and no test hits `auth.openai.com`: the
- * refresh test injects a stub `fetch`.
- */
+/** What Foreman asks of the installed Codex, and that it never opens its login. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { chmod, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
-import {
-  codexHome, readCodexAuth, isStale, refreshCodexAuth, codexModels,
-} from './codex.js';
+import { codexHomeUsed, codexStatus, codexStatusSoon } from './codex.js';
+import { checkConnection } from './connection-health.js';
+import { providerEnv, resolveProvider } from './provider.js';
+import type { Yoke } from './yoke-worker.js';
 
-async function tmpHome(): Promise<string> {
-  return mkdtemp(path.join(os.tmpdir(), 'foreman-codex-test-'));
-}
+const dir = () => mkdtemp(path.join(os.tmpdir(), 'foreman-codex-'));
+const CAN = { gate: 'every-call', readOnly: true, mcpServers: true, send: true };
 
-function fixtureAuth(overrides: Record<string, unknown> = {}) {
-  return {
-    auth_mode: 'chatgpt',
-    OPENAI_API_KEY: null,
-    tokens: {
-      id_token: 'id-token-value',
-      access_token: 'access-token-value',
-      refresh_token: 'refresh-token-value',
-      account_id: 'acct-123',
+/** A yoke whose Codex is `found`. */
+function fake(found: Partial<Awaited<ReturnType<Yoke['detect']>>[number]> | null = {}) {
+  const asked: string[] = [];
+  const load = async (): Promise<Yoke> => ({
+    detect: async ({ env }) => {
+      asked.push(env.CODEX_HOME!);
+      return found ? [{ id: 'codex', path: '/none', version: '0.2', testedVersion: '0.2', versionIs: 'tested', signedIn: true, can: CAN, ...found }] : [];
     },
-    last_refresh: new Date().toISOString(),
-    ...overrides,
-  };
+    runner: () => ({ run: () => { throw new Error('not run'); }, models: async () => [{ id: 'gpt-a' }] }),
+  });
+  return { load, asked };
 }
 
-// ---------------------------------------------------------------------------
-// codexHome
-// ---------------------------------------------------------------------------
+test('a Codex that cannot be used says why', async () => {
+  const why = async (found: Parameters<typeof fake>[0]) => {
+    const { state, detail } = await codexStatus(await dir(), { load: fake(found).load });
+    return `${state}: ${detail}`;
+  };
+  assert.match(await why(null), /^no-codex: .*not installed/);
+  assert.match(await why({ version: '0.1', can: { ...CAN, gate: 'partial' } }), /^no-codex: Codex 0\.1 .*update it to 0\.2/);
+  assert.match(await why({ can: { gate: 'every-call' } }), /^no-codex: .*too old/);
+  assert.match(await why({ signedIn: false }), /^stale-login: .*codex login/);
+  assert.equal(await why({ versionIs: 'older' }), 'ok: undefined', 'an early build of the tested version is good enough');
+  const gone = await codexStatus(await dir(), { load: async () => { throw new Error('no yoke'); } });
+  assert.deepEqual([gone.state, gone.detail], ['no-codex', 'no yoke']);
+});
 
-test('codexHome honours CODEX_HOME override before the env var, then falls back to ~/.codex', async () => {
-  const saved = process.env.CODEX_HOME;
+test('an answer is shared and kept, a bad one for less long, and one from now can be asked for', async () => {
+  const home = await dir();
+  const good = fake();
+  const [a, b] = await Promise.all([codexStatus(home, good), codexStatus(home, good)]);
+  assert.deepEqual([a.models, b.models], [['gpt-a'], ['gpt-a']]);
+  await codexStatus(home, { ...good, maxAgeMs: 15_000 });
+  assert.equal(good.asked.length, 1);
+  await codexStatus(home, { ...good, maxAgeMs: 0 });
+  assert.equal(good.asked.length, 2);
+  assert.ok(!('path' in a));
+});
+
+test('a page gets the last answer at once while a new one is asked for, and never waits long', async () => {
+  const home = await dir();
+  const never = { load: () => new Promise<Yoke>(() => {}) };
+  assert.match((await codexStatusSoon(home, { ...never, waitMs: 5 })).detail!, /not answered yet/);
+  const other = await dir();
+  await codexStatus(other, fake());
+  assert.equal((await codexStatusSoon(other, { ...never, maxAgeMs: 0 })).state, 'ok');
+  assert.equal((await codexStatusSoon(other, { ...never, waitMs: 5 })).state, 'ok', 'also while that one is still being asked');
+});
+
+test('a list of models that cannot be had is no reason not to run', async () => {
+  const { load } = fake();
+  const status = await codexStatus(await dir(), { load: async () => ({ ...await load(), runner: () => ({ run: () => { throw new Error(); }, models: async () => { throw new Error('slow'); } }) }) });
+  assert.deepEqual([status.state, status.models], ['ok', []]);
+});
+
+test('a key signs its own home in, whether or not Codex says that home is signed in', async () => {
+  const bin = await dir();
+  const codex = path.join(bin, 'codex');
+  await writeFile(codex, '#!/bin/sh\nread -r key\n[ "$key" = good ] && echo x > "$CODEX_HOME/took"\n');
+  await chmod(codex, 0o755);
+  const home = path.join(await dir(), 'new');
+  const { load } = fake({ path: codex, signedIn: false });
+  assert.equal((await codexStatus(home, { load, key: 'good' })).state, 'ok');
+  assert.ok((await readdir(home)).includes('took'));
+  const bad = await codexStatus(home, { load, key: 'bad' });
+  assert.equal(bad.state, 'stale-login');
+  assert.doesNotMatch(bad.detail!, /bad/);
+});
+
+test('Foreman never opens the file Codex keeps its login in', async () => {
+  const home = await dir();
+  await writeFile(path.join(home, 'auth.json'), '{"tokens":{"access_token":"secret"}}');
+  const opened: string[] = [];
+  const real = { ...fs.promises };
+  const sync = { open: fs.open, openSync: fs.openSync, readFile: fs.readFile, readFileSync: fs.readFileSync, createReadStream: fs.createReadStream };
+  const note = (f: any) => (file: unknown, ...rest: unknown[]) => { opened.push(String(file)); return f(file, ...rest); };
+  for (const name of ['readFile', 'writeFile', 'open', 'copyFile', 'rename'] as const) (fs.promises as any)[name] = note(real[name]);
+  for (const [name, f] of Object.entries(sync)) (fs as any)[name] = note(f);
+  syncBuiltinESMExports();
   try {
-    delete process.env.CODEX_HOME;
-    assert.equal(codexHome(), path.join(os.homedir(), '.codex'));
-
-    process.env.CODEX_HOME = '/from/env';
-    assert.equal(codexHome(), '/from/env');
-
-    assert.equal(codexHome('/explicit'), '/explicit');
+    const ref = { kind: 'codex' as const, id: 'codex-local', codexHome: home };
+    assert.equal(await codexHomeUsed(home), true);
+    const { load } = fake();
+    assert.equal((await checkConnection({ id: 'codex:x', name: 'Codex', ref, revision: 1 } as never, home, { load, active: true })).state, 'ok');
+    assert.equal(providerEnv(await resolveProvider(ref, home)).codex?.home, home);
+    await readFile(path.join(home, 'auth.json')).catch(() => {});
+    assert.equal(opened.filter((f) => f.endsWith('auth.json')).length, 1, 'only this test\'s own look, which shows that one would be seen');
   } finally {
-    if (saved === undefined) delete process.env.CODEX_HOME;
-    else process.env.CODEX_HOME = saved;
+    Object.assign(fs.promises, real);
+    Object.assign(fs, sync);
+    syncBuiltinESMExports();
   }
-});
 
-// ---------------------------------------------------------------------------
-// readCodexAuth
-// ---------------------------------------------------------------------------
-
-test('readCodexAuth returns null when auth.json is missing — no install is ordinary, not an error', async () => {
-  const home = await tmpHome();
-  try {
-    assert.equal(await readCodexAuth(home), null);
-  } finally {
-    await rm(home, { recursive: true, force: true });
+  // And in what is written: the file is named only to see that it is there, or to remove Foreman's own.
+  const src = path.dirname(new URL(import.meta.url).pathname);
+  const naming: string[] = [];
+  for (const f of await readdir(src, { recursive: true })) {
+    if (!f.endsWith('.ts') || f.endsWith('.test.ts')) continue;
+    if ((await readFile(path.join(src, f), 'utf8')).includes('auth.json')) naming.push(f);
   }
-});
-
-test('readCodexAuth returns null on malformed JSON', async () => {
-  const home = await tmpHome();
-  try {
-    await writeFile(path.join(home, 'auth.json'), '{ not json');
-    assert.equal(await readCodexAuth(home), null);
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
-});
-
-test('readCodexAuth returns null when there is no usable credential', async () => {
-  const home = await tmpHome();
-  try {
-    await writeFile(
-      path.join(home, 'auth.json'),
-      JSON.stringify({ auth_mode: 'chatgpt', OPENAI_API_KEY: null, tokens: {} }),
-    );
-    assert.equal(await readCodexAuth(home), null);
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
-});
-
-test('readCodexAuth parses a well-formed file', async () => {
-  const home = await tmpHome();
-  try {
-    const fixture = fixtureAuth();
-    await writeFile(path.join(home, 'auth.json'), JSON.stringify(fixture));
-    const auth = await readCodexAuth(home);
-    assert.ok(auth);
-    assert.equal(auth?.tokens?.access_token, 'access-token-value');
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
-});
-
-test('readCodexAuth prefers OPENAI_API_KEY over the OAuth access_token', async () => {
-  const home = await tmpHome();
-  try {
-    await writeFile(
-      path.join(home, 'auth.json'),
-      JSON.stringify(fixtureAuth({ OPENAI_API_KEY: 'sk-plain-api-key' })),
-    );
-    const auth = await readCodexAuth(home);
-    assert.ok(auth);
-    // readCodexAuth returns the whole record; the caller (provider.ts, out of
-    // scope for this module) is expected to prefer OPENAI_API_KEY when
-    // present. Assert the fixture round-trips both fields so that contract is
-    // checkable at the call site.
-    assert.equal(auth?.OPENAI_API_KEY, 'sk-plain-api-key');
-    assert.equal(auth?.tokens?.access_token, 'access-token-value');
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
-});
-
-// ---------------------------------------------------------------------------
-// isStale
-// ---------------------------------------------------------------------------
-
-test('isStale: boundary either side of the default 25-minute threshold', () => {
-  const now = Date.now();
-  const justUnder = new Date(now - (25 * 60 * 1000 - 1000)).toISOString();
-  const justOver = new Date(now - (25 * 60 * 1000 + 1000)).toISOString();
-
-  assert.equal(isStale(fixtureAuth({ last_refresh: justUnder }) as any), false);
-  assert.equal(isStale(fixtureAuth({ last_refresh: justOver }) as any), true);
-});
-
-test('isStale: a custom max age is honoured', () => {
-  const tenMinAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
-  assert.equal(isStale(fixtureAuth({ last_refresh: tenMinAgo }) as any, 5 * 60 * 1000), true);
-  assert.equal(isStale(fixtureAuth({ last_refresh: tenMinAgo }) as any, 15 * 60 * 1000), false);
-});
-
-test('isStale: no last_refresh at all is treated as stale', () => {
-  const { last_refresh, ...rest } = fixtureAuth();
-  assert.equal(isStale(rest as any), true);
-});
-
-// ---------------------------------------------------------------------------
-// refreshCodexAuth
-// ---------------------------------------------------------------------------
-
-test('refreshCodexAuth writes the rotated token atomically and preserves unrelated fields', async () => {
-  const home = await tmpHome();
-  try {
-    const fixture = fixtureAuth();
-    await writeFile(path.join(home, 'auth.json'), JSON.stringify(fixture));
-
-    let calledUrl: string | undefined;
-    let calledBody: any;
-    const stubFetch = (async (url: string, init: any) => {
-      calledUrl = url;
-      calledBody = JSON.parse(init.body);
-      return {
-        ok: true,
-        json: async () => ({
-          access_token: 'new-access-token',
-          id_token: 'new-id-token',
-          refresh_token: 'new-refresh-token-single-use',
-        }),
-      };
-    }) as any;
-
-    const auth = await readCodexAuth(home);
-    assert.ok(auth);
-    const result = await refreshCodexAuth(home, auth!, stubFetch);
-    assert.ok(result);
-
-    assert.equal(calledUrl, 'https://auth.openai.com/oauth/token');
-    assert.equal(calledBody.grant_type, 'refresh_token');
-    assert.equal(calledBody.client_id, 'app_EMoamEEZ73f0CkXaXp7hrann');
-    assert.equal(calledBody.refresh_token, 'refresh-token-value');
-
-    // Unrelated top-level fields survive.
-    assert.equal(result?.auth_mode, 'chatgpt');
-    assert.equal(result?.OPENAI_API_KEY, null);
-
-    // Tokens are rotated.
-    assert.equal(result?.tokens?.access_token, 'new-access-token');
-    assert.equal(result?.tokens?.refresh_token, 'new-refresh-token-single-use');
-    assert.equal(result?.tokens?.account_id, 'acct-123'); // preserved, not part of the response
-
-    // The write actually landed on disk, and no .tmp file was left behind.
-    const onDisk = JSON.parse(await readFile(path.join(home, 'auth.json'), 'utf8'));
-    assert.equal(onDisk.tokens.access_token, 'new-access-token');
-    assert.equal(onDisk.tokens.refresh_token, 'new-refresh-token-single-use');
-
-    const { readdir } = await import('node:fs/promises');
-    const files = await readdir(home);
-    assert.ok(!files.some((f) => f.endsWith('.tmp')), 'no leftover tmp file');
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
-});
-
-test('refreshCodexAuth returns null when there is no refresh token to send', async () => {
-  const home = await tmpHome();
-  try {
-    const auth = fixtureAuth({ tokens: { access_token: 'a' } });
-    const stubFetch = (async () => {
-      throw new Error('must not be called');
-    }) as any;
-    const result = await refreshCodexAuth(home, auth as any, stubFetch);
-    assert.equal(result, null);
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
-});
-
-test('refreshCodexAuth returns null on a non-2xx response rather than throwing', async () => {
-  const home = await tmpHome();
-  try {
-    await writeFile(path.join(home, 'auth.json'), JSON.stringify(fixtureAuth()));
-    const auth = await readCodexAuth(home);
-    const stubFetch = (async () => ({ ok: false, json: async () => ({}) })) as any;
-    const result = await refreshCodexAuth(home, auth!, stubFetch);
-    assert.equal(result, null);
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
-});
-
-test('refreshCodexAuth returns null when the network call throws', async () => {
-  const home = await tmpHome();
-  try {
-    await writeFile(path.join(home, 'auth.json'), JSON.stringify(fixtureAuth()));
-    const auth = await readCodexAuth(home);
-    const stubFetch = (async () => {
-      throw new Error('ECONNREFUSED');
-    }) as any;
-    const result = await refreshCodexAuth(home, auth!, stubFetch);
-    assert.equal(result, null);
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
-});
-
-test('refreshCodexAuth never calls the real network (no fetch arg reaches auth.openai.com in this suite)', async () => {
-  // Sanity check on the test design itself: every refresh test above passes
-  // an explicit stub. This test just documents that refreshCodexAuth accepts
-  // one rather than always using the global fetch.
-  const home = await tmpHome();
-  try {
-    await writeFile(path.join(home, 'auth.json'), JSON.stringify(fixtureAuth()));
-    const auth = await readCodexAuth(home);
-    let called = false;
-    const stubFetch = (async () => {
-      called = true;
-      return { ok: true, json: async () => ({ access_token: 'x' }) };
-    }) as any;
-    await refreshCodexAuth(home, auth!, stubFetch);
-    assert.equal(called, true);
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
-});
-
-test('refreshCodexAuth: concurrent refreshes of one home spend the single-use token once', async () => {
-  const home = await tmpHome();
-  try {
-    await writeFile(path.join(home, 'auth.json'), JSON.stringify(fixtureAuth()));
-    const auth = await readCodexAuth(home);
-    const sent: string[] = [];
-    const stubFetch = (async (_url: string, init: any) => {
-      sent.push(JSON.parse(init.body).refresh_token);
-      // Long enough that an unserialized second call would be in flight too.
-      await new Promise((r) => setTimeout(r, 30));
-      return {
-        ok: true,
-        json: async () => ({ access_token: `access-${sent.length}`, refresh_token: `refresh-${sent.length}` }),
-      };
-    }) as any;
-
-    // Two resolutions, both holding the same stale copy.
-    const [a, b] = await Promise.all([
-      refreshCodexAuth(home, auth!, stubFetch),
-      refreshCodexAuth(home, auth!, stubFetch),
-    ]);
-
-    assert.deepEqual(sent, ['refresh-token-value'], 'the old refresh token went out exactly once');
-    assert.equal(a?.tokens?.access_token, 'access-1');
-    assert.equal(b?.tokens?.access_token, 'access-1', 'the second caller gets what the first wrote');
-    const onDisk = JSON.parse(await readFile(path.join(home, 'auth.json'), 'utf8'));
-    assert.equal(onDisk.tokens.refresh_token, 'refresh-1');
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
-});
-
-test('refreshCodexAuth: a later refresh holding the current token still refreshes', async () => {
-  const home = await tmpHome();
-  try {
-    await writeFile(path.join(home, 'auth.json'), JSON.stringify(fixtureAuth()));
-    let calls = 0;
-    const stubFetch = (async () => {
-      calls++;
-      return { ok: true, json: async () => ({ access_token: `access-${calls}`, refresh_token: `refresh-${calls}` }) };
-    }) as any;
-    await refreshCodexAuth(home, (await readCodexAuth(home))!, stubFetch);
-    const second = await refreshCodexAuth(home, (await readCodexAuth(home))!, stubFetch);
-    assert.equal(calls, 2);
-    assert.equal(second?.tokens?.refresh_token, 'refresh-2');
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
-});
-
-// ---------------------------------------------------------------------------
-// codexModels
-// ---------------------------------------------------------------------------
-
-test('codexModels returns [] when models_cache.json is absent', async () => {
-  const home = await tmpHome();
-  try {
-    assert.deepEqual(await codexModels(home), []);
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
-});
-
-test('codexModels returns [] on malformed JSON', async () => {
-  const home = await tmpHome();
-  try {
-    await writeFile(path.join(home, 'models_cache.json'), 'not json');
-    assert.deepEqual(await codexModels(home), []);
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
-});
-
-test('codexModels returns [] when the models field is missing or the wrong shape', async () => {
-  const home = await tmpHome();
-  try {
-    await writeFile(path.join(home, 'models_cache.json'), JSON.stringify({ fetched_at: 'x' }));
-    assert.deepEqual(await codexModels(home), []);
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
-});
-
-test('codexModels reads slugs faithfully from a real-shaped fixture', async () => {
-  const home = await tmpHome();
-  try {
-    // Shaped after the actual ~/.codex/models_cache.json on a machine with
-    // Codex installed: an array of model objects keyed by `slug`, with a lot
-    // of other per-model metadata this module has no business parsing.
-    await writeFile(
-      path.join(home, 'models_cache.json'),
-      JSON.stringify({
-        fetched_at: '2026-09-04T02:56:08.542652Z',
-        etag: 'W/"1e10c2927ad7b0d7cddc841252b75cb1"',
-        client_version: '0.147.0',
-        models: [
-          { slug: 'gpt-reserve', display_name: 'GPT-Reserve', visibility: 'hide' },
-          { slug: 'gpt-5.6-sol', display_name: 'GPT-5.6 Sol', visibility: 'list' },
-          { slug: 'gpt-5.6-terra' },
-          { display_name: 'no slug here', visibility: 'list' },
-        ],
-      }),
-    );
-    // `gpt-reserve` is real and the API would accept it, which is exactly why
-    // it must not reach a picker: Codex marks it `visibility: hide` because it
-    // is not a thing to offer. An entry with no visibility at all is shown.
-    assert.deepEqual(await codexModels(home), ['gpt-5.6-sol', 'gpt-5.6-terra']);
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
+  assert.deepEqual(naming.sort(), ['codex-key.ts', 'codex.ts']);
 });

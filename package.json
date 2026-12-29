@@ -36,10 +36,10 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "scripts": {
-    "test": "node --import tsx --test src/*.test.ts src/gateway/*.test.ts src/notify/*.test.ts",
+    "test": "node --import tsx --test src/*.test.ts src/notify/*.test.ts",
     "start": "tsx src/server.ts",
     "dev": "node scripts/dev.mjs",
     "ui:dev": "npm --prefix ui run dev",
@@ -50,7 +50,8 @@
     "setup": "node scripts/prepare.mjs --force"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "^0.3.259",
+    "@amenophis1er/yoke": "^0.1.0",
+    "@anthropic-ai/claude-agent-sdk": "^0.3.358",
     "@modelcontextprotocol/sdk": "1.30.0",
     "@playwright/mcp": "^0.0.80",
     "qrcode": "^1.5.4",

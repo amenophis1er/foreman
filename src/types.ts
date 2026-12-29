@@ -5,6 +5,7 @@
  * broadcast to connected SSE clients *and* appended to the run's event log,
  * so replaying a log reproduces exactly what a live client observed.
  */
+import type { SessionTotal } from './session-count.js';
 import type { Cadence } from './schedule.js';
 import type { CrewPreset, ReviewVerdict } from './crew.js';
 
@@ -136,11 +137,11 @@ export type ProviderRef =
       id: string;
       /** CODEX_HOME; `~/.codex` when absent. */
       codexHome?: string;
-      /** Codex inference backend; the public one when absent. */
+      /** A backend of its own. No longer supported: a record that names one is refused with that reason. */
       upstreamUrl?: string;
       model?: string;
     }
-  /** Anything speaking OpenAI Chat Completions: Ollama, OpenRouter, vLLM, … */
+  /** A server with an address: Ollama, OpenRouter and others that accept Claude's API format, or OpenAI. */
   | {
       kind: 'openai-compatible';
       id: string;
@@ -211,7 +212,11 @@ export interface ConnectionPin {
  * so a picker or a footer reads it instead of probing on a page load.
  */
 export interface ConnectionHealth {
-  state: 'ok' | 'stale-login' | 'unreachable' | 'no-key' | 'broken-gateway';
+  state: 'ok' | 'stale-login' | 'unreachable' | 'no-key'
+    /** Codex is missing here, or is one that cannot be used. */
+    | 'no-codex'
+    /** No agent can run on it: the server does not accept Claude's API format, or Codex cannot reach it. */
+    | 'unsupported';
   /** One line, safe to show: "run `codex login`", "cannot reach 127.0.0.1:11434". Never a secret. */
   detail: string;
   /** Models the endpoint listed in the same probe, where the probe lists any. */
@@ -280,7 +285,7 @@ export function costBasisOf(meta: { costBasis?: CostBasis; metered?: boolean }):
  * `priced` wins outright: if any part of the run bills real dollars, the
  * dollar cap must still arm, because the alternative is an uncapped run
  * spending genuine money. It is not a *precise* figure on a mixed run — the
- * SDK prices the gateway role's tokens with Anthropic's table too, so the
+ * SDK prices another server's tokens with Anthropic's table too, so the
  * total overstates — but overstating a real bill is a safe error in a way
  * that ignoring one is not. A per-role price table is what fixes it properly.
  *
@@ -300,7 +305,7 @@ export function isPriced(meta: { costBasis?: CostBasis; metered?: boolean }): bo
 
 /**
  * Real token usage. `costUsd` is notional on a subscription plan and
- * fictional through a gateway (the SDK prices foreign tokens with
+ * fictional on another server (the SDK prices foreign tokens with
  * Anthropic's rate table) — token counts are what actually moved on any
  * provider, so this is what an unmetered run's meter should show instead of
  * a dollar figure nobody billed.
@@ -318,6 +323,15 @@ export interface WorkerMeta {
   status: WorkerStatus;
   costUsd: number;
   sessionId?: string;
+  /** What that session had used at its last result, to tell a resumed one's share from it. */
+  sessionTotal?: SessionTotal;
+  /**
+   * The program `sessionId` belongs to, when it is not Claude Code: a session
+   * of one cannot be continued by the other.
+   */
+  engine?: 'codex';
+  /** A retry on the director's connection, which its follow-ups must stay on, also after a restart. */
+  onDirector?: true;
   /**
    * The crew preset this worker IS, when it is a reviewer rather than an
    * ordinary worker. Persisted — unlike the launch overrides, which hold a
@@ -584,12 +598,11 @@ export interface RunMeta {
   /**
    * Where `costUsd` came from, kept apart so a resume adds to the right
    * pile: `native` is the SDK's own figure for Anthropic-native roles,
-   * `rated` is gateway tokens priced from published or listed rates, and
-   * `ledger` is what a gateway upstream itself reported per response. When
-   * the upstream reports, its number outranks the rated one for the same
-   * tokens — the party that sends the bill wins.
+   * and `rated` is everything else: what the server itself said an answer
+   * cost, or else its tokens at published or listed rates. `ledger` is the
+   * former in runs of older versions, where it stood in for `rated`.
    */
-  costParts?: { native: number; rated: number; ledger: number };
+  costParts?: { native: number; rated: number; ledger?: number };
   /**
    * Token counts accumulated from every director and worker `result`
    * message's `usage` object. Absent on runs recorded before this landed.
@@ -604,6 +617,12 @@ export interface RunMeta {
   createdAt: number;
   endedAt?: number;
   directorSessionId?: string;
+  /** What that session had used at its last result: see session-count.ts. */
+  directorTotal?: SessionTotal;
+  /** The program that session belongs to, when it is not Claude Code: only that one can continue it. */
+  directorEngine?: 'codex';
+  /** What the human told the director while the mission ran, in order. A resume repeats them: they change the mission. */
+  notes?: string[];
   workers: WorkerMeta[];
 }
 
@@ -622,6 +641,8 @@ export interface ChatMeta {
   projectId: string;
   /** Claude Code session to resume; absent until the first turn completes. */
   sessionId?: string;
+  /** What that session had used at its last result: see session-count.ts. */
+  sessionTotal?: SessionTotal;
   /** Session ownership: sessions cannot be resumed from another config profile. */
   providerKey?: string;
   /** Everything this conversation has cost, for the whole of its life. */

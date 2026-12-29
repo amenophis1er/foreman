@@ -19,13 +19,12 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const SRC = here;
 const SSE_TS = path.resolve(here, '..', 'ui', 'src', 'sse.ts');
 
-/** Server files that can emit: everything under src/ except tests and the ported gateway. */
+/** Server files that can emit: everything under src/ except tests. */
 function serverFiles(dir: string): string[] {
   const out: string[] = [];
   for (const name of readdirSync(dir)) {
     const p = path.join(dir, name);
     if (statSync(p).isDirectory()) {
-      if (name === 'gateway') continue; // proxies bytes; emits nothing to the UI
       out.push(...serverFiles(p));
     } else if (p.endsWith('.ts') && !p.endsWith('.test.ts')) {
       out.push(p);

@@ -22,12 +22,14 @@
  *    human reads, edits and starts. The moment of commitment stays exactly
  *    where it is today — visible, budgeted, deliberate.
  */
+import { SessionCount, StatedBill, type SessionTotal } from './session-count.js';
 import { z } from 'zod';
 import {
   query, tool, createSdkMcpServer,
   type CanUseTool, type PermissionResult, type SDKMessage,
 } from '@anthropic-ai/claude-agent-sdk';
-import type { AgentEnv } from './provider.js';
+import { AMBIENT_CREDENTIAL_VARS, SERVER_ONLY_VARS, codexModel, queryEnv, type AgentEnv } from './provider.js';
+import { codexDesk, PLANNER_NOTE } from './yoke-worker.js';
 import { alwaysAsked } from './policy.js';
 import type { MissionProposal } from './types.js';
 import { memorySection, readMemory } from './memory.js';
@@ -103,6 +105,8 @@ export const DEFAULT_PLANNER_MODEL = 'sonnet';
 
 /** A planning turn that reads half the repo has misunderstood its job. */
 const MAX_TURNS = 20;
+/** The same for Codex, where the calls are counted: several fit in a turn. */
+const MAX_CODEX_CALLS = 60;
 
 const PLANNER_CHARTER = `
 You are the FOREMAN PLANNER. You are the foreman in the site office: the human
@@ -222,6 +226,8 @@ export interface PlanningTurn {
   anchor?: string;
   /** Session to resume; absent starts a fresh conversation. */
   sessionId?: string;
+  /** That session's total, as the last turn returned it. */
+  sessionTotal?: SessionTotal;
   folder: string;
   text: string;
   model?: string;
@@ -237,7 +243,14 @@ export interface PlanningResult {
   /** Session id to store, so the next message continues this conversation. */
   sessionId?: string;
   /** What this turn cost. */
+  /** What the SDK makes of it: Claude's prices, so a fact on Claude only. */
   costUsd: number;
+  /** The turn's tokens, for pricing one that ran elsewhere. */
+  usage?: unknown;
+  /** What the server said it cost, where it says so. */
+  billed?: number;
+  /** What the session has used in all, to be handed to its next turn. */
+  sessionTotal?: SessionTotal;
   /** Set when the planner proposed a mission during the turn. */
   proposal?: MissionProposal;
   /** Present when the turn failed; the conversation is still usable. */
@@ -396,10 +409,20 @@ export async function runPlanningTurn(turn: PlanningTurn): Promise<PlanningResul
 
   let sessionId = turn.sessionId;
   let costUsd = 0;
+  let usage: unknown;
+  const count = new SessionCount(turn.sessionId, turn.sessionTotal);
+  const bill = new StatedBill();
   let q: ReturnType<typeof query> | undefined;
 
   try {
-    q = query({
+    const charter = PLANNER_CHARTER + modelsSection(turn.models) + (turn.anchor ?? '') + memorySection((await readMemory(turn.folder)).text, 'planner');
+    const { codex } = turn.agentEnv;
+    const messages = codex ? codexDesk({
+      prompt: turn.text, folder: turn.folder, session: turn.sessionId, charter, tools: [proposeMission, askUser],
+      codexHome: codex.home, load: codex.load, model: codexModel(turn.model, codex),
+      withhold: [...SERVER_ONLY_VARS, ...AMBIENT_CREDENTIAL_VARS], maxToolCalls: MAX_CODEX_CALLS, signal: turn.abort?.signal,
+      reads: true, desk: { server: 'foreman', note: PLANNER_NOTE, instructions: true },
+    }) : q = query({
       prompt: turn.text,
       options: {
         cwd: turn.folder,
@@ -413,34 +436,40 @@ export async function runPlanningTurn(turn: PlanningTurn): Promise<PlanningResul
         // thinking about the proposal, not discover it by asking.
         systemPrompt: {
           type: 'preset', preset: 'claude_code',
-          append: PLANNER_CHARTER + modelsSection(turn.models) + (turn.anchor ?? '') + memorySection((await readMemory(turn.folder)).text, 'planner'),
+          append: charter,
         },
         mcpServers: { foreman: createSdkMcpServer({ name: 'foreman', tools: [proposeMission, askUser] }) },
         // Nor the MCP servers of the user's own Claude setup, even with a permission saved for them.
         ...alwaysAsked((tool) => tool.startsWith('mcp__')),
         canUseTool,
         abortController: turn.abort,
-        ...turn.agentEnv,
+        ...queryEnv(turn.agentEnv),
+        includePartialMessages: turn.agentEnv.direct,
       },
     });
 
-    let failed = false;
-    for await (const msg of q as AsyncIterable<SDKMessage>) {
+    let failed: string | undefined;
+    for await (const msg of messages as AsyncIterable<unknown>) {
       const m = msg as Record<string, unknown>;
+      if (bill.take(m)) continue;
       if (typeof m.session_id === 'string') sessionId = m.session_id;
       if (m.type === 'result') {
-        // Cumulative across the turn, and a turn is one query() call, so the
-        // reported total is this turn's cost outright — no delta to track.
-        if (typeof m.total_cost_usd === 'number') costUsd = m.total_cost_usd;
-        failed = Boolean(m.is_error);
+        // A turn is one query() call, but a resumed session may bring the cost
+        // of its earlier turns along.
+        // So may its tokens, and those of a turn that was stopped before it could say what it used.
+        const own = codex ? undefined : count.own(m);
+        if (own) costUsd = own.usd;
+        usage = own ? own.usage : m.usage;
+        // Codex says why in the result, and nowhere else.
+        if (m.is_error) failed = codex && typeof m.result === 'string' ? m.result : 'the turn ended with an error';
       }
       turn.emit('message', { agent: 'foreman', msg });
     }
-    if (turn.abort?.signal.aborted) return { sessionId, costUsd, proposal, stopped: true };
-    return { sessionId, costUsd, proposal, error: failed ? 'the turn ended with an error' : undefined };
+    if (turn.abort?.signal.aborted) return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: turn.agentEnv.codex ? undefined : count.record(sessionId), proposal, stopped: true };
+    return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: turn.agentEnv.codex ? undefined : count.record(sessionId), proposal, error: failed };
   } catch (err) {
-    if (turn.abort?.signal.aborted) return { sessionId, costUsd, proposal, stopped: true };
-    return { sessionId, costUsd, proposal, error: String(err) };
+    if (turn.abort?.signal.aborted) return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: turn.agentEnv.codex ? undefined : count.record(sessionId), proposal, stopped: true };
+    return { sessionId, costUsd, usage, billed: bill.usd, sessionTotal: turn.agentEnv.codex ? undefined : count.record(sessionId), proposal, error: String(err) };
   } finally {
     // A turn that ended with a question still open — crash, interrupt, SDK
     // error — must not leave a card the human can answer into nothing.

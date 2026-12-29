@@ -27,7 +27,7 @@ const STRIPES = 'repeating-linear-gradient(-45deg, var(--line-strong) 0 3px, tra
  * readable as text.
  *
  * Only `costBasis === 'priced'` prints a dollar sign. Foreman's one loud
- * promise is never lying about who pays, and through a gateway the SDK prices
+ * promise is never lying about who pays, and on another server the SDK prices
  * foreign tokens with a table that does not apply — so the other two bases
  * render tokens and turns, which are what actually moved.
  *

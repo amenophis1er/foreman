@@ -5,7 +5,7 @@
  * are picked together in every picker, but they travel separately — through
  * settings files, drafts, older builds and resumes — and once they drift a
  * mission fails on its first turn with an upstream 400 nobody chose: the
- * Claude alias `fable` sent through the Codex gateway, say, which then
+ * Claude alias `fable` sent to Codex, say, which then
  * answers that the model "is not supported when using Codex". Nothing was
  * checking that the provider actually serves the model.
  *
@@ -49,7 +49,10 @@ export function reconcileRole(
     return given ? { providerId: undefined, note: `${role}: no model was chosen, so the ${given} provider pin was dropped.` } : { providerId: undefined };
   }
   const want = model.trim().toLowerCase();
-  const known = models.find((m) => m.id.toLowerCase() === want);
+  // Two connections can offer one model, an OpenAI key and a Codex login say,
+  // with different people paying. The one that was chosen wins.
+  const serving = models.filter((m) => m.id.toLowerCase() === want);
+  const known = serving.find((m) => (m.providerId || undefined) === given) ?? serving[0];
   if (known) {
     const served = known.providerId || undefined;
     if (served === given) return { providerId: given };

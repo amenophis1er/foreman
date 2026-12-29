@@ -2,7 +2,7 @@
  * Prices, and where they are allowed to come from.
  *
  * The rule these defend is not arithmetic, it is provenance: a dollar figure
- * on a gateway run may only ever come from the endpoint that sends the bill.
+ * on a run elsewhere may only ever come from the endpoint that sends the bill.
  * Foreman showed a fabricated figure once — Anthropic's rates on Ollama
  * tokens — and interrupted a finished mission at "125% of budget" over it.
  */
