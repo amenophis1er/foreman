@@ -21,6 +21,8 @@ export interface KnownModel {
   id: string;
   /** Absent means the project's own provider (Anthropic by default). */
   providerId?: string;
+  /** What a person calls that provider. */
+  label?: string;
 }
 
 /** Providers that serve exactly the models they list and nothing else. */
@@ -58,7 +60,7 @@ export function reconcileRole(
     if (served === given) return { providerId: given };
     return {
       providerId: served,
-      note: `${role}: ${model} is served by ${served ?? 'the project\'s provider'}, not ${given ?? 'the project\'s provider'}; corrected.`,
+      note: `${role}: ${model} is served by ${served ? known.label ?? served : 'the project\'s provider'}, not ${given ? models.find((m) => m.providerId === given)?.label ?? given : 'the project\'s provider'}; corrected.`,
     };
   }
   if (given && CLOSED_PROVIDERS.has(given) && isAnthropic(model)) {
