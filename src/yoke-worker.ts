@@ -7,8 +7,8 @@
  * activity window, the loop watcher, the event log and the dashboard all read
  * that shape, and none of them needs to know which program was behind it.
  *
- * yoke is loaded only when it is used. It is not on npm yet, so it is not a
- * dependency in package.json, and a Foreman without it runs all but Codex.
+ * yoke is loaded only when it is used: a Foreman that cannot load it still runs
+ * all but Codex.
  */
 import { mkdir, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -19,8 +19,8 @@ import { CODEX_REROUTING } from './codex-key.js';
 import type { CodexCall, CodexDecision } from './codex-gate.js';
 import type { MessageStream } from './message-stream.js';
 
-// The part of yoke that is used, stated here so that Foreman still typechecks
-// where yoke is not installed.
+// The part of yoke that is used, so that a test can stand in for it. loadYoke
+// is where the compiler holds it against yoke's own types.
 interface YokeUsage { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number }
 export type YokeEvent =
   | { type: 'session'; id: string }
@@ -72,11 +72,10 @@ export interface Yoke {
 }
 
 export async function loadYoke(): Promise<Yoke> {
-  const name: string = '@amenophis1er/yoke'; // not a literal in import(), so tsc does not look for it
   try {
-    return await import(name) as Yoke;
+    return await import('@amenophis1er/yoke');
   } catch (err) {
-    throw new Error(`Codex runs through yoke, which could not be loaded (it needs Node 22 and is not on npm yet): ${String(err)}`);
+    throw new Error(`Codex runs through yoke, which could not be loaded: ${String(err)}`);
   }
 }
 
