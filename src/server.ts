@@ -109,7 +109,7 @@ import {
   claudeModelsConnection,
   chooseConnection, connectionOf, ConnectionRefusedError, createAdded, findConnection, fleetPlannerChoice,
   InvalidConnectionError, listConnections, parseProvider, plannerLevel, projectConnection, providerIdOf, removeAdded,
-  foreignModelProblem, resumeRefusal, roleChoiceOf, roleLevel, runsHolding, settleRoles, updateAdded, type OwnProvider, type SettledRoles,
+  foreignModelProblem, pinOf, resumeRefusal, roleChoiceOf, roleLevel, runsHolding, settleRoles, updateAdded, type OwnProvider, type SettledRoles,
 } from './connections.js';
 import {
   cachedHealth, endpointModels, forgetHealth, refreshHealth, startHealthLoop, stopHealthLoop,
@@ -124,7 +124,8 @@ import { NotifyHub } from './notify.js';
 import { handleDeckRoute } from './deck.js';
 import { TelegramBot, getMe, linkCode, telegramStartLink, telegramTransport, setBotCommands } from './notify/telegram.js';
 import QRCode from 'qrcode';
-import { ANTHROPIC_MODELS } from './anthropic-models.js';
+import { ANTHROPIC_ALIASES, isClaudeModel } from './anthropic-models.js';
+import { claudeModels, type ClaudeModel } from './claude-models.js';
 import { codexHome, codexHomeUsed, codexStatus, codexStatusSoon } from './codex.js';
 import { codexShellProblem } from './codex-gate.js';
 import { costRank, describeModel, type EndpointModel } from './models.js';
@@ -144,11 +145,13 @@ import type {
   ChatMeta, Connection, CostBasis, ForemanEvent, MissionProposal, ModelChoice, Project, ProviderRef, RunMeta, Schedule, ToolPolicy,
 } from './types.js';
 
-/**
- * Curated model list for the composer pickers (GET /models). `id` is exactly
- * what the SDK receives as `options.model`.
- */
-const MODELS = ANTHROPIC_MODELS;
+/** The models of the Claude Code that `executable` names, or of the one this server uses. */
+const claudeModelsOf = async (executable?: string): Promise<ClaudeModel[]> => {
+  const base = await resolveProvider(providerOf({}), store.root);
+  const exe = executable ?? base.executable;
+  return claudeModels(async () => ({ ...providerEnv(base), ...(exe ? { pathToClaudeCodeExecutable: exe } : {}) }), exe);
+};
+const executableOf = (ref: ProviderRef | null | undefined) => (ref?.kind === 'claude-code' ? ref.executable?.trim() || undefined : undefined);
 
 /**
  * The billing mode one project will actually use. `own-login` means the pinned
@@ -231,6 +234,8 @@ interface ModelOption {
   note?: string;
   /** Its track record on this machine, from the run ledger; absent until it has one. */
   record?: string;
+  /** An earlier Claude version, folded away in the picker. */
+  older?: true;
   /** What spending on this model is: priced, free, or real-but-unquantified. */
   costBasis: CostBasis;
   /** @deprecated Mirrors `costBasis === 'priced'` for older clients. */
@@ -265,7 +270,7 @@ async function availableModels(project: Project | null): Promise<{
   // Always offered: it is the default, and the shipped configuration.
   const pinned = project ? await projectRef(project) : null;
   const claude = claudeModelsConnection(pinned);
-  for (const m of MODELS) {
+  for (const m of await claudeModelsOf(executableOf(pinned))) {
     out.push({ ...m, ...(claude ? { providerId: claude } : {}), providerLabel: 'Anthropic', costBasis: 'priced', metered: true });
   }
 
@@ -402,7 +407,7 @@ async function connectionModels(c: Connection): Promise<{
   let endpoint: string | undefined;
   let note: string | undefined;
   if (ref.kind === 'claude-code' || ref.kind === 'anthropic-api') {
-    for (const m of MODELS) out.push({ ...m, providerId: c.id, providerLabel: c.name, costBasis: 'priced', metered: true });
+    for (const m of await claudeModelsOf(executableOf(ref))) out.push({ ...m, providerId: c.id, providerLabel: c.name, costBasis: 'priced', metered: true });
   } else if (ref.kind === 'codex') {
     const home = ref.codexHome ?? codexHome();
     const codex = await codexStatusSoon(home);
@@ -445,14 +450,16 @@ async function connectionModels(c: Connection): Promise<{
  * connections.ts resolves its roles and refuses instead of falling back
  * (docs/connections.md §5).
  */
-function providerForRole(meta: RunMeta, roleProviderId?: string): ProviderRef {
+async function providerForRole(meta: RunMeta, roleProviderId?: string): Promise<ProviderRef> {
   const own = providerOf(meta);
   if (!roleProviderId) return own;
   if ('id' in own && own.id === roleProviderId) return own;
   // The two providers the machine offers without being configured for them.
   if (roleProviderId === 'ollama-local') return ollamaProvider();
   if (roleProviderId === 'codex-local') return { kind: 'codex', id: 'codex-local' };
-  return own;
+  // A resume picks from today's connections, whenever the run was recorded.
+  const picked = (await listConnections(store.root)).find((c) => c.id === roleProviderId);
+  return picked?.ref ?? own;
 }
 
 
@@ -521,11 +528,20 @@ function connectionCard(id: string, connections: Connection[]) {
 
 /** The chat footer's `who`: model, provider label, basis, and the connection when there is one. */
 function whoOf(route: Awaited<ReturnType<typeof planningRoute>>) {
+  const ownId = 'id' in route.provider ? route.provider.id : undefined;
   return {
     model: route.model,
+    /** With its version where the list has one: "Opus 5.6". */
+    modelName: route.models.find((m) => m.id === route.model)?.label ?? route.model,
     provider: route.resolved.label,
-    costBasis: route.resolved.costBasis,
-    ...(route.connection ? { connection: route.connection } : {}),
+    // The model's own answer where the list has it: a daemon on this machine is
+    // free, a cloud model it passes on is not.
+    costBasis: route.models.find((m) => m.id === route.model && 'id' in route.provider && m.providerId === route.provider.id)?.costBasis
+      ?? route.resolved.costBasis,
+    // An older provider by id only where the list carries its rows under that
+    // id; a project's own Claude login or key is the picker's first group.
+    ...(route.connection ? { connection: route.connection }
+      : ownId && route.models.some((m) => m.providerId === ownId) ? { providerId: ownId } : {}),
   };
 }
 
@@ -550,7 +566,8 @@ async function signedInProblem(resolved: ResolvedProvider): Promise<string | nul
   if (resolved.kind !== 'claude-code') return null;
   const signedIn = resolved.ownLogin
     ? await dirHasCredentials(resolved.configDir)
-    : (await detectAuth()).mode !== 'none';
+    // The default login or an environment key; or this ref's own directory, when it names another.
+    : (await detectAuth()).mode !== 'none' || await dirHasCredentials(resolved.configDir) || Boolean((await readAccount(resolved.configDir)).email);
   if (signedIn) return null;
   return 'Claude Code is not signed in on this machine, so nothing can run on it yet. ' +
     'Sign in — run `claude` in a terminal, then `/login` — and restart Foreman; ' +
@@ -1057,7 +1074,7 @@ async function crewBasesFor(
       continue;
     }
     if (!providers.has(id)) {
-      const ref = providerForRole(meta, id);
+      const ref = await providerForRole(meta, id);
       const resolved = 'id' in ref && ref.id === id
         ? await resolveProvider(ref, store.root).catch(() => null)
         : null;
@@ -1105,7 +1122,7 @@ async function crewEnvsFor(
     }
     const id = preset.providerId as string;
     if (!bases.has(id)) {
-      const ref = providerForRole(meta, id);
+      const ref = await providerForRole(meta, id);
       // providerForRole answers with the RUN's provider when the id resolves to
       // nothing it knows. That is the right answer for a role, which must run
       // somewhere; here it would quietly pin the preset to a provider nobody
@@ -2114,6 +2131,17 @@ async function servicesBase(): Promise<string> {
   return u.origin;
 }
 
+/** Points crew presets with an unnamed Claude model at this machine's Claude Code. True when one was. */
+async function crewOntoClaude(meta: RunMeta, workers: ProviderRef, connections: Connection[]): Promise<boolean> {
+  const claude = findConnection(claudeModelsConnection(workers) ?? '', connections);
+  const unnamed = (meta.crew ?? []).filter((c) => !c.providerId && !c.connection
+    && Boolean(c.model) && (workers.kind === 'codex' ? isClaudeModel(c.model) : ANTHROPIC_ALIASES.has(c.model!)));
+  if (!claude || !unnamed.length) return false;
+  if (await signedInProblem(await resolveProvider(claude.ref, store.root))) return false;
+  for (const preset of unnamed) preset.providerId = claude.id;
+  return true;
+}
+
 /**
  * Runs a mission to completion. The project must already be reserved, and
  * `ticket` is that reservation: every exit from here releases it, so the slot
@@ -2131,20 +2159,8 @@ async function driveRun(
   // A run that cannot resolve a credential must not start: dispatching anyway
   // would fall back to whatever the environment happens to hold.
   const resolved = await resolveProvider(providerOf(meta), store.root);
-  // Codex is asked about below, for the roles that run on it: here it may be
-  // the default of a run that no longer uses it.
-  const problem = resolved.kind === 'codex' ? null : providerProblem(resolved) ?? await signedInProblem(resolved);
-  if (problem) {
-    meta.status = 'error';
-    meta.endedAt = Date.now();
-    await store.writeMeta(meta).catch(() => {});
-    emit('run_error', { error: `provider unavailable — ${problem}` });
-    emit('run_finished', { status: 'error', costUsd: meta.costUsd });
-    drivingRuns.delete(meta.id);
-    releaseRepoHold(meta.id);
-    releaseProject(projectId, ticket);
-    return;
-  }
+  // Asked about below, for the roles that run on it: a mission whose models
+  // both name another connection does not need the project's own to work.
   // Each role's provider, checked against its model before anything is
   // resolved. Model and provider are picked together but stored apart, and
   // a stale pair — `fable` pinned to Codex by an older settings file — fails
@@ -2208,7 +2224,12 @@ async function driveRun(
     // resolves exactly as it always did, through providerForRole.
     let settled: SettledRoles | null = null;
     if (meta.pinsConnections) {
-      settled = settleRoles(meta, await listConnections(store.root));
+      const connections = await listConnections(store.root);
+      settled = settleRoles(meta, connections);
+      // A reviewer set to a Claude model runs on Claude, whatever the workers
+      // were given: "Opus" beside Ollama workers is not one of their models.
+      // Without a Claude to run it on it goes with the workers, as it did.
+      if (!resume && await crewOntoClaude(meta, settled.worker, connections)) settled = settleRoles(meta, connections);
       await store.writeMeta(meta).catch(() => {});
     }
     // Resolved per role. Where both roles share a provider this
@@ -2223,11 +2244,11 @@ async function driveRun(
         : meta.workerConnection ? await resolveProvider(pinned.worker, store.root) : resolved;
     } else {
       directorBase = meta.directorProviderId
-        ? await resolveProvider(providerForRole(meta, meta.directorProviderId), store.root)
+        ? await resolveProvider(await providerForRole(meta, meta.directorProviderId), store.root)
         : resolved;
       workerBase = meta.workerProviderId === meta.directorProviderId
         ? directorBase
-        : await resolveProvider(providerForRole(meta, meta.workerProviderId), store.root);
+        : await resolveProvider(await providerForRole(meta, meta.workerProviderId), store.root);
     }
     // Each role's provider carries the model that role will run, so the
     // SDK's aliases (haiku/sonnet/opus) resolve to something its server
@@ -2238,8 +2259,9 @@ async function driveRun(
     const directorProvider = withRoleModel(directorBase, meta.directorModel);
     const workerProvider = withRoleModel(workerBase, meta.workerModel);
     for (const p of new Set([directorProvider, workerProvider])) {
-      const roleProblem = providerProblem(p);
-      if (roleProblem) throw new Error(roleProblem);
+      // Codex answers for itself, with the login read afresh, in agentEnvFor.
+      const roleProblem = providerProblem(p) ?? (p.kind === 'codex' ? null : await signedInProblem(p));
+      if (roleProblem) throw new Error(`provider unavailable — ${roleProblem}`);
     }
     // An Anthropic catalogue model on another server dies as that server's
     // own 400 two turns in; refused here instead, with what to pick.
@@ -2250,6 +2272,12 @@ async function driveRun(
       const foreign = foreignModelProblem(role, model, p.wire, p.label);
       if (foreign) throw new ConnectionRefusedError(foreign);
     }
+    const claudeName = async (p: ResolvedProvider, model: ModelChoice) =>
+      (p.wire === 'anthropic-native' ? (await claudeModelsOf(p.executable)).find((m) => m.id === model && m.model !== 'latest')?.label : undefined);
+    meta.modelNames = {
+      director: await claudeName(directorProvider, meta.directorModel),
+      worker: await claudeName(workerProvider, meta.workerModel),
+    };
     agentEnv = {
       director: await agentEnvFor(directorProvider, DISPATCH_AGE_MS),
       worker: await agentEnvFor(workerProvider, DISPATCH_AGE_MS),
@@ -2331,8 +2359,8 @@ async function driveRun(
   try {
     if (changes?.directorChanged || changes?.workerChanged) {
       const parts = [
-        changes.directorChanged ? `director → ${meta.directorModel}` : null,
-        changes.workerChanged ? `workers → ${meta.workerModel}` : null,
+        changes.directorChanged ? `director → ${meta.modelNames?.director ?? meta.directorModel}` : null,
+        changes.workerChanged ? `workers → ${meta.modelNames?.worker ?? meta.workerModel}` : null,
       ].filter(Boolean).join(', ');
       emit('models_changed', {
         text: `Models updated from Settings before resume: ${parts}.` +
@@ -2506,6 +2534,8 @@ async function effectiveSettings(projectId: string): Promise<{
   directorConnectionId?: string; workerConnectionId?: string; plannerConnectionId?: string;
   /** In a repository, each mission runs on a branch of its own (default on). */
   gitBranchPerMission: boolean;
+  /** Roles whose model is the project's and whose connection is the global one: two picks, not one. */
+  mixed: { director: boolean; worker: boolean };
   /** A mission in a worktree may use its parent repository without asking (default on). */
   allowWorktreeParent: boolean;
   /** Whether missions here run in the project folder or each in a worktree of its own. */
@@ -2542,6 +2572,10 @@ async function effectiveSettings(projectId: string): Promise<{
     ...roleChoiceOf('planner', plannerLevel(p, g)),
     ...roleChoiceOf('director', roleLevel('director', p, g)),
     ...roleChoiceOf('worker', roleLevel('worker', p, g)),
+    mixed: {
+      director: Boolean(str(p.directorModel)) && roleLevel('director', p, g) === g,
+      worker: Boolean(str(p.workerModel)) && roleLevel('worker', p, g) === g,
+    },
     gitBranchPerMission: (p.gitBranchPerMission ?? g.gitBranchPerMission) !== false,
     allowWorktreeParent: (p.allowWorktreeParent ?? g.allowWorktreeParent) !== false,
     isolation: isolationChoice(p.isolation ?? g.isolation),
@@ -2828,17 +2862,33 @@ async function startRun(
   const rolePins: Pick<RunMeta, 'directorConnection' | 'workerConnection'> = {};
   let refused: string | null = null;
   const project = await store.getProject(projectId).catch(() => null);
+  // Settings' connection goes with the model it was picked with. A model that
+  // came from elsewhere with no word on where it runs (the phone, MCP, a
+  // script, a project's older settings) gets that connection only if it serves
+  // the model. driveRun checks, so it is left unpinned, but it has to exist: a
+  // connection that is gone is a refusal here as anywhere.
+  const directorApart = Boolean(directorModel) || settings.mixed.director;
+  const workerApart = Boolean(workerModel) || settings.mixed.worker;
   const directorConnectionId = roleProviders.director === undefined ? settings.directorConnectionId : undefined;
   const workerConnectionId = roleProviders.worker === undefined ? settings.workerConnectionId : undefined;
   if (project?.connectionId || directorConnectionId || workerConnectionId) {
     try {
       const connections = await listConnections(store.root);
-      if (project?.connectionId) own = projectConnection(project, connections);
+      if (project?.connectionId) {
+        // One that is gone matters only to a role that names nothing itself.
+        const director = roleProviders.director ?? directorConnectionId ?? settings.directorProviderId;
+        const worker = roleProviders.worker ?? workerConnectionId ?? settings.workerProviderId;
+        const gone = !findConnection(project.connectionId, connections);
+        const instead = gone && director && worker ? findConnection(director, connections) : null;
+        own = instead ? { ref: instead.ref, pin: pinOf(instead) } : projectConnection(project, connections);
+      }
       if (directorConnectionId) {
-        rolePins.directorConnection = chooseConnection('director', { connectionId: directorConnectionId }, own, connections).pin;
+        const { pin } = chooseConnection('director', { connectionId: directorConnectionId }, own, connections);
+        if (!directorApart) rolePins.directorConnection = pin;
       }
       if (workerConnectionId) {
-        rolePins.workerConnection = chooseConnection('workers', { connectionId: workerConnectionId }, own, connections).pin;
+        const { pin } = chooseConnection('workers', { connectionId: workerConnectionId }, own, connections);
+        if (!workerApart) rolePins.workerConnection = pin;
       }
     } catch (err) {
       refused = err instanceof ConnectionRefusedError ? err.message : `could not read connections: ${String(err)}`;
@@ -2864,8 +2914,8 @@ async function startRun(
     workerModel: workerModel ?? settings.workerModel,
     // Which provider serves each role — from the model that was picked, so
     // choosing a model chooses where that role runs.
-    directorProviderId: roleProviders.director ?? settings.directorProviderId,
-    workerProviderId: roleProviders.worker ?? settings.workerProviderId,
+    directorProviderId: roleProviders.director ?? (directorApart ? directorConnectionId : undefined) ?? settings.directorProviderId,
+    workerProviderId: roleProviders.worker ?? (workerApart ? workerConnectionId : undefined) ?? settings.workerProviderId,
     ownerPid: process.pid,
     browserTools: browserTools || undefined,
     budgetWarnAt: settings.budgetWarnAt,
@@ -3180,7 +3230,8 @@ function startScheduledRun(
     modelChoice(s.directorModel), modelChoice(s.workerModel),
     /screenshot|browser|render|console/i.test(s.brief),
     providerOf(project),
-    { director: s.directorProviderId, worker: s.workerProviderId },
+    // Beside a model, an empty one is the project's own provider.
+    { director: s.directorModel ? s.directorProviderId : undefined, worker: s.workerModel ? s.workerProviderId : undefined },
     { startedBy, scheduleId: s.id, scheduleName: s.name },
   ));
 }
@@ -3445,10 +3496,11 @@ function parseScheduleBody(
     return { error: 'cadence is required' };
   }
   for (const key of ['directorModel', 'workerModel'] as const) {
-    if (typeof b[key] === 'string' && (b[key] as string).trim()) fields[key] = modelChoice(b[key]);
+    // Empty is an answer: back to whatever Settings names.
+    if (typeof b[key] === 'string') fields[key] = modelChoice(b[key]) ?? '';
   }
   for (const key of ['directorProviderId', 'workerProviderId'] as const) {
-    if (typeof b[key] === 'string' && (b[key] as string).trim()) fields[key] = (b[key] as string).trim();
+    if (typeof b[key] === 'string') fields[key] = (b[key] as string).trim();
   }
   if (typeof b.enabled === 'boolean') fields.enabled = b.enabled;
   return { fields };
@@ -3701,6 +3753,8 @@ const server = http.createServer(async (req, res) => {
         const iso = await isolationFor(p);
         return {
           ...p,
+          // The oldest records name a Claude install in their own field.
+          ...(p.claudeInstance && !p.provider ? { provider: providerOf(p) } : {}),
           // The EFFECTIVE isolation — 'worktree' degraded to 'shared' for a
           // folder that is not a repository, exactly as a dispatch would read it.
           isolation: iso.isolation,

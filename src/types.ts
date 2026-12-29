@@ -427,6 +427,11 @@ export interface RunMeta {
   /** Model override for worker sessions (cost lever). */
   workerModel?: ModelChoice;
   /**
+   * The Claude version each role's alias stood for when the run last started
+   * ("Opus 5.6"). `opus` moves on with Claude Code; what ran does not.
+   */
+  modelNames?: { director?: string; worker?: string };
+  /**
    * Provider serving each role, when it differs from the run's own.
    *
    * A model carries the provider that serves it, so a run can put a capable

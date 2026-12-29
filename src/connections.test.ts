@@ -644,8 +644,10 @@ test('foreignModelProblem: a catalogue model on another wire is refused with wha
   const said = foreignModelProblem('director', 'fable', 'codex', 'Codex · ~/.codex');
   assert.match(said ?? '', /the director was given 'fable', an Anthropic model/);
   assert.match(said ?? '', /runs on Codex · ~\/.codex/);
-  // The concrete id behind the alias is the same mistake.
-  assert.ok(foreignModelProblem('workers', 'claude-fable-5-1', 'anthropic-direct', 'Ollama'));
+  // Codex never serves the concrete id either; a proxy may list exactly that.
+  assert.ok(foreignModelProblem('workers', 'claude-fable-5-1', 'codex', 'Codex'));
+  assert.ok(foreignModelProblem('workers', 'opus', 'anthropic-direct', 'Ollama'));
+  assert.equal(foreignModelProblem('workers', 'claude-fable-5-1', 'anthropic-direct', 'My proxy'), null);
   // Not refused: a native wire, no model, or a model the catalogue does not claim.
   assert.equal(foreignModelProblem('director', 'fable', 'anthropic-native', 'Claude Code'), null);
   assert.equal(foreignModelProblem('director', undefined, 'codex', 'Codex'), null);

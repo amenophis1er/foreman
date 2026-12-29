@@ -1,7 +1,7 @@
 import type { CSSProperties } from 'react';
 import type { ConnectionRow } from '../settings/ConnectionsPanel';
 
-/** One row of `GET /models`. `id` is what the run API accepts; `model` is the exact model string shown in mono. */
+/** One row of `GET /models`. `id` is what the run API accepts; `label` carries the version ("Opus 5.6"); `model` is the exact model string, shown as the row's tooltip. */
 export interface ModelInfo {
   id: string;
   label: string;
@@ -39,6 +39,16 @@ export interface ModelSelectProps {
   /** Line shown at the top of the listbox — why the list is short or empty
    *  (an unreachable endpoint reads differently from one with nothing pulled). */
   note?: string;
+  /** Name of the leading "Default" row, e.g. `Same as the workers`. */
+  inheritLabel?: string;
+  /** Where a model with no `providerId` runs, when that is not simply the first row offering it. */
+  unnamedLabel?: string;
+  /** Trigger text for an empty value when there is no Default row. */
+  placeholder?: string;
+  /** Borderless and small, for a footer such as the chat bar's. */
+  quiet?: boolean;
+  /** Tooltip on the trigger. */
+  title?: string;
   /** What the "Default" row inherits from, when it is not a Claude Code
    *  install — e.g. `the provider's default model`. */
   inheritNote?: string;
@@ -64,3 +74,7 @@ export declare namespace ModelSelect {
   function useModels(source?: string | (() => Promise<ModelInfo[]>)): { models: ModelInfo[] | null; loading: boolean; error: string | null };
 }
 export declare const FALLBACK_MODELS: ModelInfo[];
+/** The connection an id names, tolerating ids from before connections (`ollama-local`, `codex-local`, `pr-…`). An unknown id comes back as is. */
+export declare function connectionIdOf(id: string | undefined, connections?: ConnectionRow[] | null): string | undefined;
+/** The row a stored (model, connection) choice means; a bare model id is the first row offering it. */
+export declare function findModel(models: ModelInfo[] | null | undefined, id: string | undefined, providerId?: string, connections?: ConnectionRow[] | null): ModelInfo | undefined;

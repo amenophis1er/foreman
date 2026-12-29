@@ -6,7 +6,7 @@ import { TextInput } from '../forms/TextInput';
 import { Switch } from '../forms/Switch';
 import { Banner } from '../status/Banner';
 import { ConfirmDialog } from '../overlay/ConfirmDialog';
-import { HealthDot } from '../forms/ConnectionSelect';
+import { HealthDot } from '../forms/ConnectionHealth';
 import { shortPath } from '../core/path';
 
 /**
@@ -77,7 +77,7 @@ export function ConnectionsPanel({
     <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--sp-3)', ...style }}>
       <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--ink-1)', lineHeight: 'var(--lh-prose)' }}>
         Everything a mission can run on. The ones found on this machine are listed for you; add a service or a server of
-        your own below. Choose which one does what under <b style={{ color: 'var(--ink-0)' }}>Models</b>, or per project.
+        your own below. Every model picker offers what they serve.
       </div>
       {error && <Banner tone="error" inline>Could not load connections — {error}</Banner>}
       {connections == null && loading && <Empty>Loading connections…</Empty>}

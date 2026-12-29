@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useState } from 'react';
 import { Modal, ModalFooter } from '../overlay/Modal';
 import { Button } from '../core/Button';
 import { IconButton } from '../core/IconButton';
@@ -8,8 +8,7 @@ import { Switch } from '../forms/Switch';
 import { TextInput } from '../forms/TextInput';
 import { Textarea } from '../forms/Textarea';
 import { Field } from '../forms/Field';
-import { ModelSelect } from '../forms/ModelSelect';
-import { ConnectionSelect } from '../forms/ConnectionSelect';
+import { ModelSelect, findModel } from '../forms/ModelSelect';
 import { ConnectionsPanel } from './ConnectionsPanel';
 import { Empty } from '../core/Empty';
 import { NotifyPanel } from './NotifyPanel';
@@ -94,7 +93,7 @@ const GUARDED = ['Bash', 'Write', 'Edit', 'WebFetch', 'spawn_worker'];
  * Global settings with an optional per-project overlay. In project scope every row shows whether it inherits or overrides;
  * overrides can be reset to global. Nothing persists until Save.
  */
-export function SettingsModal({ global, project, projectName, projectIsRepo, projectGitRoot, projectFolder, saveError, models, modelsLoading, modelsNote, projectConnectionId, provider, connections, connectionsLoading, connectionsError, connectionActions, connectionModels, notify, scope: scopeProp, onScope, section: sectionProp, onSection, onSave, onClose, onUnlink, style }) {
+export function SettingsModal({ global, project, projectName, projectIsRepo, projectGitRoot, projectFolder, saveError, models, modelsLoading, modelsNote, projectConnectionId, provider, connections, connectionsLoading, connectionsError, connectionActions, notify, scope: scopeProp, onScope, section: sectionProp, onSection, onSave, onClose, onUnlink, style }) {
   const [localScope, setLocalScope] = useState(scopeProp ?? 'global');
   const [localSection, setLocalSection] = useState(sectionProp ?? 'models');
   const scope = onScope ? scopeProp : localScope;
@@ -103,20 +102,17 @@ export function SettingsModal({ global, project, projectName, projectIsRepo, pro
   const setSection = onSection ?? setLocalSection;
   const [g, setG] = useState({ ...DEFAULT_SETTINGS, ...global });
   const [p, setP] = useState({ ...project });
-  // The project's default connection isn't a settings key — it's saved
-  // through PATCH /projects/:id, not PUT /settings — so it gets its own bit of
-  // state and its own dirty check, then rides along in onSave for the caller
-  // to route. A project still on a legacy provider blob (no connection id)
-  // starts on the LEGACY marker: shown as what it is, never converted.
+  // What this project ran on before a model named where it runs. No longer
+  // something to choose, but a project that has one still falls back to it, so
+  // it is shown, with the way to clear it. Saved through PATCH /projects/:id.
   const initialConn = projectConnectionId || (provider ? LEGACY : '');
   const [conn, setConn] = useState(initialConn);
   const connDirty = conn !== initialConn;
   const dirty = JSON.stringify(g) !== JSON.stringify({ ...DEFAULT_SETTINGS, ...global }) || JSON.stringify(p) !== JSON.stringify({ ...project }) || connDirty;
   const isProject = scope === 'project';
-  // Why a role's model was just cleared, per role (or preset id) — shown on
-  // the control until the next pick, so no reset happens out of sight.
-  const [resetNote, setResetNote] = useState({});
-
+  // A project's own login or key is a choice for that project's roles only.
+  const shared = (models ?? []).filter((m) => m.providerId !== '');
+  const offered = isProject ? models : models && shared;
   const get = (k) => (isProject && k in p ? p[k] : g[k]);
   const set = (k, v) => (isProject ? setP((s) => ({ ...s, [k]: v })) : setG((s) => ({ ...s, [k]: v })));
   // Several keys at once; `undefined` removes a key rather than storing it.
@@ -134,14 +130,6 @@ export function SettingsModal({ global, project, projectName, projectIsRepo, pro
     if (k.endsWith('Model')) { delete n[k.replace(/Model$/, 'ProviderId')]; delete n[k.replace(/Model$/, 'ConnectionId')]; }
     return n;
   });
-  const connectionName = (id) => (connections ?? []).find((c) => c.id === id)?.name ?? id;
-  // Every connection a row on screen is pointed at, so its model list is
-  // fetched once and kept for as long as the modal is open.
-  const wantedConnections = [
-    ...ROLES.map((r) => get(`${r.role}ConnectionId`)),
-    ...(get('crewPresets') || []).map((c) => c.connectionId),
-  ].filter((id) => typeof id === 'string' && id);
-  const connModels = useConnectionModels(connectionModels, wantedConnections);
   // Unknown means the caller has not said (the fleet's global scope, where
   // there is no folder to judge): allow the choice, and let the server refuse.
   const isRepo = projectIsRepo !== false;
@@ -164,59 +152,49 @@ export function SettingsModal({ global, project, projectName, projectIsRepo, pro
   const body = {
     models: <>
       <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--ink-1)', lineHeight: 'var(--lh-prose)', paddingBottom: 'var(--sp-2)' }}>
-        Each role names a connection and a model on it. <b style={{ color: 'var(--ink-0)' }}>Default</b> connection
-        means the project’s own; changing a role’s connection resets only that role’s model.
+        {isProject
+          ? 'What this project’s first mission starts from, and what its schedules run on. After that the plan starts from the models you last used here. The planner’s is also in its chat.'
+          : 'What a project’s first mission starts from, and what runs when nobody is there to choose: schedules, and missions started from your phone or another agent. Otherwise you pick the planner in its chat, and the director and workers on the plan.'}
       </div>
       {ROLES.filter((r) => !r.globalOnly || !isProject).map((r) => {
         const modelKey = `${r.role}Model`;
         const connKey = `${r.role}ConnectionId`;
         const provKey = `${r.role}ProviderId`;
-        const connId = get(connKey) || '';
-        const scoped = connId ? connModels[connId] : null;
-        const fleetFollows = r.role === 'fleetPlanner' && !get('fleetPlannerModel');
-        const pointAt = (id) => {
-          const had = get(modelKey);
-          setMany({
-            // Project scope: Default is an override too — "this project's own
-            // connection" even where the global row names another.
-            [connKey]: id || (isProject ? '' : undefined),
-            [modelKey]: '',
-            [provKey]: isProject ? '' : undefined,
-          });
-          setResetNote((n) => ({ ...n, [r.role]: had ? `Model reset to Default for ${id ? connectionName(id) : 'the default connection'}.` : null }));
-        };
-        const note = resetNote[r.role]
-          ?? (r.role === 'fleetPlanner' && connId && fleetFollows ? 'Pick a model — without one the fleet planner follows the planner’s connection.' : null);
+        // A project's model beside a global connection keeps it where that
+        // serves the model, as at dispatch.
+        const own = [modelKey, connKey, provKey].some((k) => k in p);
+        // The model and its connection are one choice, so they come from one level.
+        const level = isProject && own ? p : g;
+        const kept = isProject && r.role !== 'planner' && own && p[connKey] == null && p[provKey] == null ? g[connKey] || g[provKey] : undefined;
+        const on = kept && findModel(models, p[modelKey], kept, connections) ? kept : level[connKey] || level[provKey]
+          // Named nowhere: the project's older default, where it serves the model.
+          || (isProject && conn && conn !== LEGACY && findModel(models, level[modelKey], conn, connections) ? conn : undefined);
+        const follows = r.role === 'fleetPlanner';
         return (
-          <Row key={r.role} label={r.label} hint={r.hint}
-            overridden={isProject && [modelKey, connKey, provKey].some((k) => k in p)}
-            inherits={isProject && ![modelKey, connKey, provKey].some((k) => k in p)}
-            onReset={() => { reset(modelKey); setResetNote((n) => ({ ...n, [r.role]: null })); }}>
-            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4 }}>
-              <div style={{ display: 'flex', gap: 'var(--sp-2)', alignItems: 'center' }}>
-                <ConnectionSelect align="right" value={connId} connections={connections}
-                  defaultNote={isProject ? 'This project’s default connection' : 'Each project’s default connection'}
-                  onChange={(id) => pointAt(id)} />
-                {connId ? (
-                  <ModelSelect align="right" allowDefault={true} inheritNote="the connection’s own default model"
-                    models={scoped?.models ?? []} loading={!scoped || scoped.loading} note={scoped?.note}
-                    value={get(modelKey) || ''}
-                    onChange={(v) => { setMany({ [modelKey]: v }); setResetNote((n) => ({ ...n, [r.role]: null })); }} />
-                ) : (
-                  <ModelSelect align="right" allowDefault={true} inheritNote="Uses the project provider; global roles use Claude Code"
-                    models={models} loading={modelsLoading} note={modelsNote}
-                    value={r.role === 'fleetPlanner' ? get('fleetPlannerModel') || get('plannerModel') : get(modelKey)}
-                    onChange={(v, m) => {
-                      setMany({ [modelKey]: v, [provKey]: r.anthropicFallback ? (v ? m?.providerId || 'anthropic' : '') : m?.providerId });
-                      setResetNote((n) => ({ ...n, [r.role]: null }));
-                    }} />
-                )}
-              </div>
-              {note && <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--status-warning)' }}>{note}</span>}
-            </div>
+          <Row key={r.role} label={r.label} hint={r.hint} overridden={isProject && own} inherits={isProject && !own}
+            onReset={() => reset(modelKey)}>
+            <ModelSelect align="right" allowDefault={follows} inheritLabel="Same as the planner" inheritNote="follows the planner’s model"
+              placeholder="Foreman’s default" models={offered} loading={modelsLoading} note={modelsNote} connections={connections}
+              value={level[modelKey] || ''} providerId={on}
+              onChange={(id, m) => {
+                const named = Boolean(m?.providerId) && (connections ?? []).some((c) => c.id === m.providerId);
+                setMany({
+                  [modelKey]: id || undefined,
+                  [connKey]: named ? m.providerId : undefined,
+                  [provKey]: named ? undefined : m?.providerId,
+                });
+              }} />
           </Row>
         );
       })}
+      {isProject && initialConn && (
+        <Row label="Older default connection"
+          hint={conn
+            ? `Set before a model said where it runs. A role above that names no connection still runs on ${initialConn === LEGACY ? LEGACY_KIND[provider.kind] ?? provider.kind : (connections ?? []).find((c) => c.id === initialConn)?.name ?? initialConn}.`
+            : 'Cleared when you save.'}>
+          <Button size="sm" onClick={() => setConn(conn ? '' : initialConn)}>{conn ? 'Clear' : 'Keep it'}</Button>
+        </Row>
+      )}
     </>,
     crew: <>
       <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--ink-1)', lineHeight: 'var(--lh-prose)', paddingBottom: 'var(--sp-2)' }}>
@@ -228,8 +206,8 @@ export function SettingsModal({ global, project, projectName, projectIsRepo, pro
       <Row label="Presets" hint="Offered in the composer, in this order. Nothing here runs on its own."
         overridden={overridden('crewPresets')} inherits={isProject && !overridden('crewPresets')} onReset={() => reset('crewPresets')} stacked>
         <CrewPresets value={get('crewPresets') || BUILT_IN_PRESETS} onChange={(v) => set('crewPresets', v)}
-          models={models} modelsLoading={modelsLoading} modelsNote={modelsNote}
-          connections={connections} connModels={connModels} />
+          models={models && shared} modelsLoading={modelsLoading} modelsNote={modelsNote}
+          connections={connections} />
       </Row>
     </>,
     budget: <>
@@ -268,24 +246,7 @@ export function SettingsModal({ global, project, projectName, projectIsRepo, pro
           and a chat belong to the operator, not to a project. */}
       {!isProject && notify && <NotifyPanel {...notify} />}
     </>,
-    provider: isProject ? (
-      <>
-        <Row label="Default connection"
-          hint={conn === LEGACY
-            ? 'Set before connections existed, and still what this project runs on. Pick a connection to replace it; Server default clears it.'
-            : 'What this project’s roles run on unless one picks its own under Models. Server default is this machine’s Claude Code.'}>
-          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4 }}>
-            <ConnectionSelect align="right" value={conn} connections={connections} defaultLabel="Server default"
-              defaultNote="This machine’s Claude Code, as the server runs it"
-              extra={provider && !projectConnectionId
-                ? { value: LEGACY, label: `Legacy provider: ${LEGACY_KIND[provider.kind] ?? provider.kind}`, note: 'Not a connection — pick one to replace it' }
-                : undefined}
-              onChange={(id) => setConn(id)} />
-            <button type="button" onClick={() => setScope('global')} style={linkStyle}>Manage connections</button>
-          </div>
-        </Row>
-      </>
-    ) : (
+    provider: (
       <ConnectionsPanel connections={connections ?? null} loading={connectionsLoading} error={connectionsError}
         onCreate={connectionActions?.create} onUpdate={connectionActions?.update} onRemove={connectionActions?.remove}
         onTest={connectionActions?.test} onClearKey={connectionActions?.clearKey} />
@@ -339,12 +300,13 @@ export function SettingsModal({ global, project, projectName, projectIsRepo, pro
       </div>
       <div style={{ flex: 1, minHeight: 0, display: 'grid', gridTemplateColumns: '11.25rem 1fr' }}>
         <nav style={{ background: 'var(--bg-inset)', borderRight: '1px solid var(--line)', padding: 'var(--sp-2)', display: 'flex', flexDirection: 'column', gap: 2 }}>
-          {SETTINGS_SECTIONS.map((s) => <NavItem key={s.id} s={s} selected={s.id === section} dot={isProject && (sectionHasOverride(s.id, p) || (s.id === 'provider' && !!conn))} onClick={() => setSection(s.id)} />)}
+          {SETTINGS_SECTIONS.map((s) => <NavItem key={s.id} s={s} selected={s.id === section} dot={isProject && sectionHasOverride(s.id, p)} onClick={() => setSection(s.id)} />)}
         </nav>
         <div style={{ minHeight: 0, overflowY: 'auto', padding: 'var(--sp-3) var(--sp-5)' }}>
           <div style={{ display: 'flex', alignItems: 'baseline', gap: 'var(--sp-2)', marginBottom: 'var(--sp-2)' }}>
             <span style={{ fontSize: 'var(--fs-lg)', fontWeight: 'var(--fw-semibold)' }}>{current.label}</span>
-            {isProject && <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)' }}>Overrides for <span style={{ fontFamily: 'var(--font-mono)' }}>{projectName}</span>. Rows without a change inherit global.</span>}
+            {isProject && current.id === 'provider' && <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)' }}>Your accounts and keys, shared by every project.</span>}
+            {isProject && current.id !== 'provider' && <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)' }}>Overrides for <span style={{ fontFamily: 'var(--font-mono)' }}>{projectName}</span>. Rows without a change inherit global.</span>}
           </div>
           {body[current.id]}
         </div>
@@ -356,7 +318,7 @@ export function SettingsModal({ global, project, projectName, projectIsRepo, pro
         <span style={{
           fontSize: 'var(--fs-xs)', minWidth: 0,
           color: saveError ? 'var(--status-critical)' : dirty ? 'var(--status-warning)' : 'var(--ink-2)',
-        }}>{saveError ? `Not saved — ${saveError}` : dirty ? 'Unsaved changes' : current.id === 'provider' && !isProject ? 'Connections are saved as you change them' : 'Nothing to save'}</span>
+        }}>{saveError ? `Not saved — ${saveError}` : dirty ? 'Unsaved changes' : current.id === 'provider' ? 'Connections are saved as you change them' : 'Nothing to save'}</span>
         <span style={{ marginLeft: 'auto', display: 'flex', gap: 'var(--sp-2)' }}>
           <Button onClick={onClose}>Cancel</Button>
           <Button variant="primary" disabled={!dirty} onClick={() => onSave?.({ global: g, project: p, connectionId: connDirty && conn !== LEGACY ? conn || null : undefined })}>Save</Button>
@@ -380,46 +342,13 @@ function sectionHasOverride(id, p) { return (SECTION_KEYS[id] || []).some((k) =>
 const LEGACY = '__legacy__';
 const LEGACY_KIND = { 'claude-code': 'Claude Code', 'anthropic-api': 'Anthropic API', codex: 'Codex', 'openai-compatible': 'custom endpoint' };
 
-/**
- * The model roles, each a connection + a model. `anthropicFallback` keeps the
- * planners' old rule for the Default case: a picked model with no provider is
- * Anthropic's, written as such.
- */
+/** The model roles. */
 const ROLES = [
   { role: 'director', label: 'Director', hint: 'Plans, delegates, verifies. Opus by default; Fable for long-horizon work.' },
   { role: 'worker', label: 'Workers', hint: 'Implement scoped tasks. Cheaper models cut cost sharply.' },
-  { role: 'planner', label: 'Planner', hint: 'Talks the next mission through with you and reads the project. Conversation, not deep reasoning; Sonnet by default.', anthropicFallback: true },
-  { role: 'fleetPlanner', label: 'Fleet planner', hint: 'The front desk on your phone: knows every project, opens planning, proposes, steers. Fast tool calls matter more than depth; follows the planner when unset.', anthropicFallback: true, globalOnly: true },
+  { role: 'planner', label: 'Planner', hint: 'Talks the next mission through with you and reads the project. Conversation, not deep reasoning; Sonnet by default.' },
+  { role: 'fleetPlanner', label: 'Fleet planner', hint: 'The front desk on your phone: knows every project, opens planning, proposes, steers. Fast tool calls matter more than depth; follows the planner when unset.', globalOnly: true },
 ];
-
-const linkStyle = {
-  background: 'none', border: 0, padding: 0, font: 'inherit', fontSize: 'var(--fs-xs)', color: 'var(--ink-2)',
-  cursor: 'pointer', textDecoration: 'underline', textUnderlineOffset: 2,
-};
-
-/**
- * Model lists for the connections rows on screen point at, one fetch per
- * connection for the life of the modal. `load` answers `{models, note}`.
- */
-function useConnectionModels(load, ids) {
-  const [cache, setCache] = useState({});
-  const asked = useRef(new Set());
-  const loadRef = useRef(load);
-  loadRef.current = load;
-  const key = [...new Set(ids)].sort().join('|');
-  useEffect(() => {
-    if (!loadRef.current) return;
-    for (const id of key ? key.split('|') : []) {
-      if (asked.current.has(id)) continue;
-      asked.current.add(id);
-      setCache((c) => ({ ...c, [id]: { models: null, loading: true } }));
-      Promise.resolve(loadRef.current(id))
-        .then((r) => setCache((c) => ({ ...c, [id]: { models: r?.models ?? [], note: r?.note, loading: false } })))
-        .catch(() => setCache((c) => ({ ...c, [id]: { models: [], note: 'Could not load this connection’s models.', loading: false } })));
-    }
-  }, [key]);
-  return cache;
-}
 
 const KINDS = [{ value: 'reviewer', label: 'Reviewer' }, { value: 'specialist', label: 'Specialist' }];
 const PRESET_TOOLS = [{ value: 'read-only', label: 'Read-only' }, { value: 'default', label: 'Default' }];
@@ -441,15 +370,10 @@ function presetId(name, taken) {
  * `onChange` gets the whole array back on every keystroke, because that is what
  * the settings key is — an override replaces the list, it never merges into it.
  */
-function CrewPresets({ value, onChange, models, modelsLoading, modelsNote, connections, connModels }) {
+function CrewPresets({ value, onChange, models, modelsLoading, modelsNote, connections }) {
   const [open, setOpen] = useState(null);
-  // Why a preset's model was just cleared, by preset id — on the control.
-  const [resetNote, setResetNote] = useState({});
   const patch = (i, k, v) => onChange(value.map((c, j) => (j === i ? { ...c, [k]: v } : c)));
-  const modelLabel = (c) => {
-    const list = c.connectionId ? connModels?.[c.connectionId]?.models : models;
-    return (list || []).find((m) => m.id === c.model)?.label || c.model || 'Default';
-  };
+  const modelLabel = (c) => (c.model ? findModel(models, c.model, c.connectionId || c.providerId, connections)?.label ?? c.model : 'same as the workers');
   const connName = (id) => (connections ?? []).find((x) => x.id === id)?.name ?? id;
   const add = () => {
     const id = presetId('preset', value.map((c) => c.id));
@@ -507,30 +431,16 @@ function CrewPresets({ value, onChange, models, modelsLoading, modelsNote, conne
                         ? { ...x, kind: v, requiredForDone: v === 'reviewer' ? x.requiredForDone : false }
                         : x)))} />
                   </Field>
-                  <Field label="Connection" layout="stacked" hint={resetNote[c.id] ?? undefined}>
-                    {/* `providerId` is written beside `connectionId` because it
-                        is what a run reads off a frozen preset; the server
-                        prefers connectionId when both are present. */}
-                    <ConnectionSelect value={c.connectionId || ''} connections={connections}
-                      defaultNote="The project’s default connection"
-                      onChange={(id) => {
-                        onChange(value.map((x, j) => (j === i ? { ...x, connectionId: id || undefined, providerId: id || undefined, model: '' } : x)));
-                        setResetNote((n) => ({ ...n, [c.id]: c.model ? 'Model reset to Default.' : null }));
-                      }} />
-                  </Field>
                   <Field label="Model" layout="stacked">
-                    {c.connectionId ? (
-                      <ModelSelect allowDefault={true} inheritNote="the connection’s own default model"
-                        models={connModels?.[c.connectionId]?.models ?? []} loading={!connModels?.[c.connectionId] || connModels[c.connectionId].loading}
-                        note={connModels?.[c.connectionId]?.note}
-                        value={c.model || ''} onChange={(v, m) => {
-                          onChange(value.map((x, j) => (j === i ? { ...x, model: v, providerId: m?.providerId ?? x.connectionId } : x)));
-                          setResetNote((n) => ({ ...n, [c.id]: null }));
-                        }} />
-                    ) : (
-                      <ModelSelect allowDefault={true} inheritNote="Uses the project provider; global roles use Claude Code" models={models} loading={modelsLoading} note={modelsNote}
-                        value={c.model || ''} onChange={(v, m) => onChange(value.map((x, j) => (j === i ? { ...x, model: v, providerId: m?.providerId } : x)))} />
-                    )}
+                    {/* `providerId` is written beside `connectionId` because it
+                        is what a run reads off a frozen preset. */}
+                    <ModelSelect unnamedLabel="Claude" inheritLabel="Same as the workers" inheritNote="the mission’s worker model"
+                      models={models} loading={modelsLoading} note={modelsNote} connections={connections}
+                      value={c.model || ''} providerId={c.connectionId || c.providerId}
+                      onChange={(id, m) => onChange(value.map((x, j) => (j === i ? {
+                        ...x, model: id, providerId: m?.providerId,
+                        connectionId: (connections ?? []).some((y) => y.id === m?.providerId) ? m.providerId : undefined,
+                      } : x)))} />
                   </Field>
                 </div>
                 {/* No grabber: it is the one native-styled control in a modal

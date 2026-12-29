@@ -15,7 +15,7 @@
  * is left alone, except for the one pairing that can never work: an
  * Anthropic model on a provider that only serves its own catalogue.
  */
-import { ANTHROPIC_ALIASES } from './anthropic-models.js';
+import { isClaudeModel } from './anthropic-models.js';
 
 export interface KnownModel {
   id: string;
@@ -33,8 +33,6 @@ export interface Reconciled {
   /** Set when the pairing had to change; one sentence, for the transcript. */
   note?: string;
 }
-
-const isAnthropic = (model: string) => ANTHROPIC_ALIASES.has(model) || /^claude-/i.test(model);
 
 /**
  * The provider a role should run on, given what it was handed and what the
@@ -63,7 +61,7 @@ export function reconcileRole(
       note: `${role}: ${model} is served by ${served ? known.label ?? served : 'the project\'s provider'}, not ${given ? models.find((m) => m.providerId === given)?.label ?? given : 'the project\'s provider'}; corrected.`,
     };
   }
-  if (given && CLOSED_PROVIDERS.has(given) && isAnthropic(model)) {
+  if (given && CLOSED_PROVIDERS.has(given) && isClaudeModel(model)) {
     return { providerId: undefined, note: `${role}: ${model} is an Anthropic model and ${given} cannot serve it; running it on the project's provider instead.` };
   }
   return { providerId: given };

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Button } from '../core/Button';
 import { Icon } from '../core/Icon';
-import { ModelSelect } from '../forms/ModelSelect';
+import { ModelSelect, connectionIdOf } from '../forms/ModelSelect';
 
 /**
  * The Resume control: a split button. The wide half resumes as is; the caret
@@ -10,14 +10,14 @@ import { ModelSelect } from '../forms/ModelSelect';
  * provider saying no — a usage limit, an outage — when the work is fine and
  * only the endpoint is not: pick another, resume, keep going.
  */
-export function ResumeMenu({ director, worker, budget, spent, models, loading, note, busy, onResume, style }) {
+export function ResumeMenu({ director, worker, directorProviderId, workerProviderId, connections, budget, spent, models, loading, note, busy, onResume, style }) {
   const [open, setOpen] = useState(false);
-  const [d, setD] = useState({ id: director || '', providerId: undefined });
-  const [wk, setW] = useState({ id: worker || '', providerId: undefined });
+  const [d, setD] = useState({ id: director || '', providerId: directorProviderId });
+  const [wk, setW] = useState({ id: worker || '', providerId: workerProviderId });
   const [cap, setCap] = useState(budget ?? 0);
   const box = useRef(null);
 
-  useEffect(() => { setD({ id: director || '', providerId: undefined }); setW({ id: worker || '', providerId: undefined }); setCap(budget ?? 0); }, [director, worker, budget, open]);
+  useEffect(() => { setD({ id: director || '', providerId: directorProviderId }); setW({ id: worker || '', providerId: workerProviderId }); setCap(budget ?? 0); }, [director, worker, directorProviderId, workerProviderId, budget, open]);
   useEffect(() => {
     if (!open) return;
     const onDoc = (e) => { if (box.current && !box.current.contains(e.target)) setOpen(false); };
@@ -27,11 +27,16 @@ export function ResumeMenu({ director, worker, budget, spent, models, loading, n
   }, [open]);
 
   const capChanged = typeof budget === 'number' && Number.isFinite(cap) && cap > 0 && Math.abs(cap - budget) >= 0.005;
-  const changed = (d.id && d.id !== director) || (wk.id && wk.id !== worker) || capChanged;
+  // The same model on another connection is a change too: somebody else pays.
+  const moved = (pick, id, on) => Boolean(pick.id) && (pick.id !== id
+    || pick.providerId !== undefined && connectionIdOf(pick.providerId, connections) !== connectionIdOf(on, connections));
+  const dMoved = moved(d, director, directorProviderId);
+  const wMoved = moved(wk, worker, workerProviderId);
+  const changed = dMoved || wMoved || capChanged;
   const go = () => {
     onResume?.({
-      ...(d.id && d.id !== director ? { directorModel: d.id, directorProviderId: d.providerId } : {}),
-      ...(wk.id && wk.id !== worker ? { workerModel: wk.id, workerProviderId: wk.providerId } : {}),
+      ...(dMoved ? { directorModel: d.id, directorProviderId: d.providerId } : {}),
+      ...(wMoved ? { workerModel: wk.id, workerProviderId: wk.providerId } : {}),
       ...(capChanged ? { budgetUsd: Math.round(cap * 100) / 100 } : {}),
     });
     setOpen(false);
@@ -78,12 +83,12 @@ export function ResumeMenu({ director, worker, budget, spent, models, loading, n
           )}
           <div>
             <div style={label}>Director</div>
-            <ModelSelect block allowDefault={false} models={models} loading={loading} note={note} value={d.id}
+            <ModelSelect block allowDefault={false} models={models} loading={loading} note={note} value={d.id} providerId={d.providerId} connections={connections}
               onChange={(id, m) => setD({ id, providerId: m?.providerId })} />
           </div>
           <div>
             <div style={label}>Workers</div>
-            <ModelSelect block allowDefault={false} models={models} loading={loading} note={note} value={wk.id}
+            <ModelSelect block allowDefault={false} models={models} loading={loading} note={note} value={wk.id} providerId={wk.providerId} connections={connections}
               onChange={(id, m) => setW({ id, providerId: m?.providerId })} />
           </div>
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 'var(--sp-2)' }}>

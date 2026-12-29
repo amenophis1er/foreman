@@ -7,6 +7,8 @@ import type { BillingMode } from '../ds/status/BillingBadge';
 import { Button } from '../ds/core/Button';
 import { IconButton } from '../ds/core/IconButton';
 import { Icon } from '../ds/core/Icon';
+import type { ModelInfo } from '../ds/forms/ModelSelect';
+import type { ConnectionRow } from '../ds/settings/ConnectionsPanel';
 import { Empty } from '../ds/core/Empty';
 import { SectionTitle } from '../ds/core/SectionTitle';
 import { Banner } from '../ds/status/Banner';
@@ -205,7 +207,12 @@ function useDeskOpen(): [boolean, () => void] {
   return [open, toggle];
 }
 
-function FleetDesk({ onSettings, open, onToggle }: { onSettings: () => void; open: boolean; onToggle: () => void }) {
+interface PlannerPicker {
+  models: ModelInfo[] | null; modelsLoading?: boolean; connections: ConnectionRow[] | null;
+  onPickPlanner: (id: string, m?: ModelInfo) => Promise<string | null>;
+}
+
+function FleetDesk({ models, modelsLoading, connections, onPickPlanner, open, onToggle }: PlannerPicker & { open: boolean; onToggle: () => void }) {
   const chat = useChat(FLEET_CHAT_ID);
   const [err, setErr] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
@@ -287,7 +294,8 @@ function FleetDesk({ onSettings, open, onToggle }: { onSettings: () => void; ope
         <ChatBar busy={chat.thinking} who={chat.who} refused={chat.refused} placeholder="How is everything going?" attach={false}
           hint="Knows the fleet. Never starts a run or answers for you."
           busyHint="The front desk is looking…"
-          onSend={(t: string) => void send(t)} onStop={() => void chat.stop()} onChangeModel={onSettings} />
+          onSend={(t: string) => void send(t)} onStop={() => void chat.stop()} models={models} modelsLoading={modelsLoading} connections={connections}
+          onPickModel={async (id, m) => { const error = await onPickPlanner(id, m); if (!error) await chat.refreshWho(); return error; }} />
         {err && <Banner tone="error" inline style={{ marginTop: 4 }}>{err}</Banner>}
       </div>
     </aside>
@@ -409,9 +417,10 @@ const sectionStyle = { display: 'flex', flexDirection: 'column', gap: 'var(--sp-
  * happened to be in, is gone.
  */
 export function FleetView({
+  models, modelsLoading, connections, onPickPlanner,
   projects, connected, activity, auth, onOpen, onOpenRun, refresh, theme, onToggleTheme, onSettings,
   query = '', onQuery, search,
-}: {
+}: PlannerPicker & {
   /** The header finder's text, owned by the app; the board narrows its cards by it. */
   query?: string; onQuery?: (q: string) => void;
   /** The finder itself, rendered in the header. */
@@ -632,7 +641,7 @@ export function FleetView({
                       activity={activity[p.id]}
                       costUsd={r.costUsd} budgetUsd={r.budgetUsd}
                       costBasis={basisOf(r)} usage={r.usage} turns={r.turns}
-                      directorModel={r.directorModel} workerModel={r.workerModel}
+                      directorModel={r.modelNames?.director || r.directorModel} workerModel={r.modelNames?.worker || r.workerModel}
                       createdAt={r.createdAt} connection={p.connection}
                       onOpen={() => onOpen(p.id)}
                       style={live.length > 1 ? undefined : border} />
@@ -703,7 +712,7 @@ export function FleetView({
 
       </div>
       {/* The front desk, beside the board, once there is a fleet to ask about. */}
-      {projects.length > 0 && <FleetDesk onSettings={onSettings} open={deskOpen} onToggle={toggleDesk} />}
+      {projects.length > 0 && <FleetDesk models={models} modelsLoading={modelsLoading} connections={connections} onPickPlanner={onPickPlanner} open={deskOpen} onToggle={toggleDesk} />}
       </div>
 
       {picker.open && picker.props && (

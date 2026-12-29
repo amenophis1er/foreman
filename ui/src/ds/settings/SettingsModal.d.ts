@@ -108,18 +108,15 @@ export interface SettingsModalProps {
    * intact so they can be corrected rather than silently lost.
    */
   saveError?: string;
-  /** Model list for the two pickers. Scoped to the open project's provider —
-   *  without it they fall back to the built-in Anthropic list, which is wrong
-   *  for a project pinned to anything else. */
+  /** Every connection's models, each naming its connection. */
   models?: ModelInfo[] | null;
   modelsLoading?: boolean;
   modelsNote?: string;
-  /** The open project's default connection id, if it has one. Provider section, project scope. */
+  /** The open project's older default connection, if it has one: shown under Models with a way to clear it. */
   projectConnectionId?: string;
   /**
    * The open project's legacy provider blob, from before connections. Only
-   * read when `projectConnectionId` is absent: the dropdown then shows
-   * `Legacy provider: <kind>` until someone picks a replacement.
+   * read when `projectConnectionId` is absent; shown and cleared the same way.
    */
   provider?: ProviderRef | null;
   /** `GET /connections`, from `useConnections()`. `null` while loading. */
@@ -132,11 +129,6 @@ export interface SettingsModalProps {
     remove?: ConnectionsPanelProps['onRemove']; test?: ConnectionsPanelProps['onTest'];
     clearKey?: ConnectionsPanelProps['onClearKey'];
   };
-  /**
-   * One connection's models (`GET /models?connectionId=…`), for a role row or
-   * crew preset pointed at it. Called once per connection while the modal is open.
-   */
-  connectionModels?: (connectionId: string) => Promise<{ models: unknown[] | null; note?: string }>;
   scope?: SettingsScope;
   /** Pass with `scope` to control it; without it `scope` is the initial value. */
   onScope?: (s: SettingsScope) => void;
@@ -146,7 +138,7 @@ export interface SettingsModalProps {
   /**
    * Fires on Save with the full global object, the sparse project overlay,
    * and `connectionId` — `undefined` when the project's default connection
-   * wasn't touched, `null` for Server default, or the id picked. It rides
+   * wasn't touched, `null` once cleared, or the id it already had. It rides
    * through `PATCH /projects/:id`, a different endpoint than the rest of
    * Settings, so the caller must route it there. Never a provider blob.
    */

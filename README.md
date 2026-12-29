@@ -129,14 +129,13 @@ planner recommends pairings with a reason.
 Codex does everything through the shell. In a project whose rules deny `Bash` it
 cannot be used, and where they ask about it, it cannot plan or review.
 
-Settings → Provider chooses the project's default connection. Settings →
-Models can override that connection for a role; the model and its provider
-are saved together, including for the planner and fleet planner. Changing
-provider kind resets the project's role selections to use the new provider.
-The chat footer shows the model and provider that will actually answer.
-Switching profiles preserves conversation text while starting a session in
-the selected profile. The Global provider panel is a read-only inventory of
-detected installations, not a list of connections to remove or sign out of.
+You choose a model, and every model says where it runs: "Opus · Claude Code",
+"qwen4 · Ollama". The planner's is in its chat bar. The director's and the
+workers' are on the plan before you start it, filled in with the planner's
+suggestion or what the project last ran on. Settings → Connections holds your
+accounts and keys; Settings → Models holds what a first mission starts from
+and what runs when nobody is there to choose, such as a schedule.
+Changing the planner's model keeps the conversation.
 
 **Cost is never invented.** A run is `priced` only when the endpoint that
 sends the bill also published the rate, or when Anthropic reported the cost

@@ -3,7 +3,7 @@ import { Button } from '../core/Button';
 import { Icon } from '../core/Icon';
 import { Field } from '../forms/Field';
 import { TextInput } from '../forms/TextInput';
-import { ModelSelect } from '../forms/ModelSelect';
+import { ModelSelect, findModel } from '../forms/ModelSelect';
 import { Switch } from '../forms/Switch';
 import { Banner } from '../status/Banner';
 import { CrewToggles } from './Composer';
@@ -19,8 +19,8 @@ import { CrewToggles } from './Composer';
  * browser, crew — because a mission committed without the browser it needs, or
  * on a model nobody chose, is the mistake that costs an hour to notice. The
  * planner pre-sets `browser` when the DONE WHEN criteria need one, and may
- * suggest a `crew`; the human can still flip either. Models start at "inherit"
- * (the project's Settings), the same default the composer uses.
+ * suggest a `crew`; the human can still flip either. Both models are always
+ * filled in, each saying where it runs, so what will start is what is read.
  *
  * The brief and the budget are editable in place. To change the shape, say so
  * and let the planner redraft.
@@ -30,19 +30,24 @@ export function ProposalCard({
   directorModel: suggestedDirector = '', workerModel: suggestedWorker = '',
   directorProviderId: suggestedDirectorProvider, workerProviderId: suggestedWorkerProvider,
   modelRationale,
-  models, modelsLoading, modelsNote, modelsInheritNote,
+  defaults, models, modelsLoading, modelsNote, connections,
   crewPresets = [], crew: suggestedCrew, onCrewChange,
   busy, error, errorAction, onStart, onDismiss, style,
 }) {
   const [brief, setBrief] = useState(mission);
   const [budget, setBudget] = useState(budgetUsd);
   const [browserTools, setBrowserTools] = useState(Boolean(browser));
-  // Pre-selected from the planner's recommendation when it made one — it has
-  // read the criteria and knows what the work is mostly made of. '' inherits.
-  const [directorModel, setDirectorModel] = useState(suggestedDirector || '');
-  const [workerModel, setWorkerModel] = useState(suggestedWorker || '');
-  const [directorProviderId, setDirectorProviderId] = useState(suggestedDirectorProvider);
-  const [workerProviderId, setWorkerProviderId] = useState(suggestedWorkerProvider);
+  // Filled in before anyone looks: the planner's suggestion when it made one,
+  // else what this project last ran on. Kept apart from the pick, because the
+  // model list and the history may arrive after the card does.
+  const suggestion = (id, providerId) => {
+    const row = findModel(models, id, providerId, connections);
+    return id ? { model: id, providerId: row?.providerId ?? providerId } : null;
+  };
+  const [directorPick, setDirectorPick] = useState(null);
+  const [workerPick, setWorkerPick] = useState(null);
+  const director = directorPick ?? suggestion(suggestedDirector, suggestedDirectorProvider) ?? defaults?.director ?? { model: '' };
+  const worker = workerPick ?? suggestion(suggestedWorker, suggestedWorkerProvider) ?? defaults?.worker ?? { model: '' };
   // Same rule as the models: the planner may suggest a crew, but the toggles
   // decide. It only sets where they start.
   const [crew, setCrew] = useState(suggestedCrew ?? []);
@@ -117,14 +122,14 @@ export function ProposalCard({
             value={budget} onChange={setBudget} />
         </Field>
         <Field layout="stacked" label="Director" hint="Plans, delegates, verifies.">
-          <ModelSelect value={directorModel} models={models} loading={modelsLoading}
-            note={modelsNote} inheritNote={modelsInheritNote}
-            onChange={(id, m) => { setDirectorModel(id); setDirectorProviderId(m?.providerId); }} />
+          <ModelSelect value={director.model} providerId={director.providerId} models={models} loading={modelsLoading}
+            allowDefault={false} note={modelsNote} connections={connections}
+            onChange={(id, m) => setDirectorPick({ model: id, providerId: m?.providerId })} />
         </Field>
         <Field layout="stacked" label="Workers" hint="Implement. Cheaper models cut cost.">
-          <ModelSelect value={workerModel} models={models} loading={modelsLoading}
-            note={modelsNote} inheritNote={modelsInheritNote}
-            onChange={(id, m) => { setWorkerModel(id); setWorkerProviderId(m?.providerId); }} />
+          <ModelSelect value={worker.model} providerId={worker.providerId} models={models} loading={modelsLoading}
+            allowDefault={false} note={modelsNote} connections={connections}
+            onChange={(id, m) => setWorkerPick({ model: id, providerId: m?.providerId })} />
         </Field>
         <Field label="Browser"
           hint={browser
@@ -134,7 +139,7 @@ export function ProposalCard({
         </Field>
       </div>
 
-      <CrewToggles presets={crewPresets} value={crew}
+      <CrewToggles presets={crewPresets} value={crew} models={models} connections={connections}
         onChange={(ids) => { setCrew(ids); onCrewChange?.(ids); }} />
 
       {error && (
@@ -156,7 +161,8 @@ export function ProposalCard({
           title="Starts the mission: a director plans it and workers do the work"
           onClick={() => onStart?.({
             mission: brief.trim(), budget: Number(budget) || budgetUsd,
-            directorModel, workerModel, directorProviderId, workerProviderId, browserTools,
+            directorModel: director.model, workerModel: worker.model,
+            directorProviderId: director.providerId, workerProviderId: worker.providerId, browserTools,
             // Objects, not ids, exactly as the Composer sends them: CrewToggles
             // emits `{ id, required }`, and testing those for a string matched
             // nothing — so a proposal started with a reviewer toggled on sent

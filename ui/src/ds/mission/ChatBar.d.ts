@@ -1,5 +1,6 @@
 import type { CSSProperties } from 'react';
-import type { ConnectionHealth } from '../settings/ConnectionsPanel';
+import type { ConnectionHealth, ConnectionRow } from '../settings/ConnectionsPanel';
+import type { ModelInfo } from '../forms/ModelSelect';
 
 /**
  * The input for a project's planning conversation — the talk that happens before a mission exists.
@@ -37,7 +38,7 @@ export interface ChatBarProps {
    * model — which decides both the quality of the advice and who pays.
    */
   who?: {
-    model: string; provider: string; costBasis: 'priced' | 'free' | 'unpriced';
+    model: string; modelName?: string; provider: string; costBasis: 'priced' | 'free' | 'unpriced';
     /**
      * The connection the planner answers on, server-reported with its cached
      * health. When present the footer names it (with its HealthDot) in place
@@ -45,12 +46,18 @@ export interface ChatBarProps {
      * the input — before anything is typed. Absent for a legacy provider or
      * the server default, which render as before.
      */
+    /** An older provider that is not a connection, by id. */
+    providerId?: string;
     connection?: { id: string; name: string; health: ConnectionHealth | null };
   } | null;
   /** The server's sentence for why the planner cannot be routed at all (GET /chat `refused`). Shown as an error banner above the input. */
   refused?: string | null;
-  /** When given, the model name in the footer is a link that opens where it can be changed. */
-  onChangeModel?: () => void;
+  /** Every connection's models, for the footer's picker. */
+  models?: ModelInfo[] | null;
+  modelsLoading?: boolean;
+  connections?: ConnectionRow[] | null;
+  /** When given, the footer's model is a picker. Resolve an error sentence when the choice was not saved. */
+  onPickModel?: (id: string, model?: ModelInfo) => Promise<string | null | void>;
   style?: CSSProperties;
 }
 

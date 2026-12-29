@@ -1,10 +1,15 @@
 import type { CSSProperties } from 'react';
 import type { ModelInfo } from '../forms/ModelSelect';
+import type { ConnectionRow } from '../settings/ConnectionsPanel';
 
 export interface ResumeMenuProps {
   /** The run's current models, pre-filled in the pickers. */
   director?: string;
   worker?: string;
+  /** The connections those two run on. */
+  directorProviderId?: string;
+  workerProviderId?: string;
+  connections?: ConnectionRow[] | null;
   /** The run's current cap and spend; with a cap the panel offers a budget row (+$5, +$10, ×2). */
   budget?: number;
   spent?: number;

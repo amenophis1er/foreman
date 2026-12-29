@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { api, useConnections, useFleet, useRoute, useNotify, useRunSearch } from './state';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { api, findConnectionRow, providerHome, type ProjectSummary, useConnectionList, useConnectionModels, useConnections, useFleet, useRoute, useNotify, useRunSearch } from './state';
 import { SearchBox } from './ds/shell/SearchBox';
 import { StatusBar } from './ds/shell/StatusBar';
 import { FleetView } from './views/FleetView';
@@ -7,6 +7,7 @@ import { SetupView } from './views/SetupView';
 import { ProjectView } from './views/ProjectView';
 import { SettingsModal, type Settings, type SettingsSectionId } from './ds/settings/SettingsModal';
 import type { ModelInfo } from './ds/forms/ModelSelect';
+import type { ConnectionRow } from './ds/settings/ConnectionsPanel';
 
 type Theme = 'dark' | 'light';
 
@@ -61,8 +62,6 @@ type ModelList = {
   loading: boolean;
   /** Why the list is short or empty; passed to the pickers. */
   note?: string;
-  /** What the pickers' "Default" row inherits from, for this provider. */
-  inheritNote?: string;
 };
 
 /**
@@ -95,15 +94,43 @@ function useModels(projectId: string | null): ModelList {
             : d.models?.length === 0
               ? 'This endpoint has no models installed.'
               : undefined,
-          inheritNote: d.provider && d.provider !== 'claude-code'
-            ? 'inherits this project’s provider default'
-            : undefined,
         });
       })
       .catch(() => live && setState({ models: null, loading: false }));
     return () => { live = false; };
   }, [projectId]);
   return state;
+}
+
+/**
+ * What every picker offers: each connection's models under its name, plus any
+ * the project reaches through an older setting that is not a connection, so
+ * nothing choosable disappears. A server that has no connections list answers
+ * with the project's own.
+ */
+function usePickerModels(project: ModelList, p?: ProjectSummary | null): { models: ModelInfo[] | null; loading: boolean; connections: ConnectionRow[] | null } {
+  const connections = useConnectionList(true, p?.id);
+  const byConnection = useConnectionModels(connections);
+  const models = useMemo(() => {
+    if (!connections) return project.models;
+    if (!byConnection) return null;
+    const older = (project.models ?? []).filter((m) => m.providerId && !findConnectionRow(m.providerId, connections));
+    // A project still on a Claude login or key of its own from before
+    // connections: those models come first and say so, because "Claude Code"
+    // is somebody else's bill there. '' is how the server is told "its own".
+    const ownClaude = p?.provider && !p.connectionId && (p.provider.kind === 'claude-code' || p.provider.kind === 'anthropic-api');
+    // Without those rows "opus" would read as this machine's login: wait for them.
+    if (ownClaude && project.loading) return null;
+    const own = ownClaude
+      ? (project.models ?? []).filter((m) => !m.providerId).map((m) => ({ ...m, providerId: '', providerLabel: `This project’s own (${providerHome(p.provider) ?? 'Claude'})` }))
+      : [];
+    // A model that names no connection runs on the project's older default where
+    // that serves it, so its rows lead: the first row offering a model is where it runs.
+    const first = findConnectionRow(p?.connectionId, connections)?.id;
+    const placed = first ? [...byConnection.filter((m) => m.providerId === first), ...byConnection.filter((m) => m.providerId !== first)] : byConnection;
+    return [...own, ...placed, ...older];
+  }, [connections, byConnection, project.models, project.loading, p?.provider, p?.connectionId]);
+  return { models, loading: models === null && (connections !== null || project.loading), connections };
 }
 
 type SettingsFile = { global: Settings; projects: Record<string, Settings> };
@@ -126,6 +153,8 @@ export default function App() {
   // The connections list, read when Settings opens: Global → Connections
   // shows it, and every connection picker in the modal offers it.
   const connections = useConnections(settingsOpen);
+  // The one list every model picker offers: each connection's models.
+  const picker = usePickerModels(models, projectId ? projects.find((x) => x.id === projectId) : null);
 
   useEffect(() => {
     void fetch('/settings')
@@ -133,6 +162,34 @@ export default function App() {
       .then((d) => d && setSettings(d))
       .catch(() => {});
   }, []);
+
+  /**
+   * The planner's model, picked in its own chat bar: this project's, or the
+   * front desk's when there is none. Read before it is written, because another
+   * tab may have saved since this one loaded. Resolves the refusal, if any.
+   */
+  const pickPlanner = async (forProject: string | null, id: string, m?: ModelInfo): Promise<string | null> => {
+    const role = forProject ? 'planner' : 'fleetPlanner';
+    const named = Boolean(m?.providerId) && (picker.connections ?? []).some((c) => c.id === m!.providerId);
+    try {
+      const cur = await fetch('/settings').then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json() as Promise<SettingsFile>; });
+      const level: Record<string, unknown> = { ...(forProject ? cur.projects[forProject] : cur.global) };
+      delete level[`${role}ConnectionId`]; delete level[`${role}ProviderId`];
+      level[`${role}Model`] = id;
+      if (m?.providerId) level[`${role}${named ? 'ConnectionId' : 'ProviderId'}`] = m.providerId;
+      const res = await fetch('/settings', {
+        method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(forProject ? { projectId: forProject, project: level } : { global: level }),
+      });
+      if (!res.ok) return ((await res.json().catch(() => ({}))) as { error?: string }).error ?? `HTTP ${res.status}`;
+      setSettings(forProject
+        ? { ...cur, projects: { ...cur.projects, [forProject]: level as Settings } }
+        : { ...cur, global: level as Settings });
+      return null;
+    } catch (e) {
+      return e instanceof Error ? e.message : 'could not reach the server';
+    }
+  };
 
   const project = projectId ? projects.find((p) => p.id === projectId) : null;
 
@@ -180,14 +237,9 @@ export default function App() {
       setSettingsOpen(true);
       return;
     }
-    // The default connection is a property of the project, not of the
-    // settings overlay, so it goes to its own endpoint. `undefined` means it
-    // was not touched; `null` is "Server default". A project still carrying a
-    // legacy provider blob is cleared of that too when the person picks
-    // Server default — otherwise clearing the connection would put the blob
-    // back in charge, which is not what the dropdown said. Picking a
-    // connection leaves the blob where it is (the connection wins); nothing is
-    // converted on anyone's behalf.
+    // Clearing a project's older default connection. It is a property of the
+    // project, not of the settings overlay, so it goes to its own endpoint, and
+    // takes a legacy provider blob with it: left there it would be in charge.
     if (project && v.connectionId !== undefined) {
       const r = await api.updateProject(project.id, {
         connectionId: v.connectionId,
@@ -195,7 +247,7 @@ export default function App() {
       }).catch(() => null);
       if (!r || !r.ok) {
         const said = r ? ((await r.json().catch(() => ({}))) as { error?: string }).error : undefined;
-        setSettingsError(`Other settings were saved, but the connection change failed: ${said || (r ? `HTTP ${r.status}` : 'could not reach the server')}`);
+        setSettingsError(`Other settings were saved, but the older default was not cleared: ${said || (r ? `HTTP ${r.status}` : 'could not reach the server')}`);
         setSettingsOpen(true);
         return;
       }
@@ -237,19 +289,13 @@ export default function App() {
   const shared = {
     theme, onToggleTheme: toggleTheme,
     search,
-    onSettings: (section?: SettingsSectionId) => openSettings(section),
+    // Also handed straight to onClick, which passes the event.
+    onSettings: (section?: SettingsSectionId) => openSettings(typeof section === 'string' ? section : undefined),
     // Which account pays. Cross-cutting, so it rides with the other shell props.
     auth,
   };
 
   const notify = useNotify();
-  // Over a project with a default connection, the chip says that project's
-  // payer: its billing mode and the connection by name. The server's login
-  // account is not this connection's, so it is left out. Everywhere else —
-  // the fleet, or a project on the server default — the server-wide mode.
-  const statusAuth = project?.connection?.name
-    ? { mode: project.billingMode ?? auth.mode, source: project.connection.name }
-    : auth;
   const phone = notify.status ? (notify.status.telegram.chatId ? (notify.status.telegram.chatLabel ?? 'linked') : null) : undefined;
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
@@ -261,8 +307,8 @@ export default function App() {
         <SetupView onDone={() => { void api.setupDone().then(() => refresh()); if (setupRoute) go(null); }}
           onSettings={(section) => openSettings(section)} />
       ) : project ? (
-        <ProjectView p={project} models={models.models} modelsLoading={models.loading}
-          modelsNote={models.note} modelsInheritNote={models.inheritNote} routeRunId={runId}
+        <ProjectView p={project} models={picker.models} modelsLoading={picker.loading} connections={picker.connections}
+          onPickPlanner={(id, m) => pickPlanner(project.id, id, m)} routeRunId={runId}
           onSelectRun={(id) => goRun(project.id, id)}
           routeTab={tab} onSelectTab={(t) => runId && goRun(project.id, runId, t)}
           onBack={() => go(null)} refreshFleet={refresh}
@@ -270,11 +316,13 @@ export default function App() {
       ) : (
         <FleetView projects={projects} connected={connected} activity={activity}
           onOpen={(id) => go(id)} onOpenRun={(pid, rid) => goRun(pid, rid)} refresh={refresh}
+          models={picker.models} modelsLoading={picker.loading} connections={picker.connections}
+          onPickPlanner={(id, m) => pickPlanner(null, id, m)}
           query={query} onQuery={setQuery} {...shared} />
       )}
       </div>
       <StatusBar connected={connected} localUrl={window.location.origin} publicUrl={notify.status?.publicUrl}
-        phone={phone} auth={statusAuth} version={version} update={update} onOpenSettings={openSettings} />
+        phone={phone} auth={auth} version={version} update={update} onOpenSettings={openSettings} />
       {settingsOpen && (
         <SettingsModal
           scope={project ? 'project' : 'global'}
@@ -284,14 +332,13 @@ export default function App() {
           projectName={project?.name} projectIsRepo={project?.git?.repo}
           projectGitRoot={project?.git?.root} projectFolder={project?.folder}
           saveError={settingsError}
-          models={models.models} modelsLoading={models.loading} modelsNote={models.note}
+          models={picker.models} modelsLoading={picker.loading}
           projectConnectionId={project?.connectionId}
           provider={project?.provider ?? null}
           connections={connections.connections}
           connectionsLoading={connections.loading}
           connectionsError={connections.error}
           connectionActions={connections}
-          connectionModels={connections.modelsFor}
           notify={notify}
           onSave={(v) => void saveSettings(v)}
           onClose={() => { setSettingsError(''); setSettingsOpen(false); }} />

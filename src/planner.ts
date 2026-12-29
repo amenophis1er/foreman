@@ -178,6 +178,7 @@ export interface PlannerModel {
   providerLabel: string;
   costBasis: 'priced' | 'free' | 'unpriced';
   note?: string;
+  older?: true;
   /** Its track record here, from the run ledger: "here: director 4/5 done (~$0.78, ~18 min)". */
   record?: string;
 }
@@ -212,8 +213,9 @@ export function pickKnownModel(
 /** The section appended to the charter so the planner can recommend real models. */
 export function modelsSection(models: PlannerModel[] | undefined): string {
   if (!models?.length) return '';
-  const lines = models.map((m) =>
-    `  - ${m.id} — ${m.providerLabel} · ${m.costBasis}${m.note ? ` · ${m.note}` : ''}${m.record ? ` · ${m.record}` : ''}`);
+  // Earlier versions are there for a person who wants one.
+  const lines = models.filter((m) => !m.older).map((m) =>
+    `  - ${m.id} — ${m.label === m.id ? '' : `${m.label} · `}${m.providerLabel} · ${m.costBasis}${m.note ? ` · ${m.note}` : ''}${m.record ? ` · ${m.record}` : ''}`);
   return `\nMODELS AVAILABLE ON THIS MACHINE (use these exact ids in propose_mission):\n${lines.join('\n')}\n`;
 }
 
