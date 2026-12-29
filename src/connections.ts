@@ -436,6 +436,16 @@ export function defaultCodexId(): string {
 }
 
 /**
+ * The connection a Claude model has to name in a project whose own provider is
+ * `own`: none where that is Claude, which an unnamed model runs on, and this
+ * machine's Claude Code where it is not. Left unnamed there, "opus" would mean
+ * Opus on that project's Ollama.
+ */
+export function claudeModelsConnection(own: ProviderRef | null): string | undefined {
+  return !own || own.kind === 'claude-code' || own.kind === 'anthropic-api' ? undefined : `claude:${claudeDefault().dir}`;
+}
+
+/**
  * Maps a role's stored provider id onto a connection id.
  *
  * The two magic ids become the device rows they always meant. Everything else

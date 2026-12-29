@@ -106,6 +106,7 @@ import {
 import { preflight, reportPreflight } from './preflight.js';
 import { defaultInstance, discoverInstances, effectiveConfigDir } from './instance.js';
 import {
+  claudeModelsConnection,
   chooseConnection, connectionOf, ConnectionRefusedError, createAdded, findConnection, fleetPlannerChoice,
   InvalidConnectionError, listConnections, parseProvider, plannerLevel, projectConnection, providerIdOf, removeAdded,
   foreignModelProblem, resumeRefusal, roleChoiceOf, roleLevel, runsHolding, settleRoles, updateAdded, type OwnProvider, type SettledRoles,
@@ -262,8 +263,10 @@ async function availableModels(project: Project | null): Promise<{
 
   // Anthropic, via whichever Claude Code install or key the server resolves.
   // Always offered: it is the default, and the shipped configuration.
+  const pinned = project ? await projectRef(project) : null;
+  const claude = claudeModelsConnection(pinned);
   for (const m of MODELS) {
-    out.push({ ...m, providerLabel: 'Anthropic', costBasis: 'priced', metered: true });
+    out.push({ ...m, ...(claude ? { providerId: claude } : {}), providerLabel: 'Anthropic', costBasis: 'priced', metered: true });
   }
 
   // The project's own provider, when it is an endpoint of its own. Asked
@@ -274,7 +277,6 @@ async function availableModels(project: Project | null): Promise<{
   // earlier reads keep warm: a picker used to race a live probe against the
   // modal opening, and a slow endpoint made the list flap. Only a cold or
   // stale cache waits on the endpoint (connection-health.ts).
-  const pinned = project ? await projectRef(project) : null;
   if (pinned?.kind === 'openai-compatible') {
     const resolved = await resolveProvider(pinned, store.root);
     const found = await endpointModels(pinned, resolved);
@@ -2152,18 +2154,18 @@ async function driveRun(
   {
     const project = await store.getProject(projectId).catch(() => null);
     const { models } = await availableModels(project).catch(() => ({ models: [] as ModelOption[] }));
-    const known = models.map((m) => ({ id: m.id, providerId: m.providerId }));
+    const known = models.map((m) => ({ id: m.id, providerId: m.providerId, label: m.providerLabel }));
     // A project's list leaves out the connections it does not use by default,
     // so a role that names one brings that connection's own models.
     const named = new Set([meta.directorProviderId, meta.workerProviderId]);
     for (const c of await listConnections(store.root)) {
       if (!named.has(c.id)) continue;
       const { models: own, reachable } = await connectionModels(c);
-      known.push(...own.map((m) => ({ id: m.id, providerId: m.providerId })));
+      known.push(...own.map((m) => ({ id: m.id, providerId: m.providerId, label: m.providerLabel })));
       // One that does not answer now is no reason to have somebody else pay.
       if (!reachable) {
         for (const [id, on] of [[meta.directorModel, meta.directorProviderId], [meta.workerModel, meta.workerProviderId]]) {
-          if (id && on === c.id) known.push({ id, providerId: c.id });
+          if (id && on === c.id) known.push({ id, providerId: c.id, label: c.name });
         }
       }
     }

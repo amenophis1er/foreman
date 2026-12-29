@@ -16,7 +16,7 @@ export function planningChoice(own: ProviderRef, requested: string | undefined, 
     ? m.providerId === 'codex-local' || m.providerId === provider.id
     : provider.kind === 'openai-compatible'
       ? m.providerId === provider.id
-      : !m.providerId;
+      : !m.providerId || m.providerId.startsWith('claude:');
   const available = models.filter(matches);
   const pinned = 'model' in provider ? provider.model : undefined;
   const model = pinned || (wanted && available.some(m => m.id === wanted) ? wanted : undefined)

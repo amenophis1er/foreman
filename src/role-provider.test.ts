@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { claudeModelsConnection } from './connections.js';
+import { planningChoice } from './planning-provider.js';
 import { reconcileRole } from './role-provider.js';
 
 const models = [
@@ -59,4 +61,20 @@ test('reconcileRole: an unlisted model keeps its provider, unless it is a Claude
 test('reconcileRole: works with an empty model list (discovery failed) by the closed-provider rule alone', () => {
   assert.equal(reconcileRole('director', 'fable', 'codex-local', []).providerId, undefined);
   assert.equal(reconcileRole('director', 'gpt-5.5', 'codex-local', []).providerId, 'codex-local');
+});
+
+test('reconcileRole: Opus in a project on Ollama runs on Claude, whatever was stored with it', () => {
+  const claude = claudeModelsConnection({ kind: 'openai-compatible', id: 'ollama-local', baseUrl: 'http://127.0.0.1:11434' });
+  assert.match(claude ?? '', /^claude:/);
+  for (const own of [null, { kind: 'claude-code' }, { kind: 'anthropic-api', id: 'work', apiKeyEnv: 'K' }] as const) {
+    assert.equal(claudeModelsConnection(own), undefined, 'there it is the project\'s own');
+  }
+  const offered = [{ id: 'opus', providerId: claude, label: 'Anthropic' }, { id: 'gemma4:12b', providerId: 'ollama-local', label: 'Ollama' }];
+  for (const stored of ['ollama-local', undefined]) {
+    const r = reconcileRole('director', 'opus', stored, offered);
+    assert.equal(r.providerId, claude);
+    assert.match(r.note ?? '', stored ? /served by Anthropic, not Ollama/ : /served by Anthropic, not the project's provider/);
+  }
+  assert.deepEqual(reconcileRole('director', 'opus', claude, offered), { providerId: claude });
+  assert.equal(planningChoice({ kind: 'openai-compatible', id: 'ollama-local', baseUrl: 'x' }, 'opus', 'anthropic', offered, 'sonnet').model, 'opus');
 });
