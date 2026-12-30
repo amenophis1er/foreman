@@ -3,7 +3,7 @@ import { StatusBadge } from '../status/StatusBadge';
 import { formatTokens } from '../status/BudgetMeter';
 import { Icon } from '../core/Icon';
 import { shortPath } from '../core/path';
-import { HealthDot } from '../forms/ConnectionSelect';
+import { HealthDot } from '../forms/ConnectionHealth';
 
 function fmtDate(ms) {
   return new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });

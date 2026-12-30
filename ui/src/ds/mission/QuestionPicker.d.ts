@@ -30,7 +30,7 @@ export interface QuestionPickerProps {
   /** When the planner asked; shows `waiting Nm` once a minute has passed. */
   askedAt?: number;
   /** Who is asking — echoed under the picker so the answer goes to a known model. */
-  who?: { model: string; provider: string; costBasis: 'priced' | 'free' | 'unpriced'; connection?: { id: string; name: string; health: ConnectionHealth | null } } | null;
+  who?: { model: string; modelName?: string; provider: string; costBasis: 'priced' | 'free' | 'unpriced'; connection?: { id: string; name: string; health: ConnectionHealth | null } } | null;
   /** Fires once with every answer collected. The picker disables itself afterwards. */
   onAnswer?: (answers: Record<string, string>) => void;
   /** Unused today; kept so a host can route typed text elsewhere if it must. */

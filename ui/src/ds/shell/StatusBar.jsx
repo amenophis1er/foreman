@@ -7,7 +7,7 @@ import { BillingBadge } from '../status/BillingBadge';
  *
  * It answers the questions that used to crowd the header or had no home:
  * is the tab connected, where is Foreman reachable, is the phone linked,
- * who pays, which version is this and is there a newer one. Nothing here is
+ * is a key paying in place of the Claude login, which version is this and is there a newer one. Nothing here is
  * an action — a click on a segment opens the Settings section that owns it.
  */
 function Seg({ children, title, onClick, tone }) {
@@ -66,9 +66,11 @@ export function StatusBar({ connected, localUrl, publicUrl, phone, auth, version
         </>
       )}
       <span style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', minWidth: 0 }}>
-        {auth && (
+        {/* Only the surprise: a key in the environment outranks the Claude login
+            and is billed per token. Otherwise the model picker says who pays. */}
+        {auth?.mode === 'api-key' && (
           <>
-            <Seg onClick={() => onOpenSettings?.('provider')} title="Who pays for missions by default. Click for Provider.">
+            <Seg onClick={() => onOpenSettings?.('provider')} title="An API key in Foreman’s environment pays for Claude, not your subscription.">
               <BillingBadge mode={auth.mode} source={auth.source} account={auth.account} compact />
             </Seg>
             <Sep />

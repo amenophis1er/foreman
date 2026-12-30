@@ -24,7 +24,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { defaultInstance, discoverInstances } from './instance.js';
-import { ANTHROPIC_MODELS } from './anthropic-models.js';
+import { ANTHROPIC_ALIASES, isClaudeModel } from './anthropic-models.js';
 import { codexHome, codexHomeUsed } from './codex.js';
 import { discoverOllama, ollamaHost, ollamaProvider } from './ollama.js';
 import { dirHasCredentials } from './preflight.js';
@@ -872,8 +872,8 @@ export function runsHolding(
  * supported when using Codex with a ChatGPT account"). Asked at dispatch
  * instead, with a sentence that says what to pick.
  *
- * Only catalogue ids are refused. A bare model the operator typed is passed
- * through: an OpenAI-compatible endpoint may serve anything, including
+ * On a server that takes Claude's format only the aliases are refused. An
+ * exact id is passed through: an OpenAI-compatible endpoint may serve anything, including
  * models with claude in the name, and guessing otherwise would refuse a
  * working configuration.
  */
@@ -881,8 +881,7 @@ export function foreignModelProblem(
   role: ConnectionRole, model: string | undefined, wire: string, servedBy: string,
 ): string | null {
   if (!model || wire === 'anthropic-native') return null;
-  const anthropic = ANTHROPIC_MODELS.some((m) => m.id === model || m.model === model);
-  if (!anthropic) return null;
+  if (wire === 'codex' ? !isClaudeModel(model) : !ANTHROPIC_ALIASES.has(model)) return null;
   return `${subject(role)} given '${model}', an Anthropic model, but the role runs on ${servedBy}, `
     + 'which cannot serve it — pick one of its models in Settings → Models or the composer';
 }

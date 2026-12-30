@@ -1,4 +1,5 @@
 import type { ModelInfo } from '../forms/ModelSelect';
+import type { ConnectionRow } from '../settings/ConnectionsPanel';
 import type { SchedulesPanelCadence, SchedulesPanelSchedule } from './SchedulesPanel';
 
 export interface ScheduleSheetInput {
@@ -19,7 +20,7 @@ export interface ScheduleSheetProps {
   models?: ModelInfo[] | null;
   modelsLoading?: boolean;
   modelsNote?: string;
-  modelsInheritNote?: string;
+  connections?: ConnectionRow[] | null;
   /** Pre-filled budget on a new schedule; the project's default. */
   defaultBudgetUsd?: number;
   /**

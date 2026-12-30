@@ -25,7 +25,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { defaultInstance } from './instance.js';
-import { ANTHROPIC_MODELS } from './anthropic-models.js';
+import { isClaudeModel } from './anthropic-models.js';
 import { codexHome } from './codex.js';
 import { getSecret } from './secrets.js';
 import { discoverModels } from './models.js';
@@ -450,7 +450,7 @@ export interface CodexRoute { home: string; model?: string; load?: () => Promise
  * meant the connection's own.
  */
 export const codexModel = (wanted: string | undefined, codex: CodexRoute): string | undefined =>
-  (wanted && !ANTHROPIC_MODELS.some((m) => m.id === wanted || m.model === wanted) ? wanted : codex.model) || undefined;
+  (wanted && !isClaudeModel(wanted) ? wanted : codex.model) || undefined;
 
 /** The part of an agent's env that `query()` takes. */
 export function queryEnv({ codex: _, direct: __, ...options }: AgentEnv): Omit<AgentEnv, 'codex' | 'direct'> {

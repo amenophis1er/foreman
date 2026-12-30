@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, basisOf, findConnectionRow, providerHome, reviewedByNames, roleConnection, unhealthy,
-  useChat, useConnectionList, useConnectionModels, useRunHistory, useRunView, useSchedules,
+  api, basisOf, providerHome, reviewedByNames, roleConnection, unhealthy,
+  useChat, useRunHistory, useRunView, useSchedules,
   type ConnectionRow, type RoleConnection,
   type Cadence, type CostBasis, type CrewChoice, type Entry, type ProjectSummary, type RunSummary,
   type RunView as RunViewState, type Schedule, type ScheduleInput, type TokenUsage, withAttachments,
@@ -23,8 +23,8 @@ import { TranscriptEntry } from '../ds/mission/TranscriptEntry';
 import { PlanBoard } from '../ds/mission/PlanBoard';
 import { RichText } from '../ds/core/RichText';
 import { onSse } from '../sse';
-import { Composer, type ComposerRoles, type CrewPreset } from '../ds/mission/Composer';
-import { HealthDot, healthSentence } from '../ds/forms/ConnectionSelect';
+import { Composer, type ComposerRoles, type CrewPreset, type ModelPick, type RoleDefaults } from '../ds/mission/Composer';
+import { HealthDot, healthSentence } from '../ds/forms/ConnectionHealth';
 import { ChatBar } from '../ds/mission/ChatBar';
 import { QuestionPicker } from '../ds/mission/QuestionPicker';
 import { ProposalCard } from '../ds/mission/ProposalCard';
@@ -40,30 +40,21 @@ import { ScheduleSheet } from '../ds/mission/ScheduleSheet';
 import { FolderBrowser } from '../ds/mission/FolderBrowser';
 import { DEFAULT_SETTINGS, type Settings } from '../ds/settings/SettingsModal';
 import { CrewPanel } from '../ds/mission/CrewPanel';
-import type { ModelInfo } from '../ds/forms/ModelSelect';
+import { connectionIdOf, findModel, type ModelInfo } from '../ds/forms/ModelSelect';
+import { readRecent, rememberModel } from '../ds/forms/modelMenu';
 import { ResumeMenu } from '../ds/mission/ResumeMenu';
-
-/**
- * Where this project's spend actually lands. A pinned provider names itself;
- * anything else is the server's own credential, and saying so is the point —
- * this line sits wherever money is about to be committed.
- */
-function billingSource(p: ProjectSummary, serverSource: string): string {
-  // A default connection wins over any legacy blob beside it, as at dispatch.
-  if (p.connectionId) return p.connection?.name ?? p.connectionId;
-  const home = providerHome(p.provider);
-  if (!p.provider || !home) return serverSource;
-  if (p.provider.kind === 'claude-code') {
-    return p.provider.ownLogin ? `${home} (this project's own login)` : home;
-  }
-  return `${p.provider.kind} · ${home}`;
-}
 
 /** A role's connection as the footer names it; `own` is what the line said before connections. */
 function roleName(r: RoleConnection, p: ProjectSummary): string {
   if (r.kind === 'connection') return r.row.name;
   if (r.kind === 'missing') return r.id;
   return providerHome(p.provider) ?? 'the server default instance';
+}
+
+/** "Opus (Claude Code)": a pick as a sentence says it. */
+function pickName(pick: ModelPick, models: ModelInfo[] | null): string {
+  const row = findModel(models, pick.model, pick.providerId);
+  return row ? `${row.label}${row.providerLabel ? ` (${row.providerLabel})` : ''}` : pick.model;
 }
 
 /**
@@ -113,18 +104,6 @@ function connectionWarnings(roles: Array<[string, RoleConnection]>): string[] {
     }
   }
   return out;
-}
-
-/**
- * The composer's model list grouped by connection: every connection's list,
- * plus any row of the project-scoped list whose provider is not a connection
- * at all (a legacy endpoint blob), so nothing choosable today disappears.
- * Until the connection lists have answered, the project-scoped list as before.
- */
-function composerModels(byConnection: ModelInfo[] | null, projectScoped: ModelInfo[] | null, rows: ConnectionRow[] | null): ModelInfo[] | null {
-  if (!byConnection || !rows || byConnection.length === 0) return projectScoped;
-  const orphans = (projectScoped ?? []).filter((m) => m.providerId && !findConnectionRow(m.providerId, rows));
-  return [...byConnection, ...orphans];
 }
 
 /** True when the viewport is at least `min` px wide; follows resizes. */
@@ -583,7 +562,7 @@ function PullRequestSheet({ runId, onClose, onDone }: { runId: string; onClose: 
 }
 
 function PlanPane({
-  chat, folder, starting, error, errorAction, models, modelsLoading, modelsNote, modelsInheritNote, onStart, onCompose, hasRuns, projectId, onSettings,
+  chat, folder, starting, error, errorAction, models, modelsLoading, connections, roleDefaults, onPickPlanner, onStart, onCompose, hasRuns, projectId,
   crewPresets = [], crew = [], onCrewChange,
   recent = [], runsOn, onOpenRun, onForkRun, forking = false,
 }: {
@@ -602,7 +581,10 @@ function PlanPane({
   starting: boolean;
   error: string;
   models: ModelInfo[] | null;
-  modelsLoading?: boolean; modelsNote?: string; modelsInheritNote?: string;
+  modelsLoading?: boolean;
+  connections: ConnectionRow[] | null;
+  roleDefaults: RoleDefaults;
+  onPickPlanner: (id: string, m?: ModelInfo) => Promise<string | null>;
   /**
    * The full start shape, not just brief and budget. The proposal card is the
    * moment of commitment, and a mission committed without a browser it needs
@@ -625,10 +607,16 @@ function PlanPane({
   /** The project has finished runs — the empty state can point at "Plan the next step". */
   hasRuns?: boolean;
   projectId: string;
-  /** Opens Settings, where the planner's model lives. */
-  onSettings: () => void;
 }) {
   const [sendErr, setSendErr] = useState('');
+  const planner = {
+    models, modelsLoading, connections,
+    onPickModel: async (id: string, m?: ModelInfo) => {
+      const error = await onPickPlanner(id, m);
+      if (!error) await chat.refreshWho();
+      return error;
+    },
+  };
   // The empty state's input is controlled so a starter can fill it: a starter
   // is a draft to read and edit, not a message sent behind the human's back.
   const [draft, setDraft] = useState('');
@@ -731,7 +719,7 @@ function PlanPane({
             ))}
           </div>
           <ChatBar key={draftKey} value={draft} onChange={setDraft} busy={chat.thinking} who={chat.who} refused={chat.refused}
-            onSend={(t, f) => void send(t, f)} onStop={() => void chat.stop()} onChangeModel={onSettings} autoFocus />
+            onSend={(t, f) => void send(t, f)} onStop={() => void chat.stop()} {...planner} autoFocus />
           {sendErr && <Banner tone="error" inline>{sendErr}</Banner>}
           <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', textAlign: 'center' }}>
             Planning reads the project and never changes it — a mission does that. Know what you want already? <b style={{ color: 'var(--ink-1)' }}>New mission</b>, top right.
@@ -788,8 +776,8 @@ function PlanPane({
             crewPresets={crewPresets}
             crew={chat.proposal.crew ?? crew}
             onCrewChange={onCrewChange}
-            models={models} modelsLoading={modelsLoading}
-            modelsNote={modelsNote} modelsInheritNote={modelsInheritNote}
+            defaults={roleDefaults}
+            models={models} modelsLoading={modelsLoading} connections={connections}
             busy={starting} error={error} errorAction={errorAction}
             onStart={(v) => onStart(v)}
             onDismiss={chat.dismissProposal} />
@@ -809,7 +797,7 @@ function PlanPane({
             onAnswer={(answers) => void chat.answer(chat.question!.id, answers)}
             onFreeText={(t) => void send(t)} />
         ) : (
-          <ChatBar busy={chat.thinking} who={chat.who} refused={chat.refused} onSend={(t, f) => void send(t, f)} onStop={() => void chat.stop()} onChangeModel={onSettings} />
+          <ChatBar busy={chat.thinking} who={chat.who} refused={chat.refused} onSend={(t, f) => void send(t, f)} onStop={() => void chat.stop()} {...planner} />
         )}
         {sendErr && <Banner tone="error" inline style={{ marginTop: 4 }}>{sendErr}</Banner>}
         {/* The conversation's own line, under the input where its actions are:
@@ -966,8 +954,8 @@ function RunDetails({ r, live, liveCost, liveBasis, liveUsage, liveTurns, onChan
   const usage = liveUsage ?? r.usage ?? null;
   const turns = liveTurns ?? r.turns;
   const rows: Array<[string, string]> = [
-    ['director', r.directorModel || 'default'],
-    ['workers', r.workerModel || 'default'],
+    ['director', r.modelNames?.director || r.directorModel || 'default'],
+    ['workers', r.modelNames?.worker || r.workerModel || 'default'],
     // Same honesty rule as BudgetMeter: a run Foreman cannot price never gets
     // a dollar sign, even in this plain key/value list — tokens (and turns, if
     // known) stand in for the figure this run genuinely has no price for.
@@ -1024,19 +1012,21 @@ function RunDetails({ r, live, liveCost, liveBasis, liveUsage, liveTurns, onChan
 type RailTab = import('../state').RailTab;
 
 export function ProjectView({
-  p, models, modelsLoading, modelsNote, modelsInheritNote, routeRunId, onSelectRun, routeTab, onSelectTab, onBack,
+  p, models, modelsLoading, connections, onPickPlanner, routeRunId, onSelectRun, routeTab, onSelectTab, onBack,
   refreshFleet, auth, theme, onToggleTheme, onSettings, settings, search,
 }: {
   /** The header finder, rendered by the app. */
   search?: React.ReactNode;
   p: ProjectSummary; models: ModelInfo[] | null;
-  modelsLoading?: boolean; modelsNote?: string; modelsInheritNote?: string;
+  modelsLoading?: boolean;
+  connections: ConnectionRow[] | null;
+  onPickPlanner: (id: string, m?: ModelInfo) => Promise<string | null>;
   auth: { mode: BillingMode; source: string; account?: { email?: string; org?: string } };
   routeRunId: string | null; onSelectRun: (runId: string | null) => void;
   /** The rail tab lives in the URL, so a Files view can be linked and survives refresh. */
   routeTab: RailTab; onSelectTab: (tab: RailTab) => void;
   onBack: () => void; refreshFleet: () => void;
-  theme: 'dark' | 'light'; onToggleTheme: () => void; onSettings: (section?: 'provider') => void;
+  theme: 'dark' | 'light'; onToggleTheme: () => void; onSettings: (section?: 'provider' | 'models') => void;
   /** Saved settings, for the rail's glance: global and this project's overlay. */
   settings: { global: Settings; project?: Settings };
 }) {
@@ -1072,12 +1062,40 @@ export function ProjectView({
   const [crew, setCrew] = useState<CrewChoice[]>(() => readCrew(p.id, crewPresets));
   useEffect(() => { setCrew(readCrew(p.id, crewPresets)); }, [p.id, crewPresets]);
   const rememberCrew = (next: CrewChoice[]) => { setCrew(next); writeCrew(p.id, next); };
-  // The connections, read once per visit (cached briefly across visits), and
-  // every connection's models — so the composer's pickers read
-  // "connection · model" and the footer can say where each role runs.
-  const connections = useConnectionList();
-  const byConnection = useConnectionModels(connections);
-  const pickerModels = useMemo(() => composerModels(byConnection, models, connections), [byConnection, models, connections]);
+  // What each role starts on where nobody has picked: what this project last
+  // ran on, else its Settings. Always a model and where it runs, never "default".
+  const roleDefaults = useMemo(() => {
+    const last = history.find((r) => r.startedBy !== 'schedule' && r.directorModel && r.workerModel);
+    const of = (role: 'director' | 'worker'): ModelPick => {
+      const used = last?.[`${role}Model`];
+      const on = last?.[`${role}Connection`]?.id ?? last?.[`${role}ProviderId`];
+      const row = findModel(models, used, on, connections);
+      if (row) return { model: row.id, providerId: row.providerId };
+      const stored = ({ ...DEFAULT_SETTINGS, ...settings.global, ...(settings.project ?? {}) } as Record<string, unknown>)[`${role}Model`];
+      const set = String(stored || (role === 'director' ? 'opus' : 'sonnet'));
+      const at = roleConnection(role, undefined, { global: settings.global as Record<string, unknown>, project: settings.project as Record<string, unknown> | undefined }, p, connections);
+      const ownId = !p.connectionId && p.provider && 'id' in p.provider ? p.provider.id : undefined;
+      const id = at.kind === 'connection' ? at.row.id : at.kind === 'missing' ? at.id : ownId;
+      // Where nothing named that connection for this very model, the server
+      // moves the role to whoever serves it, as with Opus in an Ollama project.
+      const over = (settings.project ?? {}) as Record<string, unknown>;
+      const apart = at.kind === 'own' || p.connectionId === id
+        || (Boolean(over[`${role}Model`]) && over[`${role}ConnectionId`] == null && over[`${role}ProviderId`] == null);
+      const found = findModel(models, set, id, connections) ?? (apart && at.kind !== 'missing' ? findModel(models, set, undefined, connections) : undefined);
+      // Older settings could name a connection and leave the model to it.
+      const first = !found && !stored && id ? models?.find((m) => m.providerId === id) : undefined;
+      return { model: first?.id ?? set, providerId: (found ?? first)?.providerId ?? id };
+    };
+    return { director: of('director'), worker: of('worker') };
+  }, [history, models, connections, settings.global, settings.project, p]);
+  // A browser that has remembered nothing yet starts from what ran here.
+  useEffect(() => {
+    if (readRecent().length) return;
+    for (const r of [...history].slice(0, 6).reverse()) for (const role of ['worker', 'director'] as const) {
+      const on = connectionIdOf(r[`${role}Connection`]?.id ?? r[`${role}ProviderId`], connections);
+      rememberModel(r[`${role}Model`], on);
+    }
+  }, [history, connections]);
   const [composerRoles, setComposerRoles] = useState<ComposerRoles | null>(null);
   const roleSettings = { global: settings.global as Record<string, unknown>, project: settings.project as Record<string, unknown> | undefined };
   // Until the list answers nothing can be named, and an id not yet looked up
@@ -1086,18 +1104,19 @@ export function ProjectView({
     ? roleConnection('director', composerRoles?.directorProviderId, roleSettings, p, connections) : { kind: 'own' };
   const workerOn: RoleConnection = connections
     ? roleConnection('worker', composerRoles?.workerProviderId, roleSettings, p, connections) : { kind: 'own' };
+  const claudeHere = connections?.find((c) => c.ref.kind === 'claude-code')?.id;
   const composerWarnings = connectionWarnings([['director', directorOn], ['workers', workerOn]]);
   // What a mission here will run on, in one line. The rail's settings block
   // said the same in eight rows; the gear is the way to change it.
   const runsOnLine = (
     <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', justifyContent: 'center' }}>
-      <span>missions here run on</span>
-      <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--ink-1)' }}>{String(effectiveSettings.directorModel ?? 'opus')} · {String(effectiveSettings.workerModel ?? 'sonnet')}</span>
+      <span>the next mission starts from</span>
+      <span style={{ color: 'var(--ink-1)' }}>{pickName(roleDefaults.director, models)} directing, {pickName(roleDefaults.worker, models)} working</span>
       <span>· cap</span>
       <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--ink-1)' }}>${String(effectiveSettings.budgetCap ?? 6)}</span>
       {p.git?.repo && <span>· {branchPerMission ? 'each on its own branch' : `on ${p.git.branch} directly`}</span>}
       {settingOverrides.length > 0 && <span>· {settingOverrides.length} project override{settingOverrides.length === 1 ? '' : 's'}</span>}
-      <Button variant="ghost" size="sm" icon="settings" onClick={onSettings}>Change…</Button>
+      <Button variant="ghost" size="sm" icon="settings" onClick={() => onSettings('models')}>Change…</Button>
     </span>
   );
   // Every mission live here, newest first. A project isolating its missions in
@@ -1389,7 +1408,7 @@ export function ProjectView({
         <div style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', minWidth: 0 }}>
           <Icon name="model" size={11} />
           <span style={{ fontFamily: 'var(--font-mono)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-            {selectedRun.directorModel || 'default'} · {selectedRun.workerModel || 'default'}
+            {selectedRun.modelNames?.director || selectedRun.directorModel || 'default'} · {selectedRun.modelNames?.worker || selectedRun.workerModel || 'default'}
           </span>
         </div>
       )}
@@ -1577,7 +1596,9 @@ export function ProjectView({
         {canResume && (
           <ResumeMenu director={selectedRun?.directorModel} worker={selectedRun?.workerModel}
             budget={selectedRun?.budgetUsd} spent={selectedRun?.costUsd}
-            models={models} loading={modelsLoading} note={modelsNote} busy={resuming}
+            directorProviderId={selectedRun?.directorConnection?.id ?? selectedRun?.directorProviderId}
+            workerProviderId={selectedRun?.workerConnection?.id ?? selectedRun?.workerProviderId}
+            models={models} loading={modelsLoading} connections={connections} busy={resuming}
             onResume={(on) => void doResume(on)} />
         )}
         {/* A finished run is a starting point, not a dead end: the planner
@@ -1657,8 +1678,8 @@ export function ProjectView({
 
       {scheduleSheet && (
         <ScheduleSheet schedule={scheduleSheet === 'new' ? null : scheduleSheet}
-          models={models} modelsLoading={modelsLoading} modelsNote={modelsNote}
-          modelsInheritNote={modelsInheritNote} defaultBudgetUsd={p.defaultBudgetUsd}
+          models={models} modelsLoading={modelsLoading} connections={connections}
+          defaultBudgetUsd={p.defaultBudgetUsd}
           onClose={() => setScheduleSheet(null)}
           onPreview={async (cadence) => {
             const r = await api.previewCadence(cadence as Cadence).catch(() => null);
@@ -1771,9 +1792,8 @@ export function ProjectView({
                 <Composer folder={p.folder} defaultBudgetUsd={p.defaultBudgetUsd}
                   error={composerErr}
                   errorAction={dirtyRetry ? { label: 'Start anyway', onClick: () => void startMission(dirtyRetry.v, true) } : undefined}
-                  busy={starting} models={pickerModels}
-                  modelsLoading={modelsLoading} modelsNote={modelsNote}
-                  modelsInheritNote={modelsInheritNote}
+                  busy={starting} models={models}
+                  modelsLoading={modelsLoading} defaults={roleDefaults}
                   connections={connections} onRolesChange={setComposerRoles}
                   notice={composerWarnings.length > 0 && (
                     <Banner tone="caution" inline>
@@ -1796,8 +1816,10 @@ export function ProjectView({
                   margin: 'var(--sp-3) auto 0', maxWidth: 'var(--composer-max)',
                   fontSize: 'var(--fs-xs)', color: 'var(--ink-2)',
                 }}>
-                  <BillingBadge mode={p.billingMode ?? auth.mode} compact account={auth.account}
-                    source={billingSource(p, auth.source)} />
+                  {/* A key in the environment paying in place of the Claude login, where a role here runs on it. */}
+                  {auth.mode === 'api-key' && (!connections || [directorOn, workerOn].some((r) => r.kind === 'own' || (r.kind === 'connection' && r.row.id === claudeHere))) && (
+                    <BillingBadge mode={auth.mode} compact account={auth.account} source={auth.source} />
+                  )}
                   <RunsOn director={directorOn} worker={workerOn} p={p} />
                   {p.git?.repo && (
                     <span title={branchPerMission ? 'Foreman creates the branch from what is checked out, commits the mission\'s work on it at the end, and never merges or pushes. Settings → Projects turns this off.' : 'The mission edits the current branch. Settings → Projects can give each mission a branch of its own.'}>
@@ -1820,13 +1842,13 @@ export function ProjectView({
             <>
               <PlanPane chat={chat} folder={p.folder} starting={starting} error={composerErr}
                 errorAction={dirtyRetry ? { label: 'Start anyway', onClick: () => void startMission(dirtyRetry.v, true) } : undefined}
-                models={models} modelsLoading={modelsLoading}
-                modelsNote={modelsNote} modelsInheritNote={modelsInheritNote}
+                models={models} modelsLoading={modelsLoading} connections={connections}
+                roleDefaults={roleDefaults} onPickPlanner={onPickPlanner}
                 crewPresets={crewPresets} crew={crew} onCrewChange={rememberCrew}
                 onStart={(v) => void startMission(v)}
                 onCompose={() => setComposeOpen(true)} hasRuns={history.length > 0}
                 recent={history} runsOn={runsOnLine} onOpenRun={(id) => setSelectedRunId(id)} onForkRun={(id) => void forkPlan(id)} forking={forking}
-                projectId={p.id} onSettings={onSettings} />
+                projectId={p.id} />
             </>
           )}
         </div>

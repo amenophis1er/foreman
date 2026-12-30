@@ -57,7 +57,7 @@ function whenLine(ms) {
  * expression the server cannot read says so here rather than at 3am.
  */
 export function ScheduleSheet({
-  schedule, models, modelsLoading, modelsNote, modelsInheritNote,
+  schedule, models, modelsLoading, modelsNote, connections,
   defaultBudgetUsd = 6, onPreview, onSave, onClose,
 }) {
   const editing = Boolean(schedule);
@@ -115,9 +115,10 @@ export function ScheduleSheet({
     try {
       const message = await onSave({
         name: name.trim(), brief: brief.trim(), cadence, budgetUsd: Number(budget),
-        directorModel: directorModel || undefined, workerModel: workerModel || undefined,
-        directorProviderId: directorProviderId || undefined,
-        workerProviderId: workerProviderId || undefined,
+        // Empty, not absent: absent would leave what was saved before.
+        directorModel, workerModel,
+        directorProviderId: directorModel ? directorProviderId : '',
+        workerProviderId: workerModel ? workerProviderId : '',
         enabled,
       });
       if (message) setError(message); else onClose?.();
@@ -227,13 +228,13 @@ export function ScheduleSheet({
             <TextInput type="number" min={1} step={1} width={96} prefix="$" value={budget} onChange={setBudget} />
           </Field>
           <Field layout="stacked" label="Director" hint="Plans, delegates, verifies.">
-            <ModelSelect value={directorModel} models={models} loading={modelsLoading}
-              note={modelsNote} inheritNote={modelsInheritNote}
+            <ModelSelect value={directorModel} providerId={directorProviderId} connections={connections} models={models} loading={modelsLoading}
+              note={modelsNote} inheritLabel="From Settings" inheritNote="whatever Settings names at the time"
               onChange={(id, m) => { setDirectorModel(id); setDirectorProviderId(m?.providerId); }} />
           </Field>
           <Field layout="stacked" label="Workers" hint="Implement. Cheaper models cut cost.">
-            <ModelSelect value={workerModel} models={models} loading={modelsLoading}
-              note={modelsNote} inheritNote={modelsInheritNote}
+            <ModelSelect value={workerModel} providerId={workerProviderId} connections={connections} models={models} loading={modelsLoading}
+              note={modelsNote} inheritLabel="From Settings" inheritNote="whatever Settings names at the time"
               onChange={(id, m) => { setWorkerModel(id); setWorkerProviderId(m?.providerId); }} />
           </Field>
         </div>

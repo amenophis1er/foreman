@@ -1,13 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Icon } from '../core/Icon';
-import { HealthDot } from './ConnectionSelect';
+import { HealthDot } from './ConnectionHealth';
+import { groupByProvider, readRecent, recentRows, rememberModel, rowKey, searchModels, SHORT_LIST } from './modelMenu';
 
 /** Used until `GET /models` answers (or when it fails). Same shape the endpoint returns. */
 export const FALLBACK_MODELS = [
-  { id: 'fable', label: 'Fable', model: 'claude-fable-5', cost: 4, note: 'Frontier. Long-horizon planning and verification.' },
-  { id: 'opus', label: 'Opus', model: 'claude-opus-5', cost: 3, note: 'Deep reasoning for hard refactors.' },
-  { id: 'sonnet', label: 'Sonnet', model: 'claude-sonnet-5', cost: 2, note: 'Balanced. The usual worker.' },
-  { id: 'haiku', label: 'Haiku', model: 'claude-haiku-4-5', cost: 1, note: 'Fast and cheap for reads and mechanical edits.' },
+  { id: 'fable', label: 'Fable', model: 'latest', cost: 4, note: 'Frontier. Long-horizon planning and verification.' },
+  { id: 'opus', label: 'Opus', model: 'latest', cost: 3, note: 'Deep reasoning for hard refactors.' },
+  { id: 'sonnet', label: 'Sonnet', model: 'latest', cost: 2, note: 'Balanced. The usual worker.' },
+  { id: 'haiku', label: 'Haiku', model: 'latest', cost: 1, note: 'Fast and cheap for reads and mechanical edits.' },
 ];
 const INHERIT = { id: '', label: 'Default', model: 'inherits your Claude Code default', cost: 0 };
 
@@ -41,54 +42,53 @@ function CostMark({ cost }) {
 }
 
 /**
- * `providerLabel` absent means Anthropic (the server default, and what
- * FALLBACK_MODELS/the inherit row implicitly are) — normalised once here so
- * grouping and the trigger tag never have to re-derive it.
+ * The connection an id names, tolerating ids written before connections
+ * existed: `ollama-local` is the Ollama row, `codex-local` or a `pr-…` the row
+ * whose ref still carries it. An id that names no connection comes back as is.
  */
-function providerOf(m) {
-  return (m && m.providerLabel) || 'Anthropic';
+export function connectionIdOf(id, connections) {
+  if (!id || !connections) return id || undefined;
+  const wanted = id === 'ollama-local' ? 'ollama:local' : id;
+  return (connections.find((c) => c.id === wanted) ?? connections.find((c) => c.ref && c.ref.id === id))?.id ?? id;
 }
 
 /**
- * Splits a flat model list into provider groups, keeping the order providers
- * were first seen in — the server always pushes Anthropic first (the shipped
- * default), so no separate sort is needed here.
+ * The row a stored choice means. With a connection it is that connection's
+ * row or none; a bare model id (older settings, the phone) is the first row
+ * offering it, which for a Claude model is this machine's Claude Code.
  */
-function groupByProvider(list) {
-  const groups = [];
-  for (const m of list) {
-    const label = providerOf(m);
-    // Keyed by provider id where there is one: two connections may share a
-    // name, and they are still two places a role can run.
-    const key = m.providerId ?? label;
-    let g = groups.find((x) => x.key === key);
-    if (!g) { g = { key, providerId: m.providerId, label, items: [] }; groups.push(g); }
-    g.items.push(m);
-  }
-  return groups;
+export function findModel(models, id, providerId, connections) {
+  if (!id || !models) return undefined;
+  const on = connectionIdOf(providerId, connections);
+  return models.find((m) => m.id === id && (!on || m.providerId === on));
 }
 
-/** A row's identity: the same model id can be offered by two connections. */
-const rowKey = (m) => `${m.providerId ?? ''}\u0000${m.id}`;
-
 /**
- * Model picker for a role. Trigger shows the label; the menu groups rows by
- * provider and lists label, exact model id, a 4-bar cost mark and one line of
- * guidance.
- * `models` normally comes from `GET /models` via `ModelSelect.useModels`; falls back to `FALLBACK_MODELS`.
+ * The one way to choose a model. Every row is a model on a connection, and
+ * choosing it chooses both: the trigger reads "Opus 5.6 · Claude Code". The
+ * menu starts with the models used last, then each connection folded; a search
+ * goes through all of them, by model or by connection. `quiet` is the
+ * borderless form for a footer.
  */
-export function ModelSelect({ align = 'left', block = false, value = '', providerId, onChange, models, loading, note, inheritNote, allowDefault = true, connections, disabled, style }) {
+export function ModelSelect({ align = 'left', block = false, quiet = false, value = '', providerId: givenProviderId, onChange, models, loading, note, inheritLabel, inheritNote, unnamedLabel, placeholder, allowDefault = true, connections, disabled, title, style }) {
+  const providerId = connectionIdOf(givenProviderId, connections);
   const [open, setOpen] = useState(false);
   const [hover, setHover] = useState(null);
   const [q, setQ] = useState('');
   const root = useRef(null);
   const listRef = useRef(null);
+  const menuRef = useRef(null);
+  // Connections unfolded or folded by hand, since the menu opened.
+  const [folds, setFolds] = useState({});
+  const [used, setUsed] = useState([]);
   const filterRef = useRef(null);
   // "inherits your Claude Code default" is only true on a Claude Code provider.
   // Elsewhere the caller says what Default actually inherits.
-  const inherit = inheritNote ? { ...INHERIT, model: inheritNote } : INHERIT;
+  const inherit = { ...INHERIT, ...(inheritNote ? { model: inheritNote } : {}), ...(inheritLabel ? { label: inheritLabel } : {}) };
+  const empty = allowDefault ? inherit : { ...INHERIT, label: placeholder ?? 'Choose a model' };
   const rows = models || FALLBACK_MODELS;
   const list = [...(allowDefault ? [inherit] : []), ...rows];
+  const nameOf = (id) => connections?.find((c) => c.id === id)?.name ?? id;
   // With `providerId` the pick is a (model, provider) pair — the same model
   // id can sit under two connections. Without it, the first row with the id.
   const exact = value && providerId ? rows.find((m) => m.id === value && m.providerId === providerId) : undefined;
@@ -96,24 +96,42 @@ export function ModelSelect({ align = 'left', block = false, value = '', provide
   // the model's own row for its label, named by the connection when known.
   const loose = value && !exact ? rows.find((m) => m.id === value) : undefined;
   const current = exact
-    || (loose && providerId ? { ...loose, providerId, providerLabel: connections?.find((c) => c.id === providerId)?.name } : loose)
-    || (value ? { id: value, label: value, model: value, ...(providerId ? { providerId } : {}) } : inherit);
+    || (loose && !providerId && unnamedLabel ? { ...loose, providerLabel: unnamedLabel } : null)
+    || (loose && providerId ? { ...loose, providerId, providerLabel: nameOf(providerId) } : loose)
+    || (value ? { id: value, label: value, model: value, ...(providerId ? { providerId, providerLabel: nameOf(providerId) } : {}) } : empty);
   const currentKey = exact ? rowKey(exact) : loose && !providerId ? rowKey(loose) : value ? null : '';
   const healthOf = (id) => (id && connections ? connections.find((c) => c.id === id)?.health ?? null : null);
-  // Type-to-filter, once the list is long enough to need it. Matches the
-  // label, the id, the provider and the note, so "cloud", "codex", "haiku"
-  // and "cheap" all narrow the way a person would expect.
   const filterable = rows.length > 6;
-  const needle = q.trim().toLowerCase();
-  const hit = (m) => !needle || [m.label, m.model, m.id, m.providerLabel, m.note, m.record].some((s) => String(s ?? '').toLowerCase().includes(needle));
-  const shownRows = filterable && needle ? rows.filter(hit) : rows;
-  // Real providers only — the inherit row isn't one of the server's groups
-  // and would otherwise show up as its own single-row "Anthropic" bucket.
-  const groups = groupByProvider(shownRows);
-  // A single provider (the common case: Anthropic-only, or the fallback list
-  // before `/models` answers) gets no headings — grouping earns its screen
-  // space only once there's something to distinguish.
+  const needle = q.trim();
+  const found = filterable && needle ? searchModels(rows, needle) : null;
+  const groups = groupByProvider(rows);
+  // One connection needs no heading, and a short list no folding.
   const showHeadings = groups.length > 1;
+  const short = rows.length <= SHORT_LIST;
+  const unfolded = (key) => folds[key] ?? (short || !showHeadings);
+  const recent = short ? [] : recentRows(rows, exact ?? (loose && !providerId && !unnamedLabel ? loose : undefined), used);
+
+  // Opens towards the room there is: a picker in a chat bar sits at the very
+  // bottom of the page, one in Settings near the top.
+  const [room, setRoom] = useState({ up: false, max: 360 });
+  const toggle = () => {
+    if (!open && root.current) {
+      const r = root.current.getBoundingClientRect();
+      // Whatever clips the menu is the edge that counts, not the window.
+      let box = { top: 0, bottom: window.innerHeight };
+      for (let el = root.current.parentElement; el; el = el.parentElement) {
+        if (getComputedStyle(el).overflowY === 'visible') continue;
+        const b = el.getBoundingClientRect();
+        box = { top: Math.max(box.top, b.top), bottom: Math.min(box.bottom, b.bottom) };
+      }
+      const below = box.bottom - r.bottom;
+      const above = r.top - box.top;
+      const up = below < 440 && above > below;
+      // The search box and the note above the list take their part.
+      setRoom({ up, max: Math.max(140, Math.min(360, (up ? above : below) - (note ? 120 : 84))) });
+    }
+    setOpen(!open);
+  };
 
   useEffect(() => {
     if (!open) return undefined;
@@ -124,27 +142,32 @@ export function ModelSelect({ align = 'left', block = false, value = '', provide
   }, [open]);
 
   useEffect(() => {
-    // 20+ rows across several groups means the selection is routinely
-    // scrolled out of view on open; find it rather than making someone hunt.
-    if (!open || !listRef.current) return;
-    const el = listRef.current.querySelector('[data-selected="true"]');
-    if (el) el.scrollIntoView({ block: 'nearest' });
+    // Each opening starts afresh: nothing typed, everything folded.
+    if (!open) { setQ(''); setFolds({}); return; }
+    setUsed(readRecent());
+    // Not on touch, where the keyboard would cover the list.
+    if (!window.matchMedia('(pointer: coarse)').matches) filterRef.current?.focus();
   }, [open]);
-  useEffect(() => {
-    // The filter starts empty and focused each time the menu opens.
-    if (!open) { setQ(''); return; }
-    filterRef.current?.focus();
-  }, [open]);
-  const pickFirst = () => {
-    const first = groups[0]?.items[0];
-    if (first) { onChange?.(first.id, first); setOpen(false); }
+  const pick = (m) => { rememberModel(m.id, m.providerId); onChange?.(m.id, m); setOpen(false); };
+  const onMenuKey = (e) => {
+    if (e.key === 'Enter' && e.target === filterRef.current) {
+      e.preventDefault();
+      if (found?.[0]) pick(found[0]);
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const stops = [...menuRef.current.querySelectorAll('input, button')];
+      const next = stops.indexOf(document.activeElement) + (e.key === 'ArrowDown' ? 1 : -1);
+      stops[Math.max(0, Math.min(stops.length - 1, next))]?.focus();
+    }
   };
+  const row = (m, extra) => (
+    <ModelRow key={rowKey(m)} m={m} selected={currentKey === rowKey(m)} {...extra}
+      hover={hover === rowKey(m)} onHover={setHover} hoverKey={rowKey(m)} onClick={() => pick(m)} />
+  );
 
-  // A chosen non-default provider must not read like a chosen Anthropic model
-  // at a glance — the whole point of this build is that the two now sit side
-  // by side in one run. A muted tag names it without competing with the label.
-  const currentProvider = providerOf(current);
-  const showProviderTag = current.id && currentProvider !== 'Anthropic';
+  // Where it runs is half of what was chosen, so it is always said.
+  const currentProvider = current.providerLabel;
+  const showProviderTag = Boolean(current.id && currentProvider);
   // The chosen connection is unhealthy: the tag carries its dot, so the
   // trouble shows on the closed picker, not only inside the list.
   const currentHealth = healthOf(current.providerId);
@@ -152,35 +175,36 @@ export function ModelSelect({ align = 'left', block = false, value = '', provide
 
   return (
     <div ref={root} style={{ position: 'relative', display: block ? 'block' : 'inline-block', ...(block ? { width: '100%' } : {}), ...style }}>
-      <button type="button" disabled={disabled || loading} onClick={() => setOpen((o) => !o)} aria-haspopup="listbox" aria-expanded={open}
+      <button type="button" disabled={disabled || loading} onClick={toggle} title={title} aria-haspopup="listbox" aria-expanded={open}
         style={{
-          display: block ? 'flex' : 'inline-flex', alignItems: 'center', gap: 8, minWidth: 150, padding: '6px 8px 6px 10px',
-          ...(block ? { width: '100%', boxSizing: 'border-box' } : {}),
-          background: 'var(--bg-card)', border: `1px solid ${open ? 'var(--ink-2)' : 'var(--line-strong)'}`, borderRadius: 'var(--r-sm)',
+          display: block ? 'flex' : 'inline-flex', alignItems: 'center', gap: quiet ? 5 : 8, minWidth: quiet ? 0 : 150, padding: quiet ? '3px 6px' : '6px 8px 6px 10px',
+          maxWidth: '100%', boxSizing: 'border-box', font: 'inherit', ...(quiet ? { fontSize: 'var(--fs-xs)' } : {}),
+          ...(block ? { width: '100%' } : {}),
+          background: quiet ? (open ? 'var(--bg-hover)' : 'transparent') : 'var(--bg-card)',
+          border: `1px solid ${open ? 'var(--ink-2)' : quiet ? 'var(--line)' : 'var(--line-strong)'}`, borderRadius: 'var(--r-sm)',
           color: loading ? 'var(--ink-2)' : 'var(--ink-0)', cursor: disabled || loading ? 'default' : 'pointer', textAlign: 'left',
           transition: 'border-color var(--dur-fast) var(--ease)',
         }}>
-        <Icon name={loading ? 'loading' : 'model'} size={14} color="var(--ink-2)" />
+        <Icon name={loading ? 'loading' : 'model'} size={quiet ? 12 : 14} color="var(--ink-2)" />
         <span style={{ flex: 1, display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
           <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
             {loading ? 'Fetching models…' : current.label}
           </span>
           {showProviderTag && (
             <span style={{
-              flex: '0 0 auto', fontSize: 'var(--fs-xs)', lineHeight: 1, padding: '2px 5px', borderRadius: 'var(--r-xs, 3px)',
-              background: 'var(--bg-hover)', color: 'var(--ink-2)', border: '1px solid var(--line)',
+              fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', whiteSpace: 'nowrap', minWidth: 0,
               display: 'inline-flex', alignItems: 'center', gap: 4,
-            }}>{tagDot && <HealthDot bare health={currentHealth} />}{currentProvider}</span>
+            }}>{tagDot && <HealthDot bare health={currentHealth} />}<span aria-hidden>·</span><span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{currentProvider}</span></span>
           )}
         </span>
         <Icon name="chevronDown" size={14} color="var(--ink-2)" />
       </button>
       {open && (
-        <div role="listbox" style={{
+        <div ref={menuRef} role="listbox" onKeyDown={onMenuKey} style={{
           // Anchor to whichever edge the trigger sits on. Left-anchored inside a
           // right-aligned settings row, the 300px menu overhangs the modal and
           // gives the whole panel a horizontal scrollbar.
-          position: 'absolute', top: 'calc(100% + 4px)', zIndex: 20, minWidth: 300,
+          position: 'absolute', [room.up ? 'bottom' : 'top']: 'calc(100% + 4px)', zIndex: 60, minWidth: 300, ...(block ? {} : { width: 'max-content', maxWidth: 'min(420px, 88vw)' }),
           // Block mode: the menu is exactly as wide as the trigger, edge to edge.
           ...(block ? { left: 0, right: 0 } : align === 'right' ? { right: 0 } : { left: 0 }),
           background: 'var(--bg-panel)', border: '1px solid var(--line-strong)', borderRadius: 'var(--r-sm)',
@@ -195,57 +219,67 @@ export function ModelSelect({ align = 'left', block = false, value = '', provide
               borderBottom: list.length ? '1px solid var(--line)' : 'none',
             }}>{note}</div>
           )}
-          {/* Fixed max height rather than growing with the list: 4 Anthropic +
-              10 Ollama + 6 Codex is 20 rows, well past what fits under a
-              trigger sitting mid-modal. Scrolls internally; the effect above
-              lands on the current selection instead of the top. */}
           {filterable && (
             <div style={{ padding: 6, borderBottom: '1px solid var(--line)' }}>
               <input ref={filterRef} value={q} onChange={(e) => setQ(e.target.value)}
-                placeholder={`Filter ${rows.length} models…`} aria-label="Filter models"
-                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); pickFirst(); } }}
+                placeholder="Search models or connections…" aria-label="Search models or connections"
                 style={{
                   width: '100%', boxSizing: 'border-box', padding: '5px 8px', font: 'inherit', fontSize: 'var(--fs-sm)',
                   color: 'var(--ink-0)', background: 'var(--bg-inset)', border: '1px solid var(--line)', borderRadius: 'var(--r-sm)', outline: 'none',
                 }} />
             </div>
           )}
-          <div ref={listRef} style={{ maxHeight: 360, overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
-            {filterable && needle && shownRows.length === 0 && (
-              <div style={{ padding: '10px', fontSize: 'var(--fs-xs)', color: 'var(--ink-2)' }}>No model matches “{q.trim()}”.</div>
+          {/* Keyed, so each search starts at the top. */}
+          <div key={needle} ref={listRef} style={{ maxHeight: room.max, overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
+            {found && found.length === 0 && (
+              <div style={{ padding: '10px', fontSize: 'var(--fs-xs)', color: 'var(--ink-2)' }}>No model or connection matches “{needle}”.</div>
             )}
-            {allowDefault && !needle && (
-              <ModelRow key={inherit.id} m={inherit} selected={currentKey === ''}
-                hover={hover === rowKey(inherit)} onHover={setHover} hoverKey={rowKey(inherit)}
-                onClick={() => { onChange?.(inherit.id, inherit); setOpen(false); }} />
-            )}
-            {groups.map((g) => (
-              <React.Fragment key={g.key}>
-                {showHeadings && (
-                  <div style={{
-                    padding: '6px 8px 4px', marginTop: 2, fontSize: 'var(--fs-xs)', fontWeight: 'var(--fw-semibold)',
-                    color: 'var(--ink-2)', textTransform: 'uppercase', letterSpacing: '0.04em',
-                    display: 'flex', justifyContent: 'space-between',
-                    // Sticky within the scroll area so a long provider group
-                    // doesn't scroll its own heading away mid-read.
-                    position: 'sticky', top: 0, background: 'var(--bg-panel)', zIndex: 1,
-                  }}>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                      {connections && g.providerId && connections.some((c) => c.id === g.providerId) && (
-                        <HealthDot bare health={healthOf(g.providerId)} />
-                      )}
-                      {g.label}
-                    </span>
-                    <span>{g.items.length}</span>
-                  </div>
+            {found ? found.map((m) => row(m, { where: m.providerLabel })) : (
+              <>
+                {allowDefault && (
+                  <ModelRow key={inherit.id} m={inherit} selected={currentKey === ''} about={inherit.model}
+                    hover={hover === rowKey(inherit)} onHover={setHover} hoverKey={rowKey(inherit)}
+                    onClick={() => { onChange?.(inherit.id, inherit); setOpen(false); }} />
                 )}
-                {g.items.map((m) => (
-                  <ModelRow key={rowKey(m)} m={m} selected={currentKey === rowKey(m)}
-                    hover={hover === rowKey(m)} onHover={setHover} hoverKey={rowKey(m)}
-                    onClick={() => { onChange?.(m.id, m); setOpen(false); }} />
-                ))}
-              </React.Fragment>
-            ))}
+                {recent.length > 0 && (
+                  <>
+                    <div style={{
+                      padding: '6px 8px 4px', fontSize: 'var(--fs-xs)', fontWeight: 'var(--fw-semibold)',
+                      color: 'var(--ink-2)', textTransform: 'uppercase', letterSpacing: '0.04em',
+                    }}>Recent</div>
+                    {recent.map((m) => row(m, { where: m.providerLabel ?? 'Anthropic' }))}
+                    <div style={{ borderTop: '1px solid var(--line)', margin: '4px 0' }} />
+                  </>
+                )}
+                {groups.map((g) => {
+                  const isOpen = unfolded(g.key);
+                  return (
+                    <React.Fragment key={g.key}>
+                      {showHeadings && (
+                        <button type="button" aria-expanded={isOpen} onClick={() => setFolds((f) => ({ ...f, [g.key]: !isOpen }))}
+                          onMouseEnter={() => setHover(`group ${g.key}`)} onMouseLeave={() => setHover(null)}
+                          style={{
+                            display: 'flex', alignItems: 'center', gap: 6, width: '100%', padding: '7px 8px', border: 0, borderRadius: 4,
+                            font: 'inherit', textAlign: 'left', color: 'var(--ink-0)', cursor: 'pointer',
+                            // Sticky, so a long connection does not scroll its own name away.
+                            position: 'sticky', top: 0, zIndex: 1, background: hover === `group ${g.key}` ? 'var(--bg-hover)' : 'var(--bg-panel)',
+                          }}>
+                          <Icon name={isOpen ? 'chevronDown' : 'chevronRight'} size={12} color="var(--ink-2)" />
+                          <span style={{ flex: 1, display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, fontWeight: 'var(--fw-semibold)' }}>
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{g.label}</span>
+                            {connections && g.providerId && connections.some((c) => c.id === g.providerId) && (
+                              <HealthDot bare health={healthOf(g.providerId)} />
+                            )}
+                          </span>
+                          <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', whiteSpace: 'nowrap' }}>{g.items.length} model{g.items.length === 1 ? '' : 's'}</span>
+                        </button>
+                      )}
+                      {isOpen && g.items.map((m) => row(m))}
+                    </React.Fragment>
+                  );
+                })}
+              </>
+            )}
           </div>
         </div>
       )}
@@ -253,32 +287,32 @@ export function ModelSelect({ align = 'left', block = false, value = '', provide
   );
 }
 
-/** One listbox row. Split out so the inherit row and grouped rows share exactly one layout. */
-function ModelRow({ m, selected, hover, onHover, hoverKey, onClick }) {
+/**
+ * One listbox row. With `where` (Recent, a search) it is one line: the model
+ * and its connection. Under its connection's heading it also says what the
+ * model is good for and what it has done here. The exact id is the tooltip.
+ */
+function ModelRow({ m, where, about, selected, hover, onHover, hoverKey, onClick }) {
+  const small = { fontSize: 'var(--fs-xs)', color: 'var(--ink-2)' };
   return (
-    <button type="button" role="option" aria-selected={selected} data-selected={selected || undefined}
+    <button type="button" role="option" aria-selected={selected} title={m.id && (m.model === 'latest' ? m.id : m.model || m.id)}
       onMouseEnter={() => onHover(hoverKey ?? m.id)} onMouseLeave={() => onHover(null)}
       onClick={onClick}
       style={{
         display: 'grid', gridTemplateColumns: '14px 1fr auto', columnGap: 10, alignItems: 'start', textAlign: 'left',
-        padding: '7px 8px', border: 'none', borderRadius: 4, cursor: 'pointer', color: 'var(--ink-0)',
+        padding: '7px 8px', border: 'none', borderRadius: 4, cursor: 'pointer', color: 'var(--ink-0)', font: 'inherit',
         background: hover ? 'var(--bg-hover)' : 'transparent', width: '100%',
       }}>
       <span style={{ paddingTop: 2 }}>{selected && <Icon name="check" size={14} color="var(--brand)" />}</span>
       <span style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
-        <span style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
-          <span style={{ fontWeight: selected ? 'var(--fw-semibold)' : 'inherit' }}>{m.label}</span>
-          <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.model}</span>
-        </span>
-        {/* `note` is server-written and already carries where it runs and
-            what it costs (or that no priced figure applies) — never
-            reconstructed here, so a row Foreman can't price never grows a
-            dollar sign. */}
-        {m.note && <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)' }}>{m.note}</span>}
-        {/* The ledger's one line: what this model has actually done on this machine. */}
-        {m.record && <span title="From Foreman's own run records on this machine" style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-1)', fontVariantNumeric: 'tabular-nums' }}>{m.record}</span>}
+        <span style={{ fontWeight: selected ? 'var(--fw-semibold)' : 'inherit', overflowWrap: 'anywhere' }}>{m.label}</span>
+        {/* `note` is the server's, with where it runs and what it costs: never reworded here. */}
+        {!where && (about || m.note) && <span style={small}>{about || m.note}</span>}
+        {!where && m.record && <span title="From Foreman's own run records on this machine" style={{ ...small, color: 'var(--ink-1)', fontVariantNumeric: 'tabular-nums' }}>{m.record}</span>}
       </span>
-      <span style={{ paddingTop: 3 }}><CostMark cost={m.cost} /></span>
+      {where
+        ? <span style={{ ...small, paddingTop: 2, maxWidth: 170, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{where}</span>
+        : <span style={{ paddingTop: 3 }}>{Boolean(m.cost) && <CostMark cost={m.cost} />}</span>}
     </button>
   );
 }

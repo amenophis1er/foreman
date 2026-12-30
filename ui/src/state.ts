@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { onConnection, onSse, type Envelope } from './sse';
 import type { ModelInfo } from './ds/forms/ModelSelect';
+import { rememberModel } from './ds/forms/modelMenu';
 
 export type Status = 'idle' | 'running' | 'done' | 'error' | 'interrupted';
 
@@ -202,6 +203,11 @@ export type RunSummary = {
   budgetUsd: number; status: Status; costUsd: number;
   createdAt: number; endedAt?: number;
   directorModel?: string; workerModel?: string; resumes?: number;
+  /** The Claude versions that ran: "Opus 5.6" where the model says `opus`. */
+  modelNames?: { director?: string; worker?: string };
+  /** Where each role ran: the pinned connection, or an older provider id. */
+  directorConnection?: { id: string }; workerConnection?: { id: string };
+  directorProviderId?: string; workerProviderId?: string;
   /** Which cap ended the last attempt, when one did; cleared by a resume. */
   stopReason?: 'budget' | 'turns' | 'time' | 'tokens';
   /** The branch this mission ran on, when Foreman gave it one; `pr` once the human opened one from it. */
@@ -1164,7 +1170,7 @@ export type ChatAsk = { id: string; questions: ChatQuestion[]; askedAt?: number 
  */
 export type ChatConnection = { id: string; name: string; health: ConnectionHealth | null };
 
-export type ChatWho = { model: string; provider: string; costBasis: CostBasis; connection?: ChatConnection };
+export type ChatWho = { model: string; modelName?: string; provider: string; costBasis: CostBasis; connection?: ChatConnection; /** An older provider that is not a connection. */ providerId?: string };
 
 export type ChatView = {
   entries: Entry[];
@@ -1301,6 +1307,7 @@ type ChatAction =
   | { t: 'reset' }
   | { t: 'load'; view: ChatView }
   | { t: 'dismiss' }
+  | { t: 'who'; who: ChatWho | null; refused: string | null }
   | { t: 'wire'; e: WireEvent };
 
 function chatReducer(s: ChatView, a: ChatAction): ChatView {
@@ -1308,6 +1315,7 @@ function chatReducer(s: ChatView, a: ChatAction): ChatView {
     case 'reset': return emptyChat;
     case 'load': return a.view;
     case 'dismiss': return { ...s, proposal: null };
+    case 'who': return { ...s, who: a.who, refused: a.refused };
     case 'wire': return applyChatWire(s, a.e);
   }
 }
@@ -1356,14 +1364,10 @@ export function useChat(projectId: string | null): ChatView & {
   clear: () => Promise<void>;
   stop: () => Promise<void>;
   dismissProposal: () => void;
+  /** Ask the server again who answers here. */
+  refreshWho: () => Promise<void>;
 } {
   const [state, dispatch] = useReducer(chatReducer, emptyChat);
-  const [settingsRevision, setSettingsRevision] = useState(0);
-  useEffect(() => {
-    const refresh = () => setSettingsRevision(n => n + 1);
-    window.addEventListener('foreman-settings-saved', refresh);
-    return () => window.removeEventListener('foreman-settings-saved', refresh);
-  }, []);
   const buffer = useRef<WireEvent[] | null>(null);
 
   const load = useCallback(async (id: string) => {
@@ -1415,7 +1419,19 @@ export function useChat(projectId: string | null): ChatView & {
     })();
 
     return () => { cancelled = true; unsub(); };
-  }, [projectId, load, settingsRevision]);
+  }, [projectId, load]);
+
+  // Settings changed: who answers may have too. Only that is read again, so a
+  // draft plan being edited on screen stays as it is.
+  const refreshWho = useCallback(async () => {
+    const data = projectId ? await load(projectId) : null;
+    if (data) dispatch({ t: 'who', who: data.who, refused: data.refused ?? null });
+  }, [projectId, load]);
+  useEffect(() => {
+    const on = () => void refreshWho();
+    window.addEventListener('foreman-settings-saved', on);
+    return () => window.removeEventListener('foreman-settings-saved', on);
+  }, [refreshWho]);
 
   const send = useCallback(async (text: string): Promise<string | null> => {
     if (!projectId) return 'no project';
@@ -1449,7 +1465,7 @@ export function useChat(projectId: string | null): ChatView & {
   // so. The server still holds it, and the next proposal replaces it.
   const dismissProposal = useCallback(() => dispatch({ t: 'dismiss' }), []);
 
-  return { ...state, send, answer, clear, stop, dismissProposal };
+  return { ...state, send, answer, clear, stop, refreshWho, dismissProposal };
 }
 
 /** `GET /notify` — status only; the token is never part of it. Mirrors NotifyPanel.d.ts. */
@@ -1548,7 +1564,6 @@ export function useConnections(open: boolean): {
   remove: (id: string) => Promise<ConnectionResult<null>>;
   test: (id: string) => Promise<ConnectionResult<ConnectionHealth>>;
   clearKey: (id: string) => Promise<ConnectionResult<null>>;
-  modelsFor: (id: string) => Promise<ConnectionModels>;
 } {
   const [connections, setConnections] = useState<ConnectionRow[] | null>(null);
   const [loading, setLoading] = useState(false);
@@ -1589,6 +1604,7 @@ export function useConnections(open: boolean): {
       const r = await req();
       const d = await r.json().catch(() => ({}));
       if (!r.ok) return { ok: false, error: d.error ?? `HTTP ${r.status}` };
+      window.dispatchEvent(new Event(CONNECTIONS_CHANGED));
       return { ok: true, value: pick(d) };
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
@@ -1604,12 +1620,6 @@ export function useConnections(open: boolean): {
     remove: (id) => call(() => api.removeConnection(id), () => null),
     test: (id) => call(() => api.testConnection(id), (d) => d.health as ConnectionHealth),
     clearKey: (id) => call(() => api.clearConnectionKey(id), () => null),
-    modelsFor: async (id) => {
-      const r = await api.connectionModels(id).catch(() => null);
-      const d = r ? await r.json().catch(() => null) : null;
-      if (!r?.ok || !d) return { models: null, note: d?.error ?? 'Could not load this connection’s models.' };
-      return { models: d.models ?? [], note: d.note };
-    },
   };
 }
 
@@ -1619,15 +1629,18 @@ export function useConnections(open: boolean): {
 
 /**
  * Kept between mounts, briefly: opening the composer twice in a minute should
- * not ask twice. A Settings save drops it, since that is where connections
- * and role choices change.
+ * not ask twice. Changing a connection drops it.
  */
 const CONNECTION_LIST_TTL_MS = 30_000;
 let connectionListCache: { at: number; rows: ConnectionRow[] } | null = null;
 const CONNECTION_MODELS_TTL_MS = 60_000;
+/** How long a picker waits for every connection before showing those that answered. */
+const FIRST_MODELS_MS = 2_000;
 const connectionModelsCache = new Map<string, { at: number; revision: number; models: ModelInfo[] }>();
+/** A connection was added, edited, removed or given a key: the pickers read again. */
+const CONNECTIONS_CHANGED = 'foreman-connections-changed';
 if (typeof window !== 'undefined') {
-  window.addEventListener('foreman-settings-saved', () => {
+  window.addEventListener(CONNECTIONS_CHANGED, () => {
     connectionListCache = null;
     connectionModelsCache.clear();
   });
@@ -1636,17 +1649,19 @@ if (typeof window !== 'undefined') {
 /**
  * The connections list with each row's cached health, for the composer and
  * anything else that names a connection without editing it. Read once per
- * mount (or from a short cache) — no polling. Rows the server has not checked
+ * `visit` (a project opened) and when the window is looked at again, unless a
+ * short cache still holds — no polling. Rows the server has not checked
  * yet are re-read a bounded few times, so their dots fill in by themselves.
  */
-export function useConnectionList(enabled = true): ConnectionRow[] | null {
+export function useConnectionList(enabled = true, visit?: string): ConnectionRow[] | null {
   const [rows, setRows] = useState<ConnectionRow[] | null>(() => connectionListCache?.rows ?? null);
   const [rev, setRev] = useState(0);
   const recheck = useRef(0);
   useEffect(() => {
     const on = () => { recheck.current = 0; setRev((n) => n + 1); };
-    window.addEventListener('foreman-settings-saved', on);
-    return () => window.removeEventListener('foreman-settings-saved', on);
+    window.addEventListener(CONNECTIONS_CHANGED, on);
+    window.addEventListener('focus', on);
+    return () => { window.removeEventListener(CONNECTIONS_CHANGED, on); window.removeEventListener('focus', on); };
   }, []);
   useEffect(() => {
     if (!enabled) return undefined;
@@ -1665,7 +1680,7 @@ export function useConnectionList(enabled = true): ConnectionRow[] | null {
       })
       .catch(() => {});
     return () => { live = false; };
-  }, [enabled, rev]);
+  }, [enabled, rev, visit]);
   useEffect(() => {
     if (!enabled || !rows?.some((c) => !c.health) || recheck.current >= 3) return undefined;
     const t = setTimeout(() => { recheck.current += 1; setRev((n) => n + 1); }, 2500);
@@ -1678,19 +1693,22 @@ export function useConnectionList(enabled = true): ConnectionRow[] | null {
  * Every connection's models, concatenated in the list's order — each row's
  * `providerId` is the connection id and its `providerLabel` the connection's
  * name, which is what `GET /models?connectionId=…` already answers. `null`
- * until every list has answered, so a picker never shows half a list and then
- * reshuffles under the cursor. Cached per connection and revision.
+ * until every list has answered, or for a moment at most: one slow server is
+ * no reason to hold up the others, and its models join when they come. Cached
+ * per connection and revision.
  */
 export function useConnectionModels(rows: ConnectionRow[] | null): ModelInfo[] | null {
-  const key = rows?.map((c) => `${c.id}@${c.revision}`).join('|') ?? '';
   const [models, setModels] = useState<ModelInfo[] | null>(null);
   useEffect(() => {
     if (!rows) { setModels(null); return undefined; }
     let live = true;
     const now = Date.now();
-    void Promise.all(rows.map(async (c) => {
+    const lists: ModelInfo[][] = rows.map(() => []);
+    const show = () => { if (live) setModels(lists.flat()); };
+    const enough = setTimeout(show, FIRST_MODELS_MS);
+    void Promise.all(rows.map(async (c, i) => {
       const hit = connectionModelsCache.get(c.id);
-      if (hit && hit.revision === c.revision && now - hit.at < CONNECTION_MODELS_TTL_MS) return hit.models;
+      if (hit && hit.revision === c.revision && now - hit.at < CONNECTION_MODELS_TTL_MS) { lists[i] = hit.models; return; }
       const r = await api.connectionModels(c.id).catch(() => null);
       const d = r?.ok ? await r.json().catch(() => null) : null;
       const list = (Array.isArray(d?.models) ? d.models : []) as ModelInfo[];
@@ -1698,11 +1716,12 @@ export function useConnectionModels(rows: ConnectionRow[] | null): ModelInfo[] |
       // here so a row from an older server cannot slip through unlabelled.
       const named = list.map((m) => ({ ...m, providerId: c.id, providerLabel: c.name }));
       if (d) connectionModelsCache.set(c.id, { at: Date.now(), revision: c.revision, models: named });
-      return named;
-    })).then((lists) => { if (live) setModels(lists.flat()); });
-    return () => { live = false; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key]);
+      lists[i] = named;
+    })).then(() => { clearTimeout(enough); show(); });
+    return () => { live = false; clearTimeout(enough); };
+    // On every reading of the list, not only a new id: a key or a name changes
+    // neither id nor revision. What is still cached costs nothing.
+  }, [rows]);
   return models;
 }
 
@@ -1761,6 +1780,8 @@ export function roleConnection(
     const row = findConnectionRow(id, rows);
     return row ? { kind: 'connection', row } : { kind: 'missing', id };
   };
+  // '' is a pick too: the project's own login or key.
+  if (pickedProviderId === '') return own();
   const picked = nonEmpty(pickedProviderId);
   if (picked) {
     if (!project.connectionId && project.provider && 'id' in project.provider && project.provider.id === picked) return own();
@@ -1885,17 +1906,22 @@ export const api = {
     crew?: (string | CrewChoice)[];
     /** Start even though the checkout has uncommitted changes (see the dirty-checkout refusal). */
     allowDirty?: boolean;
-  } = {}) =>
-    post('/run', {
+  } = {}) => {
+    // Started on is used, whether or not anyone touched the pickers.
+    rememberModel(opts.workerModel, opts.workerProviderId);
+    rememberModel(opts.directorModel, opts.directorProviderId);
+    return post('/run', {
       projectId, mission, budgetUsd,
       directorModel: opts.directorModel || undefined,
       workerModel: opts.workerModel || undefined,
-      directorProviderId: opts.directorProviderId || undefined,
-      workerProviderId: opts.workerProviderId || undefined,
+      // '' says the project's own provider, which is not the same as saying nothing.
+      directorProviderId: opts.directorProviderId,
+      workerProviderId: opts.workerProviderId,
       browserTools: opts.browserTools || undefined,
       crew: opts.crew?.length ? opts.crew : undefined,
       allowDirty: opts.allowDirty || undefined,
-    }),
+    });
+  },
   /** Resume; `on` names models for this resume ("Resume on…"), ahead of Settings. */
   resume: (runId: string, on: { directorModel?: string; directorProviderId?: string; workerModel?: string; workerProviderId?: string; budgetUsd?: number } = {}) =>
     post(`/runs/${encodeURIComponent(runId)}/resume`, on),

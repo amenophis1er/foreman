@@ -10,9 +10,6 @@ export interface MissionTemplate {
   /** Brief skeleton with `<angle-bracket>` slots for the operator to fill. */
   brief: string;
   budget: number;
-  /** Model ids from `GET /models`; `''` inherits. */
-  director: string;
-  worker: string;
 }
 
 /**
@@ -58,8 +55,14 @@ export interface CrewTogglesProps {
   onChange?: (crew: CrewChoice[]) => void;
   /** From `GET /connections`, to name a preset's `connectionId` and show its health. */
   connections?: ConnectionRow[] | null;
+  /** The picker's list, to show a preset's model with its version. */
+  models?: ModelInfo[] | null;
   style?: CSSProperties;
 }
+
+/** A model, and the connection that serves it. */
+export interface ModelPick { model: string; providerId?: string }
+export interface RoleDefaults { director: ModelPick; worker: ModelPick }
 
 /** Where the two roles stand right now — what the caller needs to say where they run. */
 export interface ComposerRoles {
@@ -114,8 +117,8 @@ export interface ComposerProps {
   modelsLoading?: boolean;
   /** Passed to both pickers — why the list is short or empty. */
   modelsNote?: string;
-  /** What the pickers' Default row inherits from on this provider. */
-  modelsInheritNote?: string;
+  /** What each role shows until someone picks: last used here, else Settings. */
+  defaults?: RoleDefaults;
   /**
    * From `GET /connections`. The pickers then wear health dots on their
    * connection group headings and on the chosen provider's tag, and crew

@@ -3,7 +3,8 @@ import { AttachmentChip } from '../forms/AttachmentChip';
 import { Button } from '../core/Button';
 import { Icon } from '../core/Icon';
 import { Banner } from '../status/Banner';
-import { HealthDot, healthSentence } from '../forms/ConnectionSelect';
+import { ModelSelect } from '../forms/ModelSelect';
+import { healthSentence } from '../forms/ConnectionHealth';
 
 /**
  * Talking to the planner before a mission exists. Docked under the planning
@@ -15,8 +16,17 @@ const LINE_PX = 22;
 const MIN_ROWS_PX = LINE_PX * 3;
 const MAX_ROWS_PX = LINE_PX * 10;
 
-export function ChatBar({ value, onChange, onSend, onStop, busy, disabled, disabledReason, placeholder, who, refused, onChangeModel, autoFocus, style, hint, busyHint, attach = true }) {
+export function ChatBar({ value, onChange, onSend, onStop, busy, disabled, disabledReason, placeholder, who, refused, models, modelsLoading, connections, onPickModel, autoFocus, style, hint, busyHint, attach = true }) {
   const [localText, setLocalText] = useState('');
+  // Shown while it is being saved; after that the server says who answers.
+  const [picked, setPicked] = useState(null);
+  const [pickError, setPickError] = useState('');
+  const pickModel = async (id, m) => {
+    setPicked({ id, providerId: m?.providerId }); setPickError('');
+    const error = await onPickModel(id, m);
+    setPicked(null);
+    if (error) setPickError(error);
+  };
   const [focus, setFocus] = useState(false);
   const [files, setFiles] = useState([]);
   const [dragging, setDragging] = useState(false);
@@ -61,6 +71,7 @@ export function ChatBar({ value, onChange, onSend, onStop, busy, disabled, disab
         {refused ? trouble : `${trouble}. The planner is likely to fail until that is fixed.`}
       </Banner>
     )}
+    {pickError && <Banner tone="error" inline style={{ marginBottom: 4 }}>The model was not changed: {pickError}</Banner>}
     <div style={{
       flex: '0 0 auto',
       background: dragging ? 'var(--brand-wash)' : 'var(--bg-card)', border: `1px solid ${focus || dragging ? 'var(--brand)' : 'var(--line-strong)'}`,
@@ -99,26 +110,22 @@ export function ChatBar({ value, onChange, onSend, onStop, busy, disabled, disab
         </div>
       )}
       <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--sp-2)' }}>
-        {/* Who is answering, always. A conversation with no visible model or
-            provider left the human unable to tell Sonnet on their subscription
-            from a local model — which decides both the
-            quality of the advice and who pays for it. */}
-        <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-          title={who ? `${who.model} via ${who.provider}${conn ? ` (connection: ${conn.name})` : ''}` : undefined}>
-          {who && (
-            <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--ink-1)' }}
-              role={onChangeModel ? 'button' : undefined}
-              onClick={onChangeModel}
-              title={onChangeModel ? 'Change the planner model in Settings → Models' : undefined}
-              // The one place the planner's model is named is also the way to change it.
-              {...(onChangeModel ? { style: { fontFamily: 'var(--font-mono)', color: 'var(--ink-1)', cursor: 'pointer', textDecoration: 'underline dotted', textUnderlineOffset: 3 } } : {})}>
-              {who.model} · {conn
-                ? <><HealthDot bare health={conn.health} style={{ verticalAlign: 'middle', marginRight: 4 }} />{conn.name}</>
-                : who.provider.split(' · ')[0]}
-              {who.costBasis === 'free' ? ' · free' : who.costBasis === 'unpriced' ? ' · unpriced' : ''}
-              {' — '}
+        {/* Who is answering, always, and the place to change it: it decides
+            both the quality of the advice and who pays for it. */}
+        {onPickModel && (
+          <ModelSelect quiet allowDefault={false} models={models} loading={modelsLoading} connections={connections}
+            value={picked?.id ?? who?.model ?? ''} providerId={picked ? picked.providerId : conn?.id ?? who?.providerId}
+            title={busy ? 'Answers from the next message on' : 'Who answers here. Changing it keeps the conversation.'}
+            onChange={(id, m) => void pickModel(id, m)} style={{ minWidth: 0, flex: '0 1 auto' }} />
+        )}
+        <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: '0 100 auto' }}
+          title={who ? `${who.modelName || who.model} via ${who.provider}${conn ? ` (connection: ${conn.name})` : ''}` : undefined}>
+          {who && !onPickModel && (
+            <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--ink-1)' }}>
+              {who.modelName || who.model} · {conn ? conn.name : who.provider.split(' · ')[0]}{' — '}
             </span>
           )}
+          {who && who.costBasis !== 'priced' && !picked ? `${who.costBasis === 'free' ? 'Free' : 'No price known'} · ` : ''}
           {busy ? (busyHint ?? 'The foreman is looking…') : (hint ?? 'Reads the project, never changes it.')}
         </span>
         <span style={{ marginLeft: 'auto' }} />

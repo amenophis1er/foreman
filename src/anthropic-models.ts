@@ -1,21 +1,9 @@
 /**
- * The Anthropic model list — the one catalogue Foreman cannot ask for.
+ * The Claude families, by the aliases Claude Code takes.
  *
- * **Edit this file when Anthropic ships or retires a model.** It is the only
- * hardcoded model list in the product, and it is deliberately in a file of its
- * own so it is obvious where to look.
- *
- * Every other provider is queried live: Ollama answers `/api/tags`, an
- * OpenAI-compatible endpoint answers `/v1/models`, and Codex keeps its own
- * `models_cache.json` that the CLI maintains. Anthropic has an API for this
- * too — `GET /v1/models` — but it needs an API key, and Foreman's common case
- * is a Claude Code *subscription*, which has no key to send. So this list is
- * the fallback for the case nothing can be queried.
- *
- * What actually reaches the SDK is the `id` — the alias. Aliases keep
- * resolving as Anthropic updates the models behind them, so a stale `model`
- * string here misleads the eye without breaking a run. That is the reason this
- * list drifting is survivable, not a reason to leave it wrong.
+ * No versions here: which Opus `opus` is depends on the installed Claude Code,
+ * and claude-models.ts asks it. This is what a family costs and is good for,
+ * and the list for when Claude Code cannot be asked.
  *
  * `cost` is a 1–4 relative rank for the picker's bars, not a price.
  */
@@ -23,7 +11,7 @@ export interface CatalogModel {
   /** Sent to the SDK as `options.model`. An alias, so it survives model updates. */
   id: string;
   label: string;
-  /** The concrete model behind the alias, shown in mono. Display only. */
+  /** The exact model behind the alias, once Claude Code has said. Display only. */
   model: string;
   cost: 1 | 2 | 3 | 4;
   note: string;
@@ -31,19 +19,19 @@ export interface CatalogModel {
 
 export const ANTHROPIC_MODELS: CatalogModel[] = [
   {
-    id: 'fable', label: 'Fable', model: 'claude-fable-5-1', cost: 4,
+    id: 'fable', label: 'Fable', model: 'latest', cost: 4,
     note: 'Frontier. Long-horizon planning and verification.',
   },
   {
-    id: 'opus', label: 'Opus', model: 'claude-opus-5', cost: 3,
+    id: 'opus', label: 'Opus', model: 'latest', cost: 3,
     note: 'Deep reasoning for hard refactors.',
   },
   {
-    id: 'sonnet', label: 'Sonnet', model: 'claude-sonnet-5', cost: 2,
+    id: 'sonnet', label: 'Sonnet', model: 'latest', cost: 2,
     note: 'Balanced. The usual worker.',
   },
   {
-    id: 'haiku', label: 'Haiku', model: 'claude-haiku-4-5', cost: 1,
+    id: 'haiku', label: 'Haiku', model: 'latest', cost: 1,
     note: 'Fast and cheap for reads and mechanical edits.',
   },
 ];
@@ -52,3 +40,7 @@ export const ANTHROPIC_MODELS: CatalogModel[] = [
 export const ANTHROPIC_ALIASES: ReadonlySet<string> = new Set(
   ANTHROPIC_MODELS.map((m) => m.id),
 );
+
+/** A model only Claude serves, by alias or exact id. */
+export const isClaudeModel = (id: string | undefined): boolean =>
+  Boolean(id) && (ANTHROPIC_ALIASES.has(id!) || /^claude-/i.test(id!));

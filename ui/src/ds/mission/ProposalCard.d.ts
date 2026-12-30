@@ -1,7 +1,8 @@
 import type { CSSProperties } from 'react';
 
 import type { ModelInfo } from '../forms/ModelSelect';
-import type { CrewChoice, CrewPreset } from './Composer';
+import type { CrewChoice, CrewPreset, RoleDefaults } from './Composer';
+import type { ConnectionRow } from '../settings/ConnectionsPanel';
 
 /** The full start shape — identical to what the Composer submits. */
 export interface ProposalStart {
@@ -39,7 +40,7 @@ export interface ProposalCardProps {
   browser?: boolean;
   /**
    * The planner's model recommendations, already validated server-side against the machine's list.
-   * Pre-select the pickers; '' or absent inherits. The human can change either.
+   * Pre-select the pickers; absent falls to `defaults`. The human can change either.
    */
   directorModel?: string;
   workerModel?: string;
@@ -51,7 +52,9 @@ export interface ProposalCardProps {
   models?: ModelInfo[] | null;
   modelsLoading?: boolean;
   modelsNote?: string;
-  modelsInheritNote?: string;
+  /** What each role starts on when the planner suggested nothing: last used here, else Settings. */
+  defaults?: RoleDefaults;
+  connections?: ConnectionRow[] | null;
   /** Crew roles offered as toggles, from Settings. Empty hides the row entirely. */
   crewPresets?: CrewPreset[];
   /** What the planner suggests — the toggles' starting state only; the human's

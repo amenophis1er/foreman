@@ -5,23 +5,23 @@ import { RichText } from '../core/RichText';
 import { Field } from '../forms/Field';
 import { TextInput } from '../forms/TextInput';
 import { RichEditor } from '../forms/RichEditor';
-import { ModelSelect } from '../forms/ModelSelect';
+import { ModelSelect, findModel } from '../forms/ModelSelect';
 import { Switch } from '../forms/Switch';
 import { AttachmentChip } from '../forms/AttachmentChip';
 import { Banner } from '../status/Banner';
-import { HealthDot } from '../forms/ConnectionSelect';
+import { HealthDot } from '../forms/ConnectionHealth';
 
 const PLACEHOLDER = 'Describe the mission…\n\nSay what "done" looks like, name constraints, and flag any decision the director should ask you about before implementing.';
 
-/** Built-in mission templates. Each pre-sets budget and models; the brief has fill-in slots. */
+/** Built-in mission templates. Each pre-sets the budget; the brief has fill-in slots. */
 export const MISSION_TEMPLATES = [
-  { id: 'bugfix', label: 'Bug fix', icon: 'Bug', budget: 3, director: '', worker: 'sonnet',
+  { id: 'bugfix', label: 'Bug fix', icon: 'Bug', budget: 3,
     brief: 'Fix: <describe the bug and how to reproduce it>\n\nDone when: the reproduction no longer fails and a regression test covers it.\nConstraints: no unrelated refactors; keep the public API unchanged.\nAsk me before: changing behaviour that other code depends on.' },
-  { id: 'tests', label: 'Add tests', icon: 'ListChecks', budget: 4, director: '', worker: 'haiku',
+  { id: 'tests', label: 'Add tests', icon: 'ListChecks', budget: 4,
     brief: 'Add tests for: <module or feature>\n\nDone when: each public function has at least one happy-path and one edge-case test, and the suite passes.\nConstraints: use the existing test runner and conventions; no new dependencies.\nAsk me before: changing production code to make it testable.' },
-  { id: 'refactor', label: 'Refactor', icon: 'Shuffle', budget: 6, director: 'fable', worker: 'sonnet',
+  { id: 'refactor', label: 'Refactor', icon: 'Shuffle', budget: 6,
     brief: 'Refactor: <what, and why>\n\nDone when: behaviour is unchanged (existing tests pass), the code is <goal, e.g. split into pure functions>, and nothing outside <scope> is touched.\nConstraints: one concern per commit-sized step; keep diffs reviewable.\nAsk me before: renaming anything exported.' },
-  { id: 'audit', label: 'Audit', icon: 'SearchCheck', budget: 2, director: '', worker: 'haiku',
+  { id: 'audit', label: 'Audit', icon: 'SearchCheck', budget: 2,
     brief: 'Audit: <area, e.g. error handling / security / accessibility>\n\nDone when: a written report in .foreman/AUDIT.md lists findings ranked by severity with file:line references — no code changes.\nConstraints: read-only; do not modify source files.\nAsk me before: nothing — this mission only reads.' },
 ];
 
@@ -69,7 +69,8 @@ function ToolbarButton({ icon, label, active, onClick }) {
  * for. Renders nothing when no presets are configured rather than an empty
  * row, so a project that never set one up never sees the concept.
  */
-export function CrewToggles({ presets = [], value = [], onChange, connections, style }) {
+export function CrewToggles({ presets = [], value = [], onChange, connections, models, style }) {
+  const named = (p) => findModel(models, p.model, p.connectionId, connections)?.label ?? p.model;
   if (!presets.length) return null;
   // `value` is a list of ids or of { id, required }. Read as objects here, so
   // a selection stored before this existed still loads.
@@ -99,8 +100,8 @@ export function CrewToggles({ presets = [], value = [], onChange, connections, s
             <span onClick={() => toggle(p.id)} style={{ fontSize: 'var(--fs-sm)', color: 'var(--ink-1)', cursor: 'pointer' }}>
               {p.name}
               {p.connectionId
-                ? <CrewConnection id={p.connectionId} model={p.model} connections={connections} />
-                : p.model && <span style={{ color: 'var(--ink-2)', fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-xs)' }}> · {p.model}</span>}
+                ? <CrewConnection id={p.connectionId} model={named(p)} connections={connections} />
+                : p.model && <span style={{ color: 'var(--ink-2)', fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-xs)' }}> · {named(p)}</span>}
             </span>
             {chosen(p.id) && p.kind === 'reviewer' && (
               <button type="button" onClick={() => setRequired(p.id, !requiredOf(p))}
@@ -156,19 +157,20 @@ function ModeTab({ icon, label, active, onClick }) {
  * The mission composer: templates, an editor frame (Write / Preview, formatting, attachments), a parameter tray, one primary action.
  * Drafts persist per folder (text and settings; attachments are not persisted).
  */
-export function Composer({ folder, defaultBudgetUsd = 5, error, errorAction, busy, templates = MISSION_TEMPLATES, models, modelsLoading, modelsNote, modelsInheritNote, connections, crewPresets = [], crew: initialCrew, onCrewChange, onRolesChange, notice, onStart, style }) {
+export function Composer({ folder, defaultBudgetUsd = 5, error, errorAction, busy, templates = MISSION_TEMPLATES, models, modelsLoading, modelsNote, defaults, connections, crewPresets = [], crew: initialCrew, onCrewChange, onRolesChange, notice, onStart, style }) {
   const stored = useMemo(() => {
     try { return JSON.parse(localStorage.getItem(draftKey(folder)) || 'null'); } catch { return null; }
   }, [folder]);
   const [mission, setMission] = useState(stored?.mission ?? '');
   const [budget, setBudget] = useState(stored?.budget ?? defaultBudgetUsd);
-  const [directorModel, setDirectorModel] = useState(stored?.directorModel ?? '');
-  const [workerModel, setWorkerModel] = useState(stored?.workerModel ?? '');
-  // A model carries the provider that serves it, so choosing one for a role
-  // chooses where that role runs. Kept beside the model rather than derived
-  // later: the picker is the only place that knows which row was clicked.
-  const [directorProviderId, setDirectorProviderId] = useState(stored?.directorProviderId);
-  const [workerProviderId, setWorkerProviderId] = useState(stored?.workerProviderId);
+  // A model carries the connection that serves it, so choosing one chooses
+  // where the role runs. Only what was picked is kept; until then a role shows
+  // the caller's default. A draft holds its picks as long as it has a brief.
+  const drafted = (model, providerId) => (stored?.mission?.trim() && model ? { model, providerId } : null);
+  const [directorPick, setDirectorPick] = useState(() => drafted(stored?.directorModel, stored?.directorProviderId));
+  const [workerPick, setWorkerPick] = useState(() => drafted(stored?.workerModel, stored?.workerProviderId));
+  const { model: directorModel, providerId: directorProviderId } = directorPick ?? defaults?.director ?? { model: '' };
+  const { model: workerModel, providerId: workerProviderId } = workerPick ?? defaults?.worker ?? { model: '' };
   const [browserTools, setBrowserTools] = useState(stored?.browserTools ?? false);
   // The crew selection is remembered by the caller, per project, because it is
   // a project habit rather than part of this draft's text.
@@ -185,13 +187,17 @@ export function Composer({ folder, defaultBudgetUsd = 5, error, errorAction, bus
     const id = setTimeout(() => {
       try {
         if (mission.trim() || stored) {
-          localStorage.setItem(draftKey(folder), JSON.stringify({ mission, budget, directorModel, workerModel, directorProviderId, workerProviderId, browserTools }));
+          localStorage.setItem(draftKey(folder), JSON.stringify({
+            mission, budget, browserTools,
+            directorModel: directorPick?.model, directorProviderId: directorPick?.providerId,
+            workerModel: workerPick?.model, workerProviderId: workerPick?.providerId,
+          }));
           if (mission.trim()) setSavedAt('saved');
         }
       } catch { /* storage unavailable */ }
     }, 400);
     return () => clearTimeout(id);
-  }, [mission, budget, directorModel, workerModel, directorProviderId, workerProviderId, browserTools, folder]);
+  }, [mission, budget, directorPick, workerPick, browserTools, folder]);
 
   // Where each role will run, for the caller's "runs on" line and warning —
   // which reflect project state the composer does not hold.
@@ -202,10 +208,7 @@ export function Composer({ folder, defaultBudgetUsd = 5, error, errorAction, bus
   }, [directorModel, workerModel, directorProviderId, workerProviderId]);
 
   const applyTemplate = (t) => {
-    // A template names models, not where they run: the provider a previous
-    // pick carried must not ride along onto a model it never served.
-    setMission(t.brief); setBudget(t.budget); setDirectorModel(t.director); setWorkerModel(t.worker);
-    setDirectorProviderId(undefined); setWorkerProviderId(undefined); setMode('write');
+    setMission(t.brief); setBudget(t.budget); setMode('write');
   };
   const clearDraft = () => {
     setMission(''); setFiles([]); setSavedAt(null);
@@ -262,7 +265,7 @@ export function Composer({ folder, defaultBudgetUsd = 5, error, errorAction, bus
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 'var(--fs-xs)', color: 'var(--ink-2)', marginRight: 2 }}>
           <Icon name="template" size={12} />Start from
         </span>
-        {templates.map((t) => <Button key={t.id} size="sm" icon={t.icon} title={`Budget $${t.budget} · director ${t.director || 'default'} · workers ${t.worker || 'default'}`} onClick={() => applyTemplate(t)}>{t.label}</Button>)}
+        {templates.map((t) => <Button key={t.id} size="sm" icon={t.icon} title={`Budget $${t.budget}`} onClick={() => applyTemplate(t)}>{t.label}</Button>)}
       </div>
 
       <div
@@ -309,20 +312,20 @@ export function Composer({ folder, defaultBudgetUsd = 5, error, errorAction, bus
         </Field>
         <Field layout="stacked" label="Director" hint="Plans, delegates, verifies.">
           <ModelSelect value={directorModel} providerId={directorProviderId} models={models} loading={modelsLoading}
-            note={modelsNote} inheritNote={modelsInheritNote} connections={connections}
-            onChange={(id, m) => { setDirectorModel(id); setDirectorProviderId(m?.providerId); }} />
+            allowDefault={false} note={modelsNote} connections={connections}
+            onChange={(id, m) => setDirectorPick({ model: id, providerId: m?.providerId })} />
         </Field>
         <Field layout="stacked" label="Workers" hint="Implement. Cheaper models cut cost.">
           <ModelSelect value={workerModel} providerId={workerProviderId} models={models} loading={modelsLoading}
-            note={modelsNote} inheritNote={modelsInheritNote} connections={connections}
-            onChange={(id, m) => { setWorkerModel(id); setWorkerProviderId(m?.providerId); }} />
+            allowDefault={false} note={modelsNote} connections={connections}
+            onChange={(id, m) => setWorkerPick({ model: id, providerId: m?.providerId })} />
         </Field>
         <Field label="Browser" hint="Headless Playwright for the agents — navigate, click, screenshot. Non-local URLs still ask you.">
           <Switch checked={browserTools} onChange={setBrowserTools} label={browserTools ? 'on' : 'off'} />
         </Field>
       </div>
 
-      <CrewToggles presets={crewPresets} value={crew} connections={connections}
+      <CrewToggles presets={crewPresets} value={crew} models={models} connections={connections}
         onChange={(ids) => { setCrew(ids); onCrewChange?.(ids); }} />
 
       {notice}
