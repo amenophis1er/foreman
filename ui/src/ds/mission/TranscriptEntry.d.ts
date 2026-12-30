@@ -33,6 +33,8 @@ export interface TranscriptEntryProps {
     /** The reviewer's name, as configured. */
     name: string;
     pass: boolean;
+    /** The human let this version through without a PASS; `pass` is false. */
+    accepted?: boolean;
     /** Markdown-ish; folded behind "Show all" past ~12 lines. */
     findings?: string;
     model?: string;

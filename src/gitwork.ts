@@ -576,7 +576,7 @@ export function prDraft(
   if (reviews?.length) {
     parts.push('## Review', '');
     for (const v of reviews) {
-      parts.push(`**${v.name}: ${v.pass ? 'PASS' : 'FAIL'}**`);
+      parts.push(`**${v.name}: ${v.accepted ? 'accepted by the owner without a PASS' : v.pass ? 'PASS' : 'FAIL'}**`);
       const head = v.findings.trim();
       if (head) {
         parts.push('', head.length > FINDINGS_HEAD ? `${head.slice(0, FINDINGS_HEAD).trimEnd()}\n\n… the rest is in the run's record.` : head);

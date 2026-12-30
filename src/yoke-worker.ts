@@ -44,7 +44,8 @@ export interface YokeTool {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
-  run(input: Record<string, unknown>): YokeToolResult | Promise<YokeToolResult>;
+  /** `call.signal` ends when the agent gives up the call. */
+  run(input: Record<string, unknown>, call?: { signal?: AbortSignal }): YokeToolResult | Promise<YokeToolResult>;
 }
 export interface YokeRunOptions {
   prompt: string; cwd: string; model?: string; systemPrompt?: string; session?: string;
@@ -386,10 +387,10 @@ export function yokeTools(tools: SdkMcpToolDefinition<any>[]): YokeTool[] {
       name: t.name,
       description: t.description,
       inputSchema: z.toJSONSchema(shape) as Record<string, unknown>,
-      run: async (input) => {
+      run: async (input, call) => {
         const args = shape.safeParse(input);
         if (!args.success) return { text: z.prettifyError(args.error), isError: true };
-        const { content, isError } = await t.handler(args.data, {});
+        const { content, isError } = await t.handler(args.data, { signal: call?.signal });
         return { text: content.map((c) => c.type === 'text' ? c.text : `[${c.type}]`).join('\n'), isError };
       },
     };

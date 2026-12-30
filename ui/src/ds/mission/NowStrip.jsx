@@ -100,7 +100,7 @@ export function NowStrip({
       {questions.map((q) => (
         <div key={q.id}>
           <WaitingSince since={q.since} now={now} />
-          <QuestionCard question={q.question} options={q.options}
+          <QuestionCard asker={q.harness ? 'Foreman' : 'Director'} question={q.question} options={q.options}
             onAnswer={(answer) => onAnswer?.(q.id, answer)} />
         </div>
       ))}

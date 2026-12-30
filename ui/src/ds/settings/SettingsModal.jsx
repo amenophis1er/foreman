@@ -43,7 +43,7 @@ export const SETTINGS_SECTIONS = [
 export const BUILT_IN_PRESETS = [
   {
     id: 'reviewer', name: 'Reviewer', kind: 'reviewer', model: 'opus', toolPolicy: 'read-only', requiredForDone: true,
-    brief: 'Review the mission’s diff against MISSION.md and the brief as a demanding senior engineer would. Look for correctness, missing tests, security, and anything the criteria did not name. Verdict PASS only when you would merge it yourself.',
+    brief: 'Review the mission’s diff against MISSION.md and the brief as a demanding senior engineer would. Look for correctness, missing tests, security, and anything the criteria did not name.',
   },
   {
     id: 'security-review', name: 'Security review', kind: 'reviewer', model: 'opus', toolPolicy: 'read-only', requiredForDone: false,

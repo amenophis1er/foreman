@@ -172,9 +172,9 @@ export function shape(env: Envelope, ctx: NotifyContext): Shaped | null {
       const list = opts.length ? '\n' + opts.map((o, i) => `${i + 1}. <b>${esc(clip(o, 80))}</b>${i === 0 ? ' ★' : ''}`).join('\n') : '';
       return {
         key: `q:${d.id}`, gate: 'needsYou',
-        text: `${head('Needs you — director asks')}${runLine}\n${esc(clip(d.question, 300))}${list}` +
+        text: `${head(d.harness ? 'Needs you — Foreman asks' : 'Needs you — director asks')}${runLine}\n${esc(clip(d.question, 300))}${list}` +
           `\n<i>${opts.length ? 'Tap an option, or reply with your own answer.' : 'Reply to this message to answer.'} ` +
-          `"Decide yourself" if unanswered in 10 min.</i>${foot}`,
+          `${d.unanswered === 'stop' ? 'The mission stops' : '"Decide yourself"'} if unanswered in 10 min.</i>${foot}`,
         buttons: opts.length
           ? opts.map((o, i) => [{ label: `${i + 1}. ${clip(o, 40)}${i === 0 ? ' ★' : ''}`, data: `q|${d.id}|${i}` }])
           : undefined,
@@ -226,7 +226,9 @@ export function shape(env: Envelope, ctx: NotifyContext): Shaped | null {
         text: `${head('Auto-denied (unattended)')}${runLine}\n<code>${esc(d.toolName)}</code> went unanswered; denied and redirected to the workspace.${foot}` };
     case 'question_timeout':
       return { key: `q:${d.id}`, gate: 'needsYou',
-        text: `${head('Auto-answered (unattended)')}${runLine}\nThe director was told to decide itself and record why.${foot}` };
+        text: d.unanswered === 'stop'
+          ? `${head('Stopped (unattended)')}${runLine}\nNobody answered, so the mission was stopped. Resume it to go on.${foot}`
+          : `${head('Auto-answered (unattended)')}${runLine}\nThe director was told to decide itself and record why.${foot}` };
     case 'chat_question_timeout':
       return { key: `cq:${d.id}`, gate: 'needsYou',
         text: `${head('Planner proceeded (unattended)')}\nNo answer in 30 min; it is going with its recommendations.${foot}` };
@@ -244,6 +246,9 @@ export function shape(env: Envelope, ctx: NotifyContext): Shaped | null {
         text: `${head('Done, at the cap')}${runLine}\n${esc(clip(d.text))}${foot}` };
     case 'mission_incomplete':
       return { key: `incomplete:${env.runId}`, gate: 'done',
+        text: `${head('Not done')}${runLine}\n${esc(clip(d.text))}${foot}` };
+    case 'mission_unreviewed':
+      return { key: `unreviewed:${env.runId}`, gate: 'done',
         text: `${head('Not done')}${runLine}\n${esc(clip(d.text))}${foot}` };
     case 'pull_request': {
       if (d.error || !d.url) return null;

@@ -59,8 +59,10 @@ export function reviewedByNames(run: {
   if (!required.length) return [];
   const names: string[] = [];
   for (const p of required) {
-    const passed = (run.reviews ?? []).filter((v) => v.presetId === p.id && v.pass);
-    if (!passed.length) return [];
+    // The latest one, as the gate reads them. A version the human accepted
+    // without a PASS is done, but it was not passed, so it wears no mark.
+    const latest = (run.reviews ?? []).filter((v) => v.presetId === p.id).at(-1);
+    if (!latest?.pass) return [];
     names.push(p.name);
   }
   return names;
@@ -90,7 +92,7 @@ export function reviewReportLines(
   if (!verdicts.length && !(crew ?? []).length) return [];
   const lines: string[] = [];
   if (verdicts.length) {
-    lines.push(`reviews: ${verdicts.map((v) => `${v.name} ${v.pass ? 'PASS' : 'FAIL'}${cost(v)}`).join(', ')}`);
+    lines.push(`reviews: ${verdicts.map((v) => `${v.name} ${v.accepted ? 'accepted by the human without a PASS' : v.pass ? 'PASS' : 'FAIL'}${cost(v)}`).join(', ')}`);
   }
   const blockers = reviewBlockers(crew, verdicts, currentDiffHash ?? '')
     .filter((b) => (currentDiffHash === undefined ? b.reason !== 'stale' : true));
@@ -99,7 +101,9 @@ export function reviewReportLines(
       ? `  ${b.name} is required for this run to be done and has not reviewed it.`
       : b.reason === 'fail'
         ? `  ${b.name} is required for this run to be done and returned FAIL.`
-        : `  ${b.name} passed an earlier version of the diff; the code changed after it.`);
+        : b.accepted
+          ? `  you accepted an earlier version of the diff without ${b.name}'s PASS; the code changed after it.`
+          : `  ${b.name} passed an earlier version of the diff; the code changed after it.`);
   }
   return lines;
 }

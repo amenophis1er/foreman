@@ -9,7 +9,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { crewPresetsFrom, type CrewPreset, type ReviewVerdict } from './crew.js';
-import { frozenCrewFor, reviewReportLines } from './run-crew.js';
+import { frozenCrewFor, reviewReportLines, reviewedByNames } from './run-crew.js';
 
 /** What store.readSettings() hands effectiveSettings(), for one project. */
 function settings(): { global: Record<string, unknown>; project: Record<string, unknown> } {
@@ -123,4 +123,11 @@ test('the composer decides whether a reviewer holds this mission', () => {
   // And the frozen copy is still a copy: editing the preset later changes nothing.
   presets[0].requiredForDone = false;
   assert.equal(byId?.[0].requiredForDone, true);
+});
+
+test('a version the human accepted is done, but is never said to have passed', () => {
+  const crew = [required()];
+  const reviews = [verdict({}), verdict({ pass: false }), verdict({ pass: false, accepted: true })];
+  assert.deepEqual(reviewedByNames({ status: 'done', crew, reviews }), []);
+  assert.deepEqual(reviewReportLines(crew, reviews), ['reviews: Reviewer PASS, Reviewer FAIL, Reviewer accepted by the human without a PASS']);
 });

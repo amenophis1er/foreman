@@ -1897,3 +1897,130 @@ test('an unreadable directory is not an empty one', async () => {
     execFileSync('chmod', ['755', closed]);
   }
 });
+
+// ---------------------------------------------------------------------------
+// Rounds of review: what the next one is given, and when the human is asked
+// ---------------------------------------------------------------------------
+
+const failing = async (): Promise<Outcome> => ({ report: 'VERDICT: FAIL\n- SERIOUS: a.txt:1 is wrong', isError: false });
+const review = (t: ReviewSurface) => t.requestReviewTool({ presetId: 'reviewer' });
+type Answering = { answerQuestion(id: string, text: string): boolean };
+
+/** Two failed reviews, then a third whose question is left open. */
+async function thirdFail(over: Partial<RunMeta> = {}) {
+  const c = crewRun([reviewerPreset()], failing, { folder: await reviewableFolder(), askTimeoutMs: 60_000, ...over });
+  await review(c.t);
+  await review(c.t);
+  assert.ok(!c.events.some((e) => e.event === 'question'), 'two are the crew\'s own business');
+  const third = review(c.t);
+  while (!c.events.some((e) => e.event === 'question')) await new Promise((r) => setTimeout(r, 5));
+  const q = c.events.find((e) => e.event === 'question')!.data;
+  return { ...c, third, q, answer: (text: string) => (c.run as unknown as Answering).answerQuestion(q.id, text) };
+}
+
+test('the next review is given what the last one found', async () => {
+  const { t, seen } = crewRun([reviewerPreset()], failing, { folder: await reviewableFolder() });
+  await review(t);
+  await review(t);
+  assert.ok(!/previous-findings/.test(seen[0].prompt));
+  assert.match(seen[1].prompt, /<previous-findings>\n- SERIOUS: a\.txt:1 is wrong/);
+});
+
+test('after three reviews without a PASS the human is asked; accepting opens the gate for that version, without a PASS', async () => {
+  const { run, t, third, q, answer } = await thirdFail();
+  assert.equal(q.options.length, 3);
+  assert.match(q.question, /a\.txt:1 is wrong/);
+  answer(q.options[1]);
+  assert.match(await third, /^=== FOREMAN — THE HUMAN DECIDED ===\nThe human ACCEPTED this version/, 'before the reviewer\'s words, not among them');
+  assert.ok(run.meta.reviews!.every((v) => !v.pass));
+
+  run.meta.status = 'done';
+  await t.settleFinalStatus();
+  assert.equal(run.meta.status, 'done');
+
+  await writeFile(path.join(run.meta.folder, 'a.txt'), 'later\n');
+  await t.settleFinalStatus();
+  assert.equal(run.meta.status, 'interrupted', 'work done after it is not covered');
+});
+
+test('continuing passes the human\'s words on and gives three more rounds', async () => {
+  const { t, events, third, answer } = await thirdFail();
+  answer('accept once a.txt is fixed');
+  assert.match(await third, /In their words: accept once a\.txt is fixed/);
+  await review(t);
+  await review(t);
+  assert.equal(events.filter((e) => e.event === 'question').length, 1);
+});
+
+test('stopping, or nobody answering, interrupts the run and never finishes it', async () => {
+  const stopped = await thirdFail();
+  stopped.answer('Stop');
+  assert.match(await stopped.third, /being stopped/);
+  const silent = await thirdFail({ askTimeoutMs: 20 });
+  await silent.third;
+  assert.ok(silent.events.some((e) => e.event === 'question_timeout'));
+  for (const { run, events } of [stopped, silent]) {
+    assert.equal((run as unknown as { wasInterrupted: boolean }).wasInterrupted, true);
+    assert.ok(events.some((e) => e.event === 'mission_unreviewed'));
+    assert.ok(!run.meta.reviews!.some((v) => v.accepted));
+  }
+});
+
+test('an optional reviewer never holds the run, so nobody is asked about it', async () => {
+  const { t, events } = crewRun([reviewerPreset({ requiredForDone: false })], failing, { folder: await reviewableFolder() });
+  for (let i = 0; i < 4; i++) assert.match(await review(t), /optional/);
+  assert.ok(!events.some((e) => e.event === 'question'));
+});
+
+test('the Stop button takes the question back: a late answer accepts nothing, and it is asked again after a resume', async () => {
+  const { run, t, events, third, q } = await thirdFail();
+  await (run as unknown as { interrupt(): Promise<void> }).interrupt();
+  assert.match(await third, /being stopped/);
+  assert.equal((run as unknown as Answering).answerQuestion(q.id, q.options[1]), false);
+  assert.ok(events.some((e) => e.event === 'question_answered' && e.data.withdrawn));
+  assert.ok(!run.meta.reviews!.some((v) => v.accepted || v.asked));
+
+  // The same record in a new process, as a resume has it.
+  const again = crewRun([reviewerPreset()], failing, { folder: run.meta.folder, reviews: run.meta.reviews, askTimeoutMs: 20 });
+  await review(again.t);
+  assert.ok(again.events.some((e) => e.event === 'question'), 'the human never answered, so they are asked at the next FAIL');
+  void t;
+});
+
+test('a run stopped during its third review asks nothing', async () => {
+  let release = () => {};
+  let n = 0;
+  const c = crewRun([reviewerPreset()], async () => {
+    if (++n === 3) await new Promise<void>((r) => { release = r; });
+    return failing();
+  }, { folder: await reviewableFolder() });
+  await review(c.t);
+  await review(c.t);
+  const third = review(c.t);
+  while (n < 3) await new Promise((r) => setTimeout(r, 5));
+  await (c.run as unknown as { interrupt(): Promise<void> }).interrupt();
+  release();
+  assert.match(await third, /being stopped/);
+  assert.ok(!c.events.some((e) => e.event === 'question'));
+});
+
+test('a cut-off call takes its question back without stopping the run', async () => {
+  const c = crewRun([reviewerPreset()], failing, { folder: await reviewableFolder(), askTimeoutMs: 60_000 });
+  await review(c.t);
+  await review(c.t);
+  const stop = new AbortController();
+  const third = (c.t as unknown as { requestReviewTool(a: object, s: AbortSignal): Promise<string> })
+    .requestReviewTool({ presetId: 'reviewer' }, stop.signal);
+  while (!c.events.some((e) => e.event === 'question')) await new Promise((r) => setTimeout(r, 5));
+  stop.abort();
+  await third;
+  assert.equal((c.run as unknown as { wasInterrupted: boolean }).wasInterrupted, false);
+  assert.ok(!c.run.pendingQuestionIds.length);
+});
+
+test('reviews that break off are not failures of the work', async () => {
+  const { run, t, events } = crewRun([reviewerPreset()], async () => ({ report: 'provider error', isError: true }), { folder: await reviewableFolder() });
+  for (let i = 0; i < 4; i++) assert.match(await review(t), /broke off/);
+  assert.ok(run.meta.reviews!.every((v) => v.brokeOff && !v.pass));
+  assert.ok(!events.some((e) => e.event === 'question'));
+});

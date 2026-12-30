@@ -95,6 +95,8 @@ export type ReviewVerdict = {
   model?: string;
   costUsd?: number;
   at?: number;
+  /** The human let this version through without the reviewer's PASS; `pass` is false. */
+  accepted?: boolean;
 };
 
 export type Approval = {
@@ -111,7 +113,7 @@ export type Approval = {
 };
 
 /** `options` when the director offered choices — rendered as buttons; typing still works. */
-export type Question = { id: string; question: string; options?: string[]; since?: number };
+export type Question = { id: string; question: string; options?: string[]; since?: number; /** Foreman asks, not the director. */ harness?: boolean };
 export type AgentInfo = {
   id: string; status: Status; task?: string;
   /** When this worker is a crew preset: its name and the model it runs on. */
@@ -435,6 +437,7 @@ const REVIEW_BLOCKER: Record<string, string> = {
   missing: 'never reviewed this run',
   fail: 'reviewed and did not pass',
   stale: 'passed an earlier diff; the work changed after',
+  accepted: 'you accepted an earlier diff without its PASS; the work changed after',
 };
 
 function entriesFromSdkMessage(agent: string, msg: any, ts: number): Entry[] {
@@ -587,8 +590,8 @@ function applyWire(s: RunView, e: WireEvent): RunView {
           id: ++seq, ts, agent: 'system', kind: 'error',
           title: 'not reviewed',
           body: [d.text, '', ...(d.blockers ?? []).map(
-            (b: { name?: string; presetId?: string; reason?: string }) =>
-              `▢ ${b.name ?? b.presetId ?? 'reviewer'} — ${REVIEW_BLOCKER[String(b.reason)] ?? String(b.reason ?? '')}`,
+            (b: { name?: string; presetId?: string; reason?: string; accepted?: boolean }) =>
+              `▢ ${b.name ?? b.presetId ?? 'reviewer'} — ${REVIEW_BLOCKER[b.accepted ? 'accepted' : String(b.reason)] ?? String(b.reason ?? '')}`,
           )].join('\n'),
         }],
       };
@@ -603,7 +606,7 @@ function applyWire(s: RunView, e: WireEvent): RunView {
           body: String(d.findings ?? ''),
           review: {
             presetId: String(d.presetId ?? ''), name: String(d.name ?? 'reviewer'),
-            pass: Boolean(d.pass), findings: String(d.findings ?? ''),
+            pass: Boolean(d.pass), accepted: Boolean(d.accepted), findings: String(d.findings ?? ''),
             diffHash: String(d.diffHash ?? ''), workerId: String(d.workerId ?? ''),
             model: d.model ? String(d.model) : undefined,
             costUsd: typeof d.costUsd === 'number' ? d.costUsd : undefined,
@@ -853,7 +856,7 @@ function applyWire(s: RunView, e: WireEvent): RunView {
         ...s,
         questions: s.questions.filter((x) => x.id !== d.id),
         entries: [...s.entries, {
-          id: ++seq, ts, agent: 'director', kind: 'system', title: 'resolved', body: 'answered',
+          id: ++seq, ts, agent: 'director', kind: 'system', title: 'resolved', body: d.withdrawn ? 'withdrawn: the run was stopping' : 'answered',
         }],
       };
     }
@@ -896,9 +899,11 @@ function applyWire(s: RunView, e: WireEvent): RunView {
         questions: isPerm ? s.questions : s.questions.filter((x) => x.id !== d.id),
         entries: [...s.entries, {
           id: ++seq, ts, agent: String(d.agent ?? 'director'), kind: 'error',
-          title: isPerm ? 'auto-denied (unattended)' : 'auto-answered (unattended)',
+          title: isPerm ? 'auto-denied (unattended)' : d.unanswered === 'stop' ? 'stopped (unattended)' : 'auto-answered (unattended)',
           body: isPerm
             ? `${String(d.toolName ?? 'tool')} waited ${mins} min with no answer and was denied; the agent was told to redo the work inside .foreman/work/.`
+            : d.unanswered === 'stop'
+            ? `The question waited ${mins} min with no answer, so the mission was stopped. Resume it to go on.`
             : `The director's question waited ${mins} min with no answer; it was told to decide itself and record the decision in MISSION.md.`,
         }],
       };

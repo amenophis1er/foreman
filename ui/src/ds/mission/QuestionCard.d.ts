@@ -2,7 +2,9 @@ import type { CSSProperties } from 'react';
 
 /** A blocked director asking the human to decide. Gold-accented, with a reply box and one primary action. */
 export interface QuestionCardProps {
-  /** The director's question, verbatim. Whitespace is preserved. */
+  /** Who asks: 'Director' unless it is Foreman's own question. */
+  asker?: string;
+  /** The question, verbatim. Whitespace is preserved. */
   question: string;
   /** Choices the director offered; each is a one-tap answer, the first marked recommended. Typing still works. */
   options?: string[];

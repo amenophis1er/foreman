@@ -886,7 +886,7 @@ function noteFleetEvent(projectId: string, event: string, d: Record<string, unkn
     case 'run_error': text = `run error: ${short(d.error, 120)}`; break;
     case 'mission_incomplete': text = `ended with boxes unticked: ${short(d.text, 120)}`; break;
     case 'permission_request': text = `${d.agent ?? 'the crew'} asked to use ${d.toolName ?? d.tool ?? 'a tool'} — waiting on the human`; break;
-    case 'question': text = `${d.agent ?? 'the director'} asked the human: "${short(d.question)}"`; break;
+    case 'question': text = `${d.agent ?? (d.harness ? 'Foreman' : 'the director')} asked the human: "${short(d.question)}"`; break;
     case 'worker_stalled': text = `a worker stalled: ${short(d.text, 100)}`; break;
     case 'service_exposed': text = `service up: ${short(d.label)} at ${d.url ?? ''}`; break;
     case 'mission_proposed': text = `a mission was proposed (cap $${d.budgetUsd}): "${short(d.mission)}"`; break;
@@ -2442,8 +2442,9 @@ async function driveRun(
             emit('mission_unreviewed', {
               blockers,
               text: 'The closing commit changed the mission\'s files — a hook rewrote or staged '
-                + `something, whether or not the commit itself succeeded — so ${blockers.map((b) => b.name).join(', ')} no longer `
-                + `${blockers.length === 1 ? 'has' : 'have'} a PASS on the code this run actually ends with. `
+                + 'something, whether or not the commit itself succeeded — so the code this run actually ends with '
+                + `is no longer what was ${blockers.every((b) => b.accepted) ? 'accepted' : blockers.some((b) => b.accepted) ? 'passed or accepted' : 'passed'} `
+                + `(${blockers.map((b) => b.name).join(', ')}). `
                 + 'This run is not done. Resume to continue it.',
             });
             // The orchestrator has already said 'done' down this channel: the

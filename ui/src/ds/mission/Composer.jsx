@@ -106,7 +106,7 @@ export function CrewToggles({ presets = [], value = [], onChange, connections, m
             {chosen(p.id) && p.kind === 'reviewer' && (
               <button type="button" onClick={() => setRequired(p.id, !requiredOf(p))}
                 title={requiredOf(p)
-                  ? 'Required: this run cannot be recorded done until this reviewer returns PASS on the final diff. Click to make it advisory.'
+                  ? 'Required: this run cannot be recorded done until this reviewer returns PASS on the final diff, or you accept it. Click to make it advisory.'
                   : 'Advisory: its verdict is recorded but does not hold the run. Click to require a PASS.'}
                 style={{
                   border: `1px solid ${requiredOf(p) ? 'var(--status-good)' : 'var(--line)'}`,
@@ -120,7 +120,7 @@ export function CrewToggles({ presets = [], value = [], onChange, connections, m
         ))}
       </div>
       <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-2)' }}>
-        A required reviewer must return PASS on the final diff before the run counts as done.
+        A required reviewer must return PASS on the final diff before the run counts as done. After three reviews without one, Foreman asks you.
       </span>
     </div>
   );

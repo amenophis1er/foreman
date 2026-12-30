@@ -6,7 +6,7 @@ export interface NowApproval {
   /** Envelope ts of the ask — drives the `waiting 12m` line. */
   since?: number;
 }
-export interface NowQuestion { id: string; question: string; options?: string[]; since?: number; }
+export interface NowQuestion { id: string; question: string; options?: string[]; since?: number; /** Foreman asks, not the director. */ harness?: boolean; }
 
 /** One line of what the crew is doing right now, shown when nothing is pending. */
 export interface NowActivity {

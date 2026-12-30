@@ -10,7 +10,11 @@ import {
   diffHash,
   reviewBlockers,
   unreviewedText,
+  failedInARow,
+  openFindings,
   reviewBriefFor,
+  reviewChoice,
+  REVIEW_CHOICES,
   type CrewPreset,
   type ReviewVerdict,
 } from './crew.js';
@@ -380,4 +384,58 @@ test('reviewBriefFor: a cut diff says so and points at the files', () => {
   const bare = reviewBriefFor(preset(), { mission: '', doneWhen: '  ', diff: '', truncated: false });
   assert.match(bare, /no brief was recorded/);
   assert.match(bare, /no criteria were recorded/);
+});
+
+test('failedInARow: counts back to the last PASS, acceptance or question, for one reviewer', () => {
+  const fail = verdict({ pass: false });
+  assert.equal(failedInARow(undefined, 'reviewer'), 0);
+  assert.equal(failedInARow([fail, verdict({ pass: false, presetId: 'other' }), fail], 'reviewer'), 2);
+  assert.equal(failedInARow([fail, verdict(), fail], 'reviewer'), 1);
+  assert.equal(failedInARow([fail, fail, verdict({ pass: false, asked: true }), fail], 'reviewer'), 1);
+  assert.equal(failedInARow([fail, verdict({ pass: false, accepted: true })], 'reviewer'), 0);
+  assert.equal(failedInARow([fail, verdict({ pass: false, brokeOff: true }), fail], 'reviewer'), 2, 'a broken-off review says nothing about the work');
+});
+
+test('openFindings: the last finished review, when it failed', () => {
+  const fail = verdict({ pass: false, findings: 'SERIOUS: a' });
+  assert.equal(openFindings([], 'reviewer'), undefined);
+  assert.equal(openFindings([fail], 'other'), undefined);
+  assert.equal(openFindings([fail, verdict({ pass: false, noVerdict: true, findings: 'never stated' })], 'reviewer'), 'SERIOUS: a');
+  assert.equal(openFindings([fail, verdict({ pass: false, accepted: true })], 'reviewer'), 'SERIOUS: a');
+  assert.equal(openFindings([fail, verdict()], 'reviewer'), undefined);
+});
+
+test('reviewChoice: only the choice itself accepts or stops; anything else is guidance', () => {
+  assert.equal(reviewChoice(REVIEW_CHOICES.accept), 'accept');
+  assert.equal(reviewChoice(' Accept. '), 'accept');
+  assert.equal(reviewChoice('STOP'), 'stop');
+  assert.equal(reviewChoice(REVIEW_CHOICES.continue), 'continue');
+  assert.equal(reviewChoice('accept it once the test is fixed'), 'continue');
+  // As a phone lists them, and stopping in anyone's words.
+  assert.equal(reviewChoice('2'), 'accept');
+  assert.equal(reviewChoice(`2. ${REVIEW_CHOICES.accept}`), 'accept');
+  assert.equal(reviewChoice('3'), 'stop');
+  assert.equal(reviewChoice('no, stop'), 'stop');
+  assert.equal(reviewChoice('stop it'), 'stop');
+  assert.equal(reviewChoice("don't stop"), 'continue');
+  assert.equal(reviewChoice('7'), 'continue');
+});
+
+test('an accepted version opens the gate for that diff alone', () => {
+  const crew = [preset()];
+  const v = [verdict({ pass: false }), verdict({ pass: false, accepted: true, at: 2000 })];
+  assert.deepEqual(reviewBlockers(crew, v, 'h1'), []);
+  const stale = reviewBlockers(crew, v, 'h2');
+  assert.equal(stale[0].reason, 'stale');
+  assert.match(unreviewedText(stale), /you accepted an earlier version/);
+});
+
+test('reviewBriefFor: only serious problems fail, and the last findings are checked first', () => {
+  const opts = { mission: 'm', doneWhen: 'd', diff: 'x', truncated: false };
+  const first = reviewBriefFor(preset(), opts);
+  assert.match(first, /Only a serious problem is a FAIL/);
+  assert.ok(!/previous-findings/.test(first));
+  const again = reviewBriefFor(preset(), { ...opts, previous: 'SERIOUS: a.ts:3 loses data' });
+  assert.match(again, /Check each of them first/);
+  assert.match(again, /a\.ts:3 loses data/);
 });

@@ -12,14 +12,14 @@ import { Textarea } from '../forms/Textarea';
  * else". The same options reach a phone as inline buttons, so tab and
  * channel offer the identical act.
  */
-export function QuestionCard({ question, options = [], value, onChange, onAnswer, style }) {
+export function QuestionCard({ asker = 'Director', question, options = [], value, onChange, onAnswer, style }) {
   const [local, setLocal] = useState('');
   const answer = value ?? local;
   const set = onChange ?? setLocal;
   return (
     <Card accent="var(--brand)" style={{ marginBottom: 'var(--sp-2)', ...style }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 'var(--fw-semibold)', color: 'var(--brand)', fontSize: 'var(--fs-sm)', marginBottom: 4 }}>
-        <Icon name="question" size={14} strokeWidth={2} />Director asks:
+        <Icon name="question" size={14} strokeWidth={2} />{asker} asks:
       </div>
       <div style={{ whiteSpace: 'pre-wrap', fontSize: 'var(--fs-md)' }}>{question}</div>
       {options.length > 0 && (
