@@ -402,3 +402,16 @@ test('a director question with options gets buttons, and a tap answers with the 
   assert.deepEqual(answers, [{ kind: 'q', id: 'dq2', text: 'Production' }]);
   assert.equal(hub.handleCallback('q|dq2|1', '1'), false, 'a second tap finds nothing pending');
 });
+
+test('a review that keeps failing: the phone says who asks and that silence stops the mission', () => {
+  const question = `Reviewer did not pass this mission in its last 3 reviews. Continue, accept or stop? With no answer, the mission stops. ${'x'.repeat(2000)}`;
+  const asked = shape(env('question', { id: 'r', question, options: ['Continue', 'Accept', 'Stop'], harness: true, unanswered: 'stop' }), ctx()())!;
+  assert.match(asked.text, /Foreman asks/);
+  assert.match(asked.text, /With no answer, the mission stops/, 'not cut off');
+  assert.match(asked.text, /The mission stops if unanswered/);
+  assert.doesNotMatch(asked.text, /Decide yourself/);
+  const late = shape(env('question_timeout', { id: 'r', unanswered: 'stop' }), ctx()())!;
+  assert.match(late.text, /mission was stopped/);
+  assert.doesNotMatch(late.text, /decide itself/);
+  assert.match(shape(env('mission_unreviewed', { text: 'Reviewer did not pass.' }), ctx()())!.text, /Reviewer did not pass/);
+});

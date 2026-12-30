@@ -65,6 +65,8 @@ export function TranscriptEntry({ agent, title, kind = 'text', body, ts, to, tim
  */
 function ReviewCard({ agent, review, ts, costBasis, style }) {
   const pass = Boolean(review.pass);
+  // Let through by the human, which the card says: the reviewer did not pass it.
+  const accepted = Boolean(review.accepted);
   const tone = pass ? 'var(--status-good)' : 'var(--status-serious)';
   const time = ts ? new Date(ts).toLocaleTimeString(undefined, { hour12: false }) : null;
   // The same honesty rule as the meter: a dollar only where the dollar is real.
@@ -89,14 +91,14 @@ function ReviewCard({ agent, review, ts, costBasis, style }) {
           color: 'var(--ink-1)', letterSpacing: '0.04em',
         }}>
           <Icon name={pass ? 'check' : 'caution'} size={11} strokeWidth={2.25} color={tone} />
-          {pass ? 'PASS' : 'FAIL'}
+          {accepted ? 'ACCEPTED BY YOU' : pass ? 'PASS' : 'FAIL'}
         </span>
         {time && <span style={{ marginLeft: 'auto', fontVariantNumeric: 'tabular-nums' }}>{time}</span>}
       </div>
       {review.findings?.trim()
         ? <FoldedBody body={review.findings} rich />
         : <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--ink-2)' }}>
-            {pass ? 'Nothing to raise.' : 'No findings were given.'}
+            {accepted ? 'This version was accepted without a PASS.' : pass ? 'Nothing to raise.' : 'No findings were given.'}
           </div>}
     </Card>
   );

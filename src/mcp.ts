@@ -138,9 +138,11 @@ export function eventLine(event: string, d: Record<string, unknown>): string | n
     case 'permission_request': return `NEEDS YOU — ${s('agent')} wants ${s('toolName')}${s('decisionReason') ? ` (${s('decisionReason')})` : ''}`;
     case 'permission_resolved': return `approval ${s('behavior')}`;
     case 'permission_timeout': return 'approval timed out (unattended default applied)';
-    case 'question': return `NEEDS YOU — director asks: ${s('question')}`;
-    case 'question_answered': return 'question answered';
-    case 'budget_alert': case 'budget_stop': case 'models_changed': case 'settings_changed': case 'mission_incomplete':
+    case 'question': return `NEEDS YOU — ${d.harness ? 'Foreman' : 'director'} asks: ${s('question')}`;
+    case 'question_answered': return d.withdrawn ? 'question withdrawn' : 'question answered';
+    case 'question_timeout': return d.unanswered === 'stop' ? 'nobody answered: the run stops' : 'question timed out (the director decides)';
+    case 'review_verdict': return `${s('name')}: ${d.accepted ? 'accepted by the human without a PASS' : d.pass ? 'PASS' : 'FAIL'}`;
+    case 'budget_alert': case 'budget_stop': case 'models_changed': case 'settings_changed': case 'mission_incomplete': case 'mission_unreviewed':
       return s('text') || s('reason') || (Array.isArray(d.changes) ? (d.changes as string[]).join('; ') : null) || event;
     case 'git_branch': return `on branch ${s('branch')}`;
     case 'git_committed': return s('text') || 'branch closed';

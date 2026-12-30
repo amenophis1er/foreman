@@ -46,6 +46,70 @@ export interface ReviewVerdict {
   workerId: string;
   costUsd?: number;
   at: number;
+  /**
+   * The human let this diff through although the reviewer had not passed it.
+   * `pass` stays false: it opens the gate, and nothing may say that the
+   * reviewer passed.
+   */
+  accepted?: boolean;
+  /** The review broke off or stated no verdict, so `findings` is Foreman's own sentence, not the reviewer's. */
+  noVerdict?: boolean;
+  /** It broke off: a provider error or a stop, which says nothing about the work and is not counted against it. */
+  brokeOff?: boolean;
+  /**
+   * The human was asked what to do after this one, and answered or let the
+   * time run out. The count of reviews without a PASS starts again here,
+   * whatever the answer was: a run resumed after a stop is their decision to
+   * go on. A question that was cut short is asked again.
+   */
+  asked?: boolean;
+}
+
+/** Reviews in a row without a PASS before the human is asked whether to go on. */
+export const MAX_FAILED_REVIEWS = 3;
+
+/** How many times in a row this reviewer has not passed the run, since it last passed or the human was last asked. */
+export function failedInARow(verdicts: readonly ReviewVerdict[] | undefined, presetId: string): number {
+  let n = 0;
+  for (const v of [...(verdicts ?? [])].reverse()) {
+    if (v.presetId !== presetId) continue;
+    if (v.pass || v.accepted || v.asked) break;
+    if (v.brokeOff) continue;
+    n += 1;
+  }
+  return n;
+}
+
+/**
+ * What this reviewer found the last time it finished a review, when that was a
+ * FAIL: what the next review has to check first. One that broke off in between
+ * does not hide it.
+ */
+export function openFindings(verdicts: readonly ReviewVerdict[] | undefined, presetId: string): string | undefined {
+  const last = (verdicts ?? []).filter((v) => v.presetId === presetId && !v.noVerdict && !v.accepted).at(-1);
+  return last && !last.pass ? nonEmptyString(last.findings) : undefined;
+}
+
+export const REVIEW_CHOICES = {
+  continue: 'Continue: fix and review again',
+  accept: 'Accept this version as it is',
+  stop: 'Stop the mission',
+} as const;
+
+/**
+ * The human's answer to that question: a choice, its number as a phone lists
+ * them, or their own words. Accepting takes the choice itself, since "accept
+ * it once the test is fixed" is guidance for the director. Stopping is read
+ * generously: it spends nothing, and a resume undoes it.
+ */
+export function reviewChoice(answer: string): keyof typeof REVIEW_CHOICES {
+  const said = answer.trim().replace(/[.!]+$/, '').toLowerCase();
+  const keys = Object.keys(REVIEW_CHOICES) as Array<keyof typeof REVIEW_CHOICES>;
+  const [, number, rest] = /^(\d)(?:[.):]?\s*(.*))?$/.exec(said) ?? [];
+  const words = rest || (number ? '' : said);
+  if (number && !words) return keys[Number(number) - 1] ?? 'continue';
+  if (/^(no,?\s+)?stop\b/.test(words)) return 'stop';
+  return keys.find((k) => words === k || words === REVIEW_CHOICES[k].toLowerCase()) ?? 'continue';
 }
 
 const REVIEWER_BRIEF = [
@@ -54,7 +118,6 @@ const REVIEWER_BRIEF = [
   'Look for correctness first — does this actually do what was asked, and does it break',
   'anything that already worked. Then missing or shallow tests, security, and anything the',
   'DONE WHEN criteria did not name but a careful reader would insist on.',
-  'The verdict is PASS only when you would merge this yourself.',
 ].join(' ');
 
 const SECURITY_BRIEF = [
@@ -63,7 +126,6 @@ const SECURITY_BRIEF = [
   '(shell, SQL, HTML, prompt), path handling that can escape its intended root, and',
   'permissions — anything newly reachable without authentication, or granted more access',
   'than the task needs. Ignore style; say plainly what an attacker could do.',
-  'The verdict is PASS only when you would ship this yourself.',
 ].join(' ');
 
 /**
@@ -276,6 +338,8 @@ export interface ReviewBlocker {
   presetId: string;
   name: string;
   reason: 'missing' | 'fail' | 'stale';
+  /** Stale, and it was the human who let the earlier version through. */
+  accepted?: boolean;
 }
 
 /**
@@ -305,8 +369,8 @@ export function reviewBlockers(
       if (!latest || v.at >= latest.at) latest = v;
     }
     if (!latest) out.push({ presetId: preset.id, name: preset.name, reason: 'missing' });
-    else if (!latest.pass) out.push({ presetId: preset.id, name: preset.name, reason: 'fail' });
-    else if (latest.diffHash !== currentDiffHash) out.push({ presetId: preset.id, name: preset.name, reason: 'stale' });
+    else if (!latest.pass && !latest.accepted) out.push({ presetId: preset.id, name: preset.name, reason: 'fail' });
+    else if (latest.diffHash !== currentDiffHash) out.push({ presetId: preset.id, name: preset.name, reason: 'stale', ...(latest.accepted ? { accepted: true } : {}) });
   }
   return out;
 }
@@ -316,7 +380,9 @@ export function unreviewedText(blockers: readonly ReviewBlocker[]): string {
   if (!blockers.length) return '';
   const clause = (b: ReviewBlocker): string => {
     if (b.reason === 'fail') return `${b.name} returned FAIL`;
-    if (b.reason === 'stale') return `${b.name} passed an earlier version of the diff; the code changed after it`;
+    if (b.reason === 'stale') return b.accepted
+      ? `you accepted an earlier version of the diff without ${b.name}'s PASS; the code changed after it`
+      : `${b.name} passed an earlier version of the diff; the code changed after it`;
     return `${b.name} has not reviewed this run`;
   };
   const parts = blockers.map(clause);
@@ -336,7 +402,7 @@ export function unreviewedText(blockers: readonly ReviewBlocker[]): string {
  */
 export function reviewBriefFor(
   preset: CrewPreset,
-  opts: { mission: string; doneWhen: string; diff: string; truncated: boolean },
+  opts: { mission: string; doneWhen: string; diff: string; truncated: boolean; previous?: string },
 ): string {
   const parts: string[] = [preset.brief.trim()];
   parts.push(`## The mission\n\n${opts.mission.trim() || '(no brief was recorded)'}`);
@@ -347,6 +413,25 @@ export function reviewBriefFor(
       'That diff was cut short because it is large. Read the files you need directly.',
     );
   }
+  if (opts.previous) {
+    parts.push(
+      '## What the last review found\n\n' +
+      'An earlier review of this mission ended in FAIL with the findings below, and the work has gone on since. ' +
+      'Check each of them first, in the code as it is now, and say for each whether it is fixed: a claim that ' +
+      'it is fixed is not evidence. Then review the rest of the diff, for what the fixes broke too.\n\n' +
+      `<previous-findings>\n${opts.previous}\n</previous-findings>`,
+    );
+  }
+  parts.push(
+    '## What decides the verdict\n\n' +
+    'Only a serious problem is a FAIL: wrong behaviour, something that worked and no longer does, a security ' +
+    'hole, lost data, a DONE WHEN criterion that is not met, a missing test for behaviour that could well break, ' +
+    'or a problem your instructions at the top name as one that must fail. Style, naming, taste and possible improvements are ' +
+    'notes, however many there are: with nothing but notes, the verdict is PASS, even where your instructions ' +
+    'say to pass only what you would merge yourself.\n\n' +
+    'Start each finding with `SERIOUS:` or `NOTE:`. Report every serious problem you can find now, not one at a ' +
+    'time over several reviews.',
+  );
   parts.push(
     'You cannot modify files, and attempting it wastes the run. Report, do not fix.',
   );

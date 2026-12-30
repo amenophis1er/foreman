@@ -221,11 +221,18 @@ request the director may skip:
 
 - The director calls `request_review`, which hands the reviewer the mission
   brief, the DONE WHEN criteria and the run's diff, and takes back a verdict —
-  `PASS` or `FAIL` — with findings.
+  `PASS` or `FAIL` — with findings. Only a serious problem is a FAIL; style and
+  possible improvements come back as notes.
+- After a FAIL the director fixes what was found and asks again. Each review is
+  a fresh one of the whole diff, and starts by checking what the last one found.
+- After three reviews in a row without a PASS, Foreman asks you: continue,
+  accept this version as it is, or stop. With no answer the mission stops,
+  `interrupted` and resumable. A version you accept is recorded as accepted by
+  you, never as passed.
 - The verdict is pinned to a hash of the diff it actually read.
 - At the end of the run, Foreman recomputes that hash. A run may be recorded
   **done** only if every required reviewer's latest verdict is a PASS on the
-  diff the run *ends with*. Missing, FAIL, or a PASS that went stale because
+  diff the run *ends with*, or you accepted that diff. Missing, FAIL, or a PASS that went stale because
   the code moved afterwards: the run is `interrupted`, and says which reviewer
   and why. A run stopped at its budget cap obeys the same rule.
 

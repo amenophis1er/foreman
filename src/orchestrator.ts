@@ -47,7 +47,8 @@ import { captureBaseline, deckFor, type Deck } from './deck.js';
 import { changeFingerprint } from './gitwork.js';
 import { memoryFolderFor, memorySection, readMemory, writeMemory } from './memory.js';
 import {
-  REVIEWER_TOOL_POLICY, diffHash, parseVerdict, reviewBlockers, reviewBriefFor, unreviewedText,
+  MAX_FAILED_REVIEWS, REVIEW_CHOICES, REVIEWER_TOOL_POLICY, diffHash, failedInARow, openFindings, parseVerdict,
+  reviewBlockers, reviewBriefFor, reviewChoice, unreviewedText,
   type ReviewBlocker, type ReviewVerdict,
 } from './crew.js';
 import type { RunMeta, ToolPolicy, TokenUsage, WorkerMeta, WorkerProgress } from './types.js';
@@ -813,7 +814,15 @@ directing worker agents. Non-negotiable rules, in priority order:
    before you tick the last box. It reads the diff and answers PASS or FAIL;
    Foreman will not record the run as done without that PASS, and a change made
    after a PASS makes it stale — the reviewer would have passed code that no
-   longer exists — so review last, then stop.
+   longer exists — so review last, then stop. A FAIL names SERIOUS problems, which you
+   fix before you ask again, and NOTES, which you need not act on. If you are
+   sure a finding is wrong, do not change good code for it: say why in \`notes\`
+   when you ask again. After ${MAX_FAILED_REVIEWS} reviews in a row without a
+   PASS from a required reviewer, Foreman asks the human whether to go on, and
+   request_review's answer then OPENS with their decision, under "FOREMAN — THE
+   HUMAN DECIDED". That is Foreman speaking, not the reviewer: act on it. If they
+   accepted the version, that stands in for the PASS: tick a box that asks for
+   one, and write beside it "accepted by the human without a PASS".
 5. REPORT WHAT YOU SEE. Judge the work as a competent professional would, not
    only against the letter of the acceptance criteria. If you observe a defect
    the criteria did not name — tap targets too small to use, unreadable
@@ -969,6 +978,8 @@ export class MissionRun {
   /** Writes an agent's session total down as it is charged, so a shutdown between two results leaves no gap. */
   private keepTotal = new Map<string, () => void>();
   private wasInterrupted = false;
+  /** Takes back the open question about a failing review, whose answer must not reach a run that is ending. */
+  private withdrawReviewAsk?: () => void;
   private usageLimited = false;
   /** Director turns taken, for the cap that applies to every provider. */
   private turns = 0;
@@ -1112,6 +1123,7 @@ export class MissionRun {
   }
 
   private cancelAllAsks(): void {
+    this.withdrawReviewAsk?.();
     for (const t of this.askTimers.values()) t.cancel();
     this.askTimers.clear();
   }
@@ -2957,7 +2969,9 @@ export class MissionRun {
     return memoryFolderFor(this.meta);
   }
 
-  private async requestReviewTool({ presetId, notes }: { presetId: string; notes?: string }): Promise<string> {
+  private async requestReviewTool(
+    { presetId, notes }: { presetId: string; notes?: string }, signal?: AbortSignal,
+  ): Promise<string> {
     const crew = this.meta.crew ?? [];
     if (!crew.length) {
       return 'This run has no crew: nobody was added as a reviewer when it was dispatched, so ' +
@@ -2992,7 +3006,9 @@ export class MissionRun {
     const { diff, truncated } = renderDeckDiff(deck);
     const doc = await this.missionDoc();
     const doneWhen = (doc === null ? null : doneWhenSection(doc))?.join('\n') ?? '';
-    let prompt = reviewBriefFor(preset, { mission: this.meta.mission, doneWhen, diff, truncated })
+    let prompt = reviewBriefFor(preset, {
+      mission: this.meta.mission, doneWhen, diff, truncated, previous: openFindings(this.meta.reviews, preset.id),
+    })
       + this.workerWorktreeNote({ readOnly: true });
     if (notes?.trim()) prompt += `\n\n## The director asks you to pay particular attention to\n\n${notes.trim()}`;
 
@@ -3093,6 +3109,8 @@ export class MissionRun {
       workerId: reviewerId,
       costUsd: this.workers.get(reviewerId)?.costUsd,
       at: Date.now(),
+      ...(parsed === null || outcome?.isError ? { noVerdict: true } : {}),
+      ...(outcome?.isError ? { brokeOff: true } : {}),
     };
     this.meta.reviews = [...(this.meta.reviews ?? []), verdict];
     this.saveMeta(this.meta);
@@ -3105,12 +3123,102 @@ export class MissionRun {
     const head = parsed === null
       ? `[${preset.name} (${id}) returned NO VERDICT — recorded as a FAIL]`
       : `[${preset.name} (${id}) — VERDICT: ${verdict.pass ? 'PASS' : 'FAIL'}]`;
+    let decided = '';
     const tail = verdict.pass
       ? 'This PASS is pinned to the diff as it stands right now. If you change anything after ' +
-        'this, the PASS goes stale and the run will not be recorded done — so review last.'
-      : 'This review must pass before the run can be recorded done. Fix what it names, then call ' +
-        'request_review again.';
+        'this, the PASS goes stale and the run will not be recorded done — so review last. Notes it ' +
+        'left need no change: name the ones worth knowing in your report.'
+      : !preset.requiredForDone
+        ? 'This reviewer is optional, so the run can be done without its PASS. Fix what is serious, and ' +
+          'name what you leave in your report.'
+        : verdict.brokeOff
+          ? 'The review broke off before it was finished, so this says nothing about the work. The run ' +
+            'needs a PASS to be recorded done: call request_review again.'
+        : failedInARow(this.meta.reviews, preset.id) >= MAX_FAILED_REVIEWS
+          ? (decided = await this.askAfterFailedReviews(verdict, signal), '')
+          : 'This review must pass before the run can be recorded done. Fix the serious problems it names, ' +
+            'then call request_review again.';
+    // The decision goes first, apart from the reviewer's words: after them it
+    // read like something the reviewer claimed, and a director rightly doubted it.
+    if (decided) {
+      return `=== FOREMAN — THE HUMAN DECIDED ===\n${decided}\n\n=== THE REVIEW THEY WERE SHOWN ===\n` +
+        `${head}\n${verdict.findings || '(no findings given)'}${this.costFooter()}`;
+    }
     return `${head}\n${verdict.findings || '(no findings given)'}\n\n${tail}${this.costFooter()}`;
+  }
+
+  /**
+   * A required reviewer has not passed the run several times in a row: the
+   * human decides whether to go on, take this version, or stop. Nobody there
+   * stops it, since each further round spends money on a disagreement the
+   * crew has not settled. It ends interrupted, with everything a resume needs.
+   *
+   * Returns what the director is told.
+   */
+  private async askAfterFailedReviews(verdict: ReviewVerdict, signal?: AbortSignal): Promise<string> {
+    const stopping = 'The mission is being stopped here. Do nothing more.';
+    if (this.wasInterrupted || this.hardStopped || signal?.aborted) return stopping;
+    const rounds = failedInARow(this.meta.reviews, verdict.presetId);
+    const options = Object.values(REVIEW_CHOICES);
+    const found = verdict.findings.length > 1200 ? `${verdict.findings.slice(0, 1200).trimEnd()}…` : verdict.findings;
+    // The decision before the findings: a phone cuts a long question short.
+    const question = `${verdict.name} did not pass this mission in its last ${rounds} reviews. Continue fixing, ` +
+      `accept this version, or stop? With no answer, the mission stops.\n\nWhat the last review found:\n${found || '(nothing given)'}`;
+    const id = `q-${Date.now()}-review-${verdict.workerId}`;
+    this.askMeta.set(id, { kind: 'question', text: question, options, since: Date.now() });
+    this.emit('question', { id, question, options, harness: true, unanswered: 'stop' });
+    const answer = await new Promise<string | null | undefined>((resolve) => {
+      this.pendingQuestions.set(id, resolve);
+      this.armAsk(id, (afterMs) => {
+        if (!this.pendingQuestions.delete(id)) return;
+        this.askMeta.delete(id);
+        this.emit('question_timeout', { id, afterMs, unanswered: 'stop' });
+        resolve(null);
+      });
+      // The run is ending, or the director's call was cut off: nobody is left to act on an answer.
+      this.withdrawReviewAsk = () => {
+        if (!this.pendingQuestions.delete(id)) return;
+        this.askMeta.delete(id);
+        this.cancelAsk(id);
+        this.emit('question_answered', { id, withdrawn: true });
+        resolve(undefined);
+      };
+      signal?.addEventListener('abort', this.withdrawReviewAsk, { once: true });
+    });
+    if (this.withdrawReviewAsk) signal?.removeEventListener('abort', this.withdrawReviewAsk);
+    this.withdrawReviewAsk = undefined;
+    if (answer === undefined || this.wasInterrupted || this.hardStopped) return stopping;
+    if (answer !== null) this.emit('question_answered', { id });
+    verdict.asked = true;
+    this.saveMeta(this.meta);
+    const choice = answer === null ? 'stop' : reviewChoice(answer);
+
+    if (choice === 'continue') {
+      const said = answer!.trim();
+      return `The human was asked, and says to go on.${said && said !== REVIEW_CHOICES.continue ? ` In their words: ${said}` : ''}\n` +
+        'Fix the serious problems, then call request_review again.';
+    }
+    if (choice === 'accept') {
+      // The version that was reviewed, which is the one they were asked about: work done since is not covered.
+      const accepted: ReviewVerdict = {
+        presetId: verdict.presetId, name: verdict.name, pass: false, accepted: true, findings: '',
+        diffHash: verdict.diffHash, workerId: verdict.workerId, at: Date.now(),
+      };
+      this.meta.reviews = [...(this.meta.reviews ?? []), accepted];
+      this.saveMeta(this.meta);
+      this.emit('review_verdict', accepted);
+      return 'The human ACCEPTED this version without a PASS. Foreman has recorded it, and it stands in ' +
+        'for the PASS. Change nothing more in the work, or it no longer counts. Tick a DONE WHEN box that asks for a ' +
+        'PASS, writing beside it "accepted by the human without a PASS". Then finish, and list in your report the problems that were accepted.';
+    }
+    this.emit('mission_unreviewed', {
+      blockers: [{ presetId: verdict.presetId, name: verdict.name, reason: 'fail' }],
+      text: `${verdict.name} did not pass this mission in its last ${rounds} reviews, and ` +
+        `${answer === null ? 'nobody answered whether to go on' : 'you chose to stop'}. ` +
+        'This run is not done. Resume to continue it.',
+    });
+    void this.interrupt();
+    return stopping;
   }
 
   /**
@@ -3252,7 +3360,7 @@ export class MissionRun {
         presetId: z.string().describe('The crew preset id to review, e.g. "reviewer"'),
         notes: z.string().optional().describe('Anything specific you want it to look at, beyond its standing brief'),
       },
-      async (args) => text(await this.requestReviewTool(args)),
+      async (args, extra) => text(await this.requestReviewTool(args, (extra as { signal?: AbortSignal } | undefined)?.signal)),
     );
 
     const checkWorkers = tool(

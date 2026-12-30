@@ -471,3 +471,11 @@ test('worktreeBranchMerged: no while the branch has a commit of its own, yes onc
   assert.equal(await worktreeBranchMerged(dir, 'foreman/work-0001', 'gone'), null);
   assert.equal(await worktreeBranchMerged(dir, 'foreman/no-such-branch', 'main'), null);
 });
+
+test('prDraft: a version the owner accepted is not called a PASS', async () => {
+  const { prDraft } = await import('./gitwork.js');
+  const v = { presetId: 'reviewer', name: 'Reviewer', pass: false, findings: '', diffHash: 'h', workerId: 'worker-1', at: 1 };
+  const { body } = prDraft({ mission: 'm', costUsd: 0 }, null, [v, { ...v, accepted: true }]);
+  assert.match(body, /\*\*Reviewer: FAIL\*\*/);
+  assert.match(body, /\*\*Reviewer: accepted by the owner without a PASS\*\*/);
+});
